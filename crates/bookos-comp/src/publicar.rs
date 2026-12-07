@@ -98,7 +98,7 @@ fn escribir(carpeta: &Path, fondos: &[(&str, Option<PathBuf>)]) -> std::io::Resu
     let paleta = bookos_shell::ruta_config().map(|ruta| ruta.with_file_name("palette.css"));
     copiar(paleta.as_deref(), &carpeta.join("palette.css"))?;
     for (nombre, origen) in fondos {
-        copiar(origen.as_deref(), &carpeta.join(nombre))?;
+        publicar_fondo(origen.as_deref(), &carpeta.join(nombre))?;
     }
     let casa = std::env::var("HOME").unwrap_or_default();
     let avatar = [
@@ -140,6 +140,29 @@ fn lo_publico(config: &str, escala: f64) -> String {
 /// Copia `origen` si cambió, o retira lo publicado si ya no hay nada que
 /// enseñar: un vídeo, un fichero enorme o ninguno. El greeter cae entonces al
 /// fondo de serie en vez de quedarse con el de la semana pasada.
+fn publicar_fondo(origen: Option<&Path>, destino: &Path) -> std::io::Result<()> {
+    let Some(svg) = origen.filter(|ruta| ruta.extension().is_some_and(|ext| ext == "svg")) else {
+        return copiar(origen, destino);
+    };
+    if !std::fs::metadata(svg).is_ok_and(|meta| meta.is_file() && meta.len() <= MAXIMO) {
+        return copiar(None, destino);
+    }
+    // El greeter detecta el formato por los bytes: el nombre público no lleva extensión.
+    let (rgba, ancho, alto) = crate::fondo::decodificar_estatico(svg)
+        .ok_or_else(|| std::io::Error::other("no se pudo rasterizar el fondo del greeter"))?;
+    reemplazar(destino, |temporal| {
+        image::save_buffer_with_format(
+            temporal,
+            &rgba,
+            ancho,
+            alto,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .map_err(std::io::Error::other)
+    })
+}
+
 // 0.1.1
 fn copiar(origen: Option<&Path>, destino: &Path) -> std::io::Result<()> {
     let valido = origen
@@ -189,6 +212,24 @@ mod tests {
         let elegida = lo_publico("escala = 1.5\n", 2.0);
         assert_eq!(elegida, "escala = 1.5\n");
         assert_eq!(lo_publico("tema = claro\n", 0.0), "tema = claro\n");
+    }
+
+    #[test]
+    fn publica_svg_como_png_sin_extension_para_el_greeter() -> std::io::Result<()> {
+        let raiz = std::env::temp_dir().join(format!("bookos-publicar-svg-{}", std::process::id()));
+        std::fs::create_dir_all(&raiz)?;
+        let origen = raiz.join("fondo.svg");
+        let destino = raiz.join("fondo-oscuro");
+        std::fs::write(&origen, br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="#ff0000"/></svg>"##)?;
+        publicar_fondo(Some(&origen), &destino)?;
+        let imagen = image::ImageReader::open(&destino)?
+            .with_guessed_format()?
+            .decode()
+            .map_err(std::io::Error::other)?
+            .to_rgba8();
+        assert_eq!(imagen.dimensions(), (8, 4));
+        assert_eq!(imagen.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        std::fs::remove_dir_all(raiz)
     }
 
     #[test]

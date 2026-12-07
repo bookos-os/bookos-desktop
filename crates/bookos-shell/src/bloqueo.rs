@@ -121,9 +121,30 @@ const MEDIOS_CONTROL: f32 = 40.0;
 const MEDIOS_PASO: f32 = 64.0;
 const MEDIOS_ALTO: f32 = MEDIOS_CONTROLES_Y + MEDIOS_CONTROL + MEDIOS_PAD;
 
-/// Alto de la línea del nombre de usuario: tamaño 20 con el interlineado
+/// La isla plegada: carátula, título y dos mandos (pausa y siguiente). La
+/// tarjeta grande del Player pasa a ser lo que sale al tocarla, como la isla
+/// del escritorio: plegada no compite con la hora.
+// añadido en la 0.2.4
+const ISLA_ANCHO: f32 = 300.0;
+const ISLA_ALTO: f32 = 52.0;
+const ISLA_BOTON: f32 = 40.0;
+const ISLA_PAD: f32 = 6.0;
+/// Avisos en el bloqueo: ancho de la lista, alto del resumen plegado y de
+/// cada tarjeta desplegada.
+// añadido en la 0.2.4
+const AVISOS_ANCHO: f32 = 340.0;
+const AVISOS_PLEGADO: f32 = 52.0;
+const AVISOS_CABECERA: f32 = 32.0;
+const AVISO_ALTO: f32 = 60.0;
+const AVISOS_HUECO: f32 = 8.0;
+/// Más de tres no caben sin pisar el campo en 1280×800; el resto se cuenta.
+const AVISOS_MAX: usize = 3;
+/// Aire entre la isla y los avisos.
+const AVISOS_TRAS_ISLA: f32 = 16.0;
+
+/// Alto de la línea del nombre de usuario: tamaño 15 con el interlineado
 /// habitual de 1,2.
-const ALTO_NOMBRE: f32 = 24.0;
+const ALTO_NOMBRE: f32 = 20.0;
 /// Alto del renglón de estado bajo el campo: la píldora de [`aviso`].
 // añadido en la 0.2.3
 pub const ALTO_MENSAJE: f32 = 26.0;
@@ -157,6 +178,12 @@ pub const FONDO_CAMPO: Color = tema::hexa(0x16191e, 0.82);
 // añadido en la 0.2.3
 // modificado en la 0.2.4 -- compartido también con el greeter
 pub fn fondo_campo() -> Color {
+    if tema::cristal() {
+        return tema::material_fondo(tema::card());
+    }
+    if tema::alto_contraste() || tema::efectos_reducidos() {
+        return tema::card();
+    }
     if tema::es_claro() {
         tema::alfa(tema::card(), FONDO_CAMPO.a)
     } else {
@@ -511,12 +538,38 @@ pub fn listables(passwd: &str) -> Vec<(String, u32, String)> {
 pub enum Huella {
     /// Nada que decir: sin lector, o con la huella desactivada.
     Callada,
-    /// Un aviso neutro: «coloca el dedo», «no disponible»…
+    /// El lector escucha y no hay nada que decir: lo dice el icono de la
+    /// huella dentro del campo, sin renglón debajo.
+    // añadido en la 0.2.4
+    Lista,
+    /// Un aviso neutro: «vuelve a poner el dedo», «no disponible»…
     Aviso(&'static str),
     /// El lector ha leído un dedo que no es. PAM sigue esperando otro.
     NoCoincide,
     /// Ha casado; lo que queda es la salida del bloqueo.
     Reconocida,
+}
+
+/// Lo que el bloqueo sabe de una notificación: de quién es y cuándo llegó.
+/// Ni el resumen ni el cuerpo: con la sesión bloqueada no se enseñan, así que
+/// mejor que no lleguen aquí.
+// añadido en la 0.2.4
+#[derive(Clone)]
+pub struct AvisoBloqueo {
+    pub app: String,
+    pub icono: Option<crate::icono::Icono>,
+    pub llegada: Instant,
+}
+
+impl AvisoBloqueo {
+    fn hace(&self) -> String {
+        let s = self.llegada.elapsed().as_secs();
+        match s {
+            0..=59 => t("ahora", "now").into(),
+            60..=3599 => format!("{} min", s / 60),
+            _ => format!("{} h", s / 3600),
+        }
+    }
 }
 
 // añadido en la 0.2.0 -- cada capa se rasteriza en su rectángulo y se mueve en la GPU.
@@ -526,19 +579,69 @@ pub enum Capa {
     Acceso,
     Medios,
     Energia,
+    // añadido en la 0.2.4 -- piezas de avisos en capas propias para animar
+    // despliegue, repliegue, llegada y desplazamiento en GPU sin re-rasterizar.
+    AvisosResumen,
+    AvisosCabecera,
+    Aviso0,
+    Aviso1,
+    Aviso2,
+    AvisosMas,
 }
 
 impl Capa {
-    pub const TODAS: [Self; 4] = [Self::Reloj, Self::Acceso, Self::Medios, Self::Energia];
+    pub const TODAS: [Self; 10] = [
+        Self::Reloj,
+        Self::Acceso,
+        Self::AvisosMas,
+        Self::Aviso2,
+        Self::Aviso1,
+        Self::Aviso0,
+        Self::AvisosCabecera,
+        Self::AvisosResumen,
+        Self::Medios,
+        Self::Energia,
+    ];
+
+    pub const AVISOS: [Self; 6] = [
+        Self::AvisosResumen,
+        Self::AvisosCabecera,
+        Self::Aviso0,
+        Self::Aviso1,
+        Self::Aviso2,
+        Self::AvisosMas,
+    ];
+
+    pub const fn es_aviso(self) -> bool {
+        matches!(
+            self,
+            Self::AvisosResumen
+                | Self::AvisosCabecera
+                | Self::Aviso0
+                | Self::Aviso1
+                | Self::Aviso2
+                | Self::AvisosMas
+        )
+    }
+
+    pub const fn indice_aviso(self) -> Option<usize> {
+        match self {
+            Self::Aviso0 => Some(0),
+            Self::Aviso1 => Some(1),
+            Self::Aviso2 => Some(2),
+            _ => None,
+        }
+    }
 }
 
 pub struct Bloqueo {
     // añadido en la 0.2.0 -- el estado visual vive aquí aunque el compositor lo dibuje en la GPU.
     entrada: [tema::Muelle; 4],
-    entrada_desde: Instant,
+    entrada_desde: Option<Instant>,
     /// La hora, ya formateada. La pone el compositor para no tener dos relojes
     /// distintos en el mismo escritorio.
     pub hora: String,
+    hora_desde: Option<Instant>,
     /// La fecha larga, debajo del reloj.
     pub fecha: String,
     /// Cuántos caracteres lleva la contraseña. El texto no se guarda aquí.
@@ -595,6 +698,20 @@ pub struct Bloqueo {
     repetir: Option<crate::medios::Repetir>,
     usuario: Usuario,
     config: crate::config::Bloqueo,
+    /// La isla de música desplegada (la tarjeta grande) o plegada (la píldora).
+    // añadido en la 0.2.4
+    isla_abierta: bool,
+    // añadido en la 0.2.4
+    avisos: Vec<AvisoBloqueo>,
+    // añadido en la 0.2.4
+    avisos_abiertos: bool,
+    // añadido en la 0.2.4 -- muelles en GPU para llegada, despliegue y desplazamiento de avisos.
+    avisos_entrada: tema::Muelle,
+    avisos_entrada_bloqueo: bool,
+    avisos_apertura: tema::Muelle,
+    avisos_tarjetas: [tema::Muelle; AVISOS_MAX + 1],
+    avisos_pendientes: [Option<(Instant, f32, tema::ParametrosMuelle)>; AVISOS_MAX + 1],
+    avisos_offset_y: tema::Muelle,
     /// Entrada de reloj, identidad y tarjetas, escalonada desde este instante.
     /// Último cambio del campo. Da vida a comprobar y al error sin guardar la
     /// contraseña ni ningún dato extra sobre ella.
@@ -602,7 +719,6 @@ pub struct Bloqueo {
     medio_desde: Option<Instant>,
     /// Pictogramas del campo, hechos una vez: un `Handle` nuevo por fotograma
     /// obligaría a iced a volver a rasterizar el SVG en cada repintado.
-    candado: crate::icono::Icono,
     flecha: crate::icono::Icono,
     icono_huella: crate::icono::Icono,
     wifi: crate::icono::Icono,
@@ -632,14 +748,12 @@ impl Bloqueo {
         config: crate::config::Bloqueo,
     ) -> Self {
         let ahora = Instant::now();
+        let entrada_inmediata = !config.animaciones || tema::efectos_reducidos();
         Self {
-            entrada: [{
-                let mut m = tema::Muelle::nuevo(0.0, tema::M_SUAVE);
-                m.ir_a(1.0);
-                m
-            }; 4],
-            entrada_desde: ahora,
+            entrada: [tema::Muelle::nuevo(0.0, tema::M_SUAVE); 4],
+            entrada_desde: None,
             hora,
+            hora_desde: None,
             fecha,
             escritos: 0,
             estado: Estado::Escribiendo,
@@ -662,9 +776,20 @@ impl Bloqueo {
             repetir: None,
             usuario: Usuario::leer(avatar),
             config,
+            isla_abierta: false,
+            avisos: Vec::new(),
+            avisos_abiertos: false,
+            avisos_entrada: tema::Muelle::nuevo(
+                if entrada_inmediata { 1.0 } else { 0.0 },
+                tema::M_SUAVE,
+            ),
+            avisos_entrada_bloqueo: !entrada_inmediata,
+            avisos_apertura: tema::Muelle::nuevo(0.0, tema::M_SUAVE),
+            avisos_tarjetas: [tema::Muelle::nuevo(0.0, tema::M_SUAVE); AVISOS_MAX + 1],
+            avisos_pendientes: [None; AVISOS_MAX + 1],
+            avisos_offset_y: tema::Muelle::nuevo(0.0, tema::M_SUAVE),
             estado_desde: ahora - ESTADO_TOTAL,
             medio_desde: None,
-            candado: crate::icono::desde_svg(CANDADO),
             flecha: crate::icono::desde_svg(FLECHA),
             icono_huella: crate::icono::desde_svg(HUELLA),
             wifi: crate::icono::desde_svg(WIFI),
@@ -680,6 +805,17 @@ impl Bloqueo {
     // 0.1.0
     pub fn aplicar_config(&mut self, config: crate::config::Bloqueo) {
         self.config = config;
+        self.sincronizar_avisos_offset_y();
+        if !self.entrada_animada() {
+            self.avisos_entrada_bloqueo = false;
+            self.avisos_entrada.fijar(1.0);
+            let destino = if self.avisos_abiertos { 1.0 } else { 0.0 };
+            self.avisos_apertura.fijar(destino);
+            for m in &mut self.avisos_tarjetas {
+                m.fijar(destino);
+            }
+            self.avisos_pendientes = [None; AVISOS_MAX + 1];
+        }
     }
 
     // 0.1.0
@@ -701,30 +837,17 @@ impl Bloqueo {
                 0.0,
                 h * self.config.reloj_y,
                 w,
-                self.config.reloj_tamano * 1.3 + if self.config.fecha { FECHA * 1.3 } else { 0.0 },
+                crate::reloj_bloqueo::alto(&self.config),
             ),
-            Capa::Acceso => {
-                let ancho = (CAMPO + 100.0).max(self.avatar_tamano(h) + 40.0).min(w);
-                let alto = self.avatar_tamano(h)
-                    + if self.config.nombre {
-                        12.0 + ALTO_NOMBRE
-                    } else {
-                        0.0
-                    }
-                    + 16.0
-                    + ALTO_CAMPO
-                    + 10.0
-                    + 40.0
-                    + ALTO_HUELLA;
-                ((w - ancho) / 2.0, self.acceso_y(h), ancho, alto)
-            }
+            // El grupo puede moverse por toda la salida sin recortar los avisos del acceso.
+            Capa::Acceso => (0.0, 0.0, w, h),
             Capa::Medios if self.config.medios && !self.medios.is_empty() => {
-                let ancho = MEDIOS_ANCHO.min(w);
+                let ancho = self.ancho_medios().min(w);
                 (
-                    (w - ancho) / 2.0,
+                    (w - ancho) * self.config.medios_x,
                     self.medios_y_asentada(h),
                     ancho,
-                    self.medios.len().min(2) as f32 * (MEDIOS_ALTO + 10.0),
+                    self.alto_medios(),
                 )
             }
             Capa::Medios => return None,
@@ -737,6 +860,57 @@ impl Bloqueo {
                 320.0_f32.min(h),
             ),
             Capa::Energia => return None,
+            Capa::AvisosResumen
+            | Capa::AvisosCabecera
+            | Capa::Aviso0
+            | Capa::Aviso1
+            | Capa::Aviso2
+            | Capa::AvisosMas
+                if self.avisos.is_empty() =>
+            {
+                return None;
+            }
+            Capa::AvisosResumen => (
+                self.avisos_x(pantalla),
+                self.medios_y_asentada(h),
+                AVISOS_ANCHO,
+                AVISOS_PLEGADO,
+            ),
+            Capa::AvisosCabecera => (
+                self.avisos_x(pantalla),
+                self.medios_y_asentada(h),
+                AVISOS_ANCHO,
+                AVISOS_CABECERA,
+            ),
+            Capa::Aviso0 | Capa::Aviso1 | Capa::Aviso2 => {
+                let i = capa.indice_aviso().expect("solo Aviso0..Aviso2");
+                if i >= self.avisos.len().min(AVISOS_MAX) {
+                    return None;
+                }
+                (
+                    self.avisos_x(pantalla),
+                    self.medios_y_asentada(h)
+                        + AVISOS_CABECERA
+                        + AVISOS_HUECO
+                        + i as f32 * (AVISO_ALTO + AVISOS_HUECO),
+                    AVISOS_ANCHO,
+                    AVISO_ALTO,
+                )
+            }
+            Capa::AvisosMas => {
+                if self.avisos.len() <= AVISOS_MAX {
+                    return None;
+                }
+                (
+                    self.avisos_x(pantalla),
+                    self.medios_y_asentada(h)
+                        + AVISOS_CABECERA
+                        + AVISOS_HUECO
+                        + AVISOS_MAX as f32 * (AVISO_ALTO + AVISOS_HUECO),
+                    AVISOS_ANCHO,
+                    20.0,
+                )
+            }
         };
         Some((x, y, ancho, alto.min((h - y).max(1.0))))
     }
@@ -746,17 +920,25 @@ impl Bloqueo {
     /// Sin esto la hora se quedaba en la del momento de bloquear: se fijaba al
     /// crear el bloqueo y nadie volvía a tocarla.
     // añadido en la 0.2.0
+    fn cambiar_hora(&mut self, hora: String) -> bool {
+        let cambio = self.hora != hora;
+        if cambio && self.config.animaciones && !tema::efectos_reducidos() {
+            self.hora_desde = Some(Instant::now());
+        }
+        self.hora = hora;
+        cambio
+    }
+
     pub fn refrescar(&mut self, hora: String, fecha: String) -> bool {
         let bateria = crate::Battery::read(false).map(|b| crate::bateria_sobre_fondo(&b));
         let red = crate::Network::read();
         let cifra = |b: &Option<(crate::icono::Icono, (f32, f32), String, Color)>| {
             b.as_ref().map(|(_, _, c, t)| (c.clone(), *t))
         };
-        let cambio = self.hora != hora
+        let cambio = self.cambiar_hora(hora)
             || self.fecha != fecha
             || cifra(&self.bateria) != cifra(&bateria)
             || self.red != red;
-        self.hora = hora;
         self.fecha = fecha;
         self.bateria = bateria;
         self.red = red;
@@ -765,7 +947,71 @@ impl Bloqueo {
 
     // añadido en la 0.2.0
     pub fn entradas(&self) -> [f32; 4] {
-        self.entrada.map(|m| m.valor().clamp(0.0, 1.0))
+        let mut entradas = self.entrada.map(|m| m.valor().clamp(0.0, 1.0));
+        // Se transforma la textura ya dibujada; no se rasterizan cifras en cada fotograma.
+        if self.config.animaciones && !tema::efectos_reducidos() {
+            if let Some(desde) = self.hora_desde {
+                let avance = tema::C_ENTRADA.eval(tema::fraccion(desde.elapsed(), tema::D_POPOVER));
+                entradas[0] *= 0.75 + 0.25 * avance;
+            }
+        }
+        entradas
+    }
+
+    // añadido en la 0.2.4 -- transforma en GPU sin re-rasterizar en tiny-skia.
+    pub fn transformacion_capa(&self, capa: Capa) -> (f32, f32, f32, f32) {
+        let entradas = self.entradas();
+        match capa {
+            Capa::Reloj => (entradas[0], 1.0, 0.0, (1.0 - entradas[0]) * 22.0),
+            Capa::Acceso => (entradas[1], 1.0, 0.0, (1.0 - entradas[1]) * 22.0),
+            Capa::Medios => {
+                let avance = entradas[2]
+                    * if self.medios.is_empty() {
+                        1.0
+                    } else {
+                        self.medio_avance()
+                    };
+                (avance, 1.0, 0.0, (1.0 - avance) * 22.0)
+            }
+            Capa::Energia => (entradas[3], 1.0, 0.0, (1.0 - entradas[3]) * 22.0),
+            Capa::AvisosResumen
+            | Capa::AvisosCabecera
+            | Capa::Aviso0
+            | Capa::Aviso1
+            | Capa::Aviso2
+            | Capa::AvisosMas => {
+                let entrada = self.avisos_entrada.valor().clamp(0.0, 1.0);
+                let base_y = self.avisos_offset_y.valor() + (1.0 - entrada) * 16.0;
+                let p = self.avisos_apertura.valor().clamp(0.0, 1.0);
+                match capa {
+                    Capa::AvisosResumen => {
+                        let alfa = (1.0 - p * 2.5).clamp(0.0, 1.0) * entrada;
+                        (alfa, 1.0 - 0.03 * p, 0.0, base_y - 8.0 * p)
+                    }
+                    Capa::AvisosCabecera => {
+                        let t = ((p - 0.15) / 0.85).clamp(0.0, 1.0);
+                        (t * entrada, 1.0, 0.0, base_y + (1.0 - t) * 8.0)
+                    }
+                    Capa::Aviso0 | Capa::Aviso1 | Capa::Aviso2 => {
+                        let i = capa.indice_aviso().expect("solo Aviso0..Aviso2");
+                        let t = self.avisos_tarjetas[i].valor().clamp(0.0, 1.0);
+                        let recorrido = 18.0 + i as f32 * 16.0;
+                        let escala_ini = 0.96 - i as f32 * 0.015;
+                        (
+                            t * entrada,
+                            escala_ini + (1.0 - escala_ini) * t,
+                            0.0,
+                            base_y - recorrido * (1.0 - t),
+                        )
+                    }
+                    Capa::AvisosMas => {
+                        let t = self.avisos_tarjetas[AVISOS_MAX].valor().clamp(0.0, 1.0);
+                        (t * entrada, 1.0, 0.0, base_y - 24.0 * (1.0 - t))
+                    }
+                    _ => (0.0, 1.0, 0.0, 0.0),
+                }
+            }
+        }
     }
 
     // añadido en la 0.2.0
@@ -773,6 +1019,13 @@ impl Bloqueo {
         if self.vuelta_pendiente {
             self.devolver_hundido(ahora);
         }
+        // Leer el avatar y rasterizar las capas no debe consumir la entrada.
+        if self.entrada_desde.is_none() {
+            for muelle in &mut self.entrada {
+                muelle.ir_a_en(1.0, ahora);
+            }
+        }
+        let desde = *self.entrada_desde.get_or_insert(ahora);
         let animada = self.entrada_animada();
         let mut cambio = false;
         for (indice, muelle) in self.entrada.iter_mut().enumerate() {
@@ -780,12 +1033,59 @@ impl Bloqueo {
             if !animada {
                 cambio |= muelle.valor() != 1.0;
                 muelle.fijar(1.0);
-            } else if ahora.duration_since(self.entrada_desde) < retraso {
-                muelle.fijar(0.0);
-                muelle.ir_a(1.0);
-            } else {
-                cambio |= muelle.avanzar(ahora);
+            } else if ahora.saturating_duration_since(desde) >= retraso {
+                // El desfase pertenece al reloj de cada capa. Así se conserva
+                // aunque entre dos fotogramas venza más de un retraso.
+                cambio |= muelle.avanzar(ahora - retraso);
             }
+        }
+        if !animada {
+            if self.avisos_entrada_bloqueo || self.avisos_entrada.valor() != 1.0 {
+                self.avisos_entrada.fijar(1.0);
+                cambio = true;
+            }
+            self.avisos_entrada_bloqueo = false;
+            let destino = if self.avisos_abiertos { 1.0 } else { 0.0 };
+            if self.avisos_apertura.valor() != destino {
+                self.avisos_apertura.fijar(destino);
+                cambio = true;
+            }
+            for m in &mut self.avisos_tarjetas {
+                if m.valor() != destino {
+                    m.fijar(destino);
+                    cambio = true;
+                }
+            }
+            self.avisos_pendientes = [None; AVISOS_MAX + 1];
+            let offset_obj = self.avisos_offset_y_objetivo();
+            if self.avisos_offset_y.valor() != offset_obj {
+                self.avisos_offset_y.fijar(offset_obj);
+                cambio = true;
+            }
+            return cambio;
+        }
+        if self.avisos_entrada_bloqueo {
+            let retraso = Duration::from_millis(210);
+            if ahora.saturating_duration_since(desde) >= retraso {
+                self.avisos_entrada_bloqueo = false;
+                self.avisos_entrada.ir_a_en(1.0, desde + retraso);
+                cambio |= self.avisos_entrada.avanzar(ahora);
+            }
+        } else {
+            cambio |= self.avisos_entrada.avanzar(ahora);
+        }
+        cambio |= self.avisos_apertura.avanzar(ahora);
+        cambio |= self.avisos_offset_y.avanzar(ahora);
+        for (i, muelle) in self.avisos_tarjetas.iter_mut().enumerate() {
+            if let Some((inicio, destino, param)) = self.avisos_pendientes[i]
+                && ahora >= inicio
+            {
+                self.avisos_pendientes[i] = None;
+                muelle.poner_parametros(param);
+                muelle.ir_a_en(destino, inicio);
+                cambio = true;
+            }
+            cambio |= muelle.avanzar(ahora);
         }
         cambio
     }
@@ -822,91 +1122,113 @@ impl Bloqueo {
         };
 
         let familia = iced_core::font::Family::Name(self.config.reloj_fuente.familia());
-        let mut reloj = column![
-            text(self.hora.clone())
-                .size(self.config.reloj_tamano)
-                .font(iced_core::Font {
-                    family: familia,
-                    weight: grosor(self.config.reloj_grosor),
-                    ..iced_core::Font::DEFAULT
-                })
-                .color(Color {
-                    a: reloj_avance,
-                    ..Color::WHITE
-                })
-                .align_x(Horizontal::Center)
-                .width(Length::Fill)
-        ]
-        .align_x(Horizontal::Center);
+        let (lineas, periodo) = crate::reloj_bloqueo::contenido(&self.hora,
+            self.config.reloj_formato, self.config.reloj_diseno, t("es", "en") == "es");
+        let tamano = self.config.reloj_tamano * crate::reloj_bloqueo::escala(self.config.reloj_diseno);
+        let fuente_reloj = iced_core::Font { family: familia, weight: grosor(self.config.reloj_grosor), ..iced_core::Font::DEFAULT };
+        let fuente_fecha = iced_core::Font { family: familia, weight: iced_core::font::Weight::Medium, ..iced_core::Font::DEFAULT };
+        let mut ancho_reloj = lineas
+            .iter()
+            .map(|linea| crate::widget::ancho_con_fuente_avanzado(linea, tamano, fuente_reloj))
+            .fold(0.0_f32, f32::max);
+        if let Some(periodo) = periodo {
+            ancho_reloj = ancho_reloj.max(crate::widget::ancho_con_fuente_avanzado(
+                periodo,
+                self.config.reloj_tamano * 0.18,
+                fuente_fecha,
+            ));
+        }
+        if self.config.fecha {
+            ancho_reloj = ancho_reloj.max(crate::widget::ancho_con_fuente_avanzado(
+                &self.fecha,
+                FECHA,
+                fuente_fecha,
+            ));
+        }
+        let ancho_reloj = (ancho_reloj + 16.0).min(ancho);
+        // modificado en la 0.2.4 -- la fecha encima de la hora, como en iOS, y el
+        // bloque alineado hacia el lado al que se lleva: a la izquierda, la tinta
+        // de la fecha y la de la hora empiezan en la misma vertical.
+        let alinear = if self.config.reloj_x < 0.34 {
+            Horizontal::Left
+        } else if self.config.reloj_x > 0.66 {
+            Horizontal::Right
+        } else {
+            Horizontal::Center
+        };
+        let color_hora = match self.config.reloj_color {
+            crate::config::ColorReloj::Blanco => Color::WHITE,
+            crate::config::ColorReloj::Tono => tono_claro(),
+        };
+        let mut reloj = column![].align_x(alinear);
         if self.config.fecha {
             reloj = reloj.push(
                 text(self.fecha.clone())
                     .size(FECHA)
-                    .font(iced_core::Font {
-                        family: familia,
-                        weight: iced_core::font::Weight::Medium,
-                        ..iced_core::Font::DEFAULT
-                    })
+                    .font(fuente_fecha)
+                    .shaping(iced_core::text::Shaping::Advanced)
                     .color(Color {
-                        a: 0.75 * reloj_avance,
+                        a: 0.9 * reloj_avance,
                         ..Color::WHITE
                     })
-                    .align_x(Horizontal::Center)
+                    .align_x(alinear)
+                    .width(Length::Fill),
+            );
+        }
+        for linea in lineas {
+            reloj = reloj.push(
+                text(linea)
+                    .size(tamano)
+                    .font(fuente_reloj)
+                    .shaping(iced_core::text::Shaping::Advanced)
+                    .color(con_alfa(color_hora, reloj_avance))
+                    .align_x(alinear)
+                    .width(Length::Fill),
+            );
+        }
+        if let Some(periodo) = periodo {
+            reloj = reloj.push(
+                text(periodo)
+                    .size(self.config.reloj_tamano * 0.18)
+                    .font(fuente_fecha)
+                    .shaping(iced_core::text::Shaping::Advanced)
+                    .color(con_alfa(color_hora, reloj_avance))
+                    .align_x(alinear)
                     .width(Length::Fill),
             );
         }
         let reloj_y = pantalla.1 * self.config.reloj_y + (1.0 - reloj_avance) * 22.0;
+        // La posición recorre el espacio libre, igual que left/translateX en el editor.
+        let reloj_x = (ancho - ancho_reloj).max(0.0) * self.config.reloj_x;
         let capa_reloj = column![
             Space::new().height(Length::Fixed((reloj_y - origen_y).max(0.0))),
-            container(reloj)
-                .width(Length::Fixed(ancho))
-                .center_x(Length::Fill),
+            row![
+                Space::new().width(Length::Fixed(reloj_x)),
+                container(reloj).width(Length::Fixed(ancho_reloj)),
+            ],
         ]
         .width(Length::Fixed(ancho))
         .height(Length::Fixed(alto));
 
         let avatar = self.avatar_tamano(pantalla.1) * (0.90 + 0.10 * acceso_avance);
-        let mut acceso = column![self.avatar(avatar, acceso_avance)];
+        let altura_acceso = self.alto_acceso(pantalla.1);
+        let base_y = (self.acceso_y(pantalla.1) + self.config.avatar_dy * pantalla.1)
+            .clamp(0.0, (pantalla.1 - altura_acceso).max(0.0)) + (1.0 - acceso_avance) * 30.0;
+        let mut acceso = column![self.avatar(avatar, acceso_avance)].align_x(Horizontal::Center);
         if self.config.nombre {
-            acceso = acceso.push(Space::new().height(Length::Fixed(12.0))).push(
-                text(self.usuario.nombre.clone())
-                    .size(20.0)
-                    .font(iced_core::Font {
-                        weight: iced_core::font::Weight::Semibold,
-                        ..iced_core::Font::DEFAULT
-                    })
-                    .color(Color {
-                        a: acceso_avance,
-                        ..Color::WHITE
-                    }),
-            );
+            // modificado en la 0.2.4 -- 15 y pegado al avatar: forman una pieza.
+            acceso = acceso.push(Space::new().height(8.0)).push(
+                text(self.usuario.nombre.clone()).size(15.0)
+                    .font(iced_core::Font { weight: iced_core::font::Weight::Semibold, ..iced_core::Font::DEFAULT })
+                    .color(con_alfa(Color::WHITE, acceso_avance)));
         }
-        let acceso = acceso
-            .extend([
-                Space::new().height(Length::Fixed(16.0)).into(),
-                self.campo(acceso_avance),
-                Space::new().height(Length::Fixed(10.0)).into(),
-                self.mensaje(acceso_avance),
-                self.aviso_huella(acceso_avance),
-            ])
-            .align_x(Horizontal::Center);
-
-        let sacudida = self.sacudida();
-        let acceso_desplazado = row![
-            Space::new().width(Length::Fixed((sacudida * 2.0).max(0.0))),
-            acceso,
-            Space::new().width(Length::Fixed((-sacudida * 2.0).max(0.0))),
-        ]
-        .align_y(Vertical::Center);
-        let acceso_y = self.acceso_y(pantalla.1) + (1.0 - acceso_avance) * 30.0;
-        let capa_acceso = column![
-            Space::new().height(Length::Fixed((acceso_y - origen_y).max(0.0))),
-            container(acceso_desplazado)
-                .width(Length::Fixed(ancho))
-                .center_x(Length::Fill),
-        ]
-        .width(Length::Fixed(ancho))
-        .height(Length::Fixed(alto));
+        let acceso = acceso.push(Space::new().height(16.0)).push(self.campo(acceso_avance))
+            .push(Space::new().height(10.0)).push(self.mensaje(acceso_avance)).push(self.aviso_huella(acceso_avance));
+        let ancho_acceso = CAMPO.max(avatar).min(pantalla.0);
+        let izquierda = ((pantalla.0 - ancho_acceso) * self.config.avatar_x + self.sacudida() * 2.0).max(0.0);
+        let capa_acceso = column![Space::new().height(Length::Fixed((base_y - origen_y).max(0.0))),
+            row![Space::new().width(Length::Fixed(izquierda)), container(acceso).center_x(Length::Fixed(ancho_acceso))]]
+            .width(Length::Fixed(ancho)).height(Length::Fixed(alto));
 
         let mut capas = iced_widget::stack![];
         if capa.is_none_or(|c| c == Capa::Reloj) {
@@ -914,19 +1236,55 @@ impl Bloqueo {
         }
         if capa.is_none_or(|c| c == Capa::Acceso) {
             capas = capas.push(capa_acceso);
+            if capa.is_none() && !self.avisos.is_empty() {
+                let (ax, ay, _, _) = self.avisos_rect(pantalla, medios_avance);
+                capas = capas.push(
+                    column![
+                        Space::new().height(Length::Fixed((ay - origen_y).max(0.0))),
+                        row![Space::new().width(Length::Fixed(ax)), self.vista_avisos(acceso_avance)],
+                    ]
+                    .width(Length::Fixed(ancho))
+                    .height(Length::Fixed(alto)),
+                );
+            }
+        }
+        if let Some(c) = capa.filter(|c| c.es_aviso())
+            && !self.avisos.is_empty()
+        {
+            let contenido: Option<PanelElement<'_>> = match c {
+                Capa::AvisosResumen => Some(self.vista_avisos_resumen(1.0)),
+                Capa::AvisosCabecera => Some(self.vista_avisos_cabecera(1.0)),
+                Capa::Aviso0 | Capa::Aviso1 | Capa::Aviso2 => c
+                    .indice_aviso()
+                    .and_then(|i| self.avisos.get(i))
+                    .map(|a| self.vista_aviso_tarjeta(a, 1.0)),
+                Capa::AvisosMas if self.avisos.len() > AVISOS_MAX => {
+                    Some(self.vista_avisos_mas(1.0))
+                }
+                _ => None,
+            };
+            if let Some(contenido) = contenido {
+                capas = capas.push(
+                    container(contenido)
+                        .width(Length::Fixed(ancho))
+                        .height(Length::Fixed(alto)),
+                );
+            }
         }
         if capa.is_none_or(|c| c == Capa::Medios) && self.config.medios && !self.medios.is_empty() {
             let mut tarjetas = column![].align_x(Horizontal::Center);
-            for medio in self.medios.iter().take(2) {
-                tarjetas = tarjetas.push(self.tarjeta(medio, medios_avance));
-                tarjetas = tarjetas.push(Space::new().height(Length::Fixed(10.0)));
+            if self.isla_abierta {
+                for medio in self.medios.iter().take(2) {
+                    tarjetas = tarjetas.push(self.tarjeta(medio, medios_avance));
+                    tarjetas = tarjetas.push(Space::new().height(Length::Fixed(10.0)));
+                }
+            } else if let Some(medio) = self.medios.first() {
+                tarjetas = tarjetas.push(self.isla(medio, medios_avance));
             }
             let medios_y = self.medios_y_actual(pantalla.1, medios_avance);
             let capa_medios = column![
                 Space::new().height(Length::Fixed((medios_y - origen_y).max(0.0))),
-                container(tarjetas)
-                    .width(Length::Fixed(ancho))
-                    .center_x(Length::Fill),
+                row![Space::new().width(Length::Fixed(if capa.is_some() {0.0} else {(pantalla.0 - self.ancho_medios()).max(0.0) * self.config.medios_x})), tarjetas],
             ]
             .width(Length::Fixed(ancho))
             .height(Length::Fixed(alto));
@@ -970,7 +1328,8 @@ impl Bloqueo {
     }
 
     // added 0.2.3
-    const BAJO_AVATAR: f32 = 12.0 + ALTO_NOMBRE + 16.0 + ALTO_CAMPO + 10.0 + ALTO_MENSAJE + ALTO_HUELLA;
+    const BAJO_AVATAR: f32 =
+        8.0 + ALTO_NOMBRE + 16.0 + ALTO_CAMPO + 10.0 + ALTO_MENSAJE + ALTO_HUELLA;
 
     /// Dónde empieza el bloque de acceso: la fracción de la configuración,
     /// subida lo justo para que quepa debajo la tarjeta de medios.
@@ -983,7 +1342,8 @@ impl Bloqueo {
     // added 0.2.3
     fn acceso_y(&self, alto_pantalla: f32) -> f32 {
         let y = alto_pantalla * self.config.acceso_y;
-        if !self.config.medios {
+        // modificado en la 0.2.4 -- solo si la música va debajo, en su columna.
+        if !self.config.medios || !self.medios_junto_al_acceso() {
             return y;
         }
         y.min(alto_pantalla - Self::BAJO_ACCESO - self.alto_acceso(alto_pantalla))
@@ -1002,12 +1362,11 @@ impl Bloqueo {
     // added 0.2.3
     fn avatar_tamano(&self, alto_pantalla: f32) -> f32 {
         let completo = self.config.avatar_tamano;
-        if !self.config.medios {
+        if !self.config.medios || !self.medios_junto_al_acceso() {
             return completo;
         }
         let fin_reloj = alto_pantalla * self.config.reloj_y
-            + self.config.reloj_tamano * 1.3
-            + if self.config.fecha { FECHA * 1.3 } else { 0.0 }
+            + crate::reloj_bloqueo::alto(&self.config)
             + 16.0;
         let cabe = alto_pantalla - Self::BAJO_ACCESO - Self::BAJO_AVATAR - fin_reloj;
         completo.min(cabe).max(72.0_f32.min(completo))
@@ -1030,16 +1389,16 @@ impl Bloqueo {
     /// en qué punto de la animación está, que es lo único que hace falta en
     /// los tests de abajo.
     // 0.1.0
+    // modificado en la 0.2.4 -- sin piso si la música va a un lado y no
+    // comparte columna con el acceso: es lo que deja ponerla bajo el reloj.
     fn medios_y_asentada(&self, alto_pantalla: f32) -> f32 {
         let acceso_fin = self.acceso_y(alto_pantalla) + self.alto_acceso(alto_pantalla);
-        let piso = acceso_fin + MARGEN_MEDIOS;
-        // modified 0.2.3 -- techo en el centro del hueco, no a 24 del borde
-        // Tampoco baja más que el centro del hueco que deja el acceso: con
-        // `medios_y` = 0,856 se quedaba a 24 px del borde y se veía pegada
-        // abajo. Centrada, el aire de arriba y el de abajo son el
-        // mismo. El piso manda sobre este techo, porque tapar la contraseña
-        // es peor.
-        let techo = acceso_fin + (alto_pantalla - acceso_fin - MEDIOS_ALTO) / 2.0;
+        let piso = if self.medios_junto_al_acceso() {
+            acceso_fin + MARGEN_MEDIOS
+        } else {
+            0.0
+        };
+        let techo = alto_pantalla - MEDIOS_ALTO - MARGEN_INFERIOR;
         (alto_pantalla * self.config.medios_y).min(techo).max(piso)
     }
 
@@ -1053,6 +1412,180 @@ impl Bloqueo {
     /// se dibujaba hasta 28 px más abajo de donde el clic la buscaba: tocar
     /// play nada más pulsar Meta+L no hacía nada hasta que la entrada
     /// terminaba de asentarse.
+    /// Si la tarjeta de música, desplegada, cae en la misma franja horizontal
+    /// que el bloque de acceso. Se mide en un ancho de referencia de 1280
+    /// lógicos: las fracciones guardadas son de la composición, no de píxeles.
+    // añadido en la 0.2.4
+    fn medios_junto_al_acceso(&self) -> bool {
+        let ancho = 1280.0;
+        let m0 = (ancho - MEDIOS_ANCHO) * self.config.medios_x;
+        let a0 = (ancho - CAMPO) * self.config.avatar_x;
+        m0 < a0 + CAMPO && a0 < m0 + MEDIOS_ANCHO
+    }
+
+    // añadido en la 0.2.4
+    fn ancho_medios(&self) -> f32 {
+        if self.isla_abierta { MEDIOS_ANCHO } else { ISLA_ANCHO }
+    }
+
+    // añadido en la 0.2.4
+    fn alto_medios(&self) -> f32 {
+        if self.isla_abierta {
+            self.medios.len().min(2) as f32 * (MEDIOS_ALTO + 10.0)
+        } else {
+            ISLA_ALTO
+        }
+    }
+
+    // añadido en la 0.2.4
+    fn avisos_x(&self, pantalla: (f32, f32)) -> f32 {
+        let hay_musica = self.config.medios && !self.medios.is_empty();
+        let x = if hay_musica {
+            (pantalla.0 - self.ancho_medios()).max(0.0) * self.config.medios_x
+        } else {
+            (pantalla.0 - AVISOS_ANCHO).max(0.0) * self.config.medios_x
+        };
+        x.min((pantalla.0 - AVISOS_ANCHO).max(0.0))
+    }
+
+    // añadido en la 0.2.4
+    fn avisos_offset_y_objetivo(&self) -> f32 {
+        if self.config.medios && !self.medios.is_empty() {
+            self.alto_medios() + AVISOS_TRAS_ISLA
+        } else {
+            0.0
+        }
+    }
+
+    // añadido en la 0.2.4
+    fn sincronizar_avisos_offset_y(&mut self) {
+        let objetivo = self.avisos_offset_y_objetivo();
+        if !self.entrada_animada() || self.entrada_desde.is_none() {
+            self.avisos_offset_y.fijar(objetivo);
+        } else {
+            self.avisos_offset_y.ir_a(objetivo);
+        }
+    }
+
+    // añadido en la 0.2.4 -- muelle crítico al abrir/cerrar avisos, interrumpible en caliente.
+    fn poner_avisos_abiertos(&mut self, abrir: bool) {
+        self.avisos_abiertos = abrir;
+        let destino = if abrir { 1.0 } else { 0.0 };
+        if !self.entrada_animada() {
+            self.avisos_apertura.fijar(destino);
+            for m in &mut self.avisos_tarjetas {
+                m.fijar(destino);
+            }
+            self.avisos_pendientes = [None; AVISOS_MAX + 1];
+            return;
+        }
+        let ahora = Instant::now();
+        self.avisos_apertura.avanzar(ahora);
+        // Entrada : salida ≈ 1 : 0,7 (M_SUAVE 0,315 s vs M_RAPIDO 0,21 s).
+        let param = if abrir { tema::M_SUAVE } else { tema::M_RAPIDO };
+        self.avisos_apertura.poner_parametros(param);
+        self.avisos_apertura.ir_a(destino);
+
+        let visibles = self.avisos.len().min(AVISOS_MAX)
+            + usize::from(self.avisos.len() > AVISOS_MAX);
+        let ultimo_visible = visibles.saturating_sub(1);
+
+        for (i, muelle) in self.avisos_tarjetas.iter_mut().enumerate() {
+            muelle.avanzar(ahora);
+            if !muelle.quieto() {
+                // Interrumpida a mitad de recorrido: invertir al instante sin retraso.
+                self.avisos_pendientes[i] = None;
+                muelle.poner_parametros(param);
+                muelle.ir_a(destino);
+            } else if (muelle.destino() - destino).abs() < 0.001 {
+                self.avisos_pendientes[i] = None;
+            } else {
+                let retraso = if abrir {
+                    Duration::from_millis(25 * i as u64)
+                } else {
+                    Duration::from_millis(15 * ultimo_visible.saturating_sub(i) as u64)
+                };
+                if retraso.is_zero() {
+                    self.avisos_pendientes[i] = None;
+                    muelle.poner_parametros(param);
+                    muelle.ir_a(destino);
+                } else {
+                    self.avisos_pendientes[i] = Some((ahora + retraso, destino, param));
+                }
+            }
+        }
+    }
+
+    /// Dónde va la lista de avisos: bajo la isla, en su misma columna, o en su
+    /// sitio si no suena nada. Lo usan el dibujo y el clic.
+    // añadido en la 0.2.4
+    fn avisos_rect(&self, pantalla: (f32, f32), _medios_avance: f32) -> (f32, f32, f32, f32) {
+        let x = self.avisos_x(pantalla);
+        let y = self.medios_y_asentada(pantalla.1) + self.avisos_offset_y.valor();
+        let alto = if self.avisos_abiertos {
+            let n = self.avisos.len().min(AVISOS_MAX);
+            AVISOS_CABECERA + AVISOS_HUECO + n as f32 * (AVISO_ALTO + AVISOS_HUECO)
+                + if self.avisos.len() > AVISOS_MAX { 20.0 } else { 0.0 }
+        } else {
+            AVISOS_PLEGADO
+        };
+        (x, y, AVISOS_ANCHO, alto)
+    }
+
+    /// Las notificaciones de ahora. `true` si cambia lo que se ve.
+    // añadido en la 0.2.4
+    pub fn poner_avisos(&mut self, avisos: Vec<AvisoBloqueo>) -> bool {
+        let antes: Vec<(&str, Instant)> = self.avisos.iter().map(|a| (a.app.as_str(), a.llegada)).collect();
+        let igual = antes.len() == avisos.len()
+            && antes.iter().zip(&avisos).all(|((app, l), b)| *app == b.app && *l == b.llegada);
+        if igual {
+            return false;
+        }
+        let estaba_vacio = self.avisos.is_empty();
+        let primero_cambio = self.avisos.first().map(|a| (a.app.as_str(), a.llegada))
+            != avisos.first().map(|a| (a.app.as_str(), a.llegada));
+        self.avisos = avisos;
+        if self.avisos.is_empty() {
+            self.avisos_abiertos = false;
+            self.avisos_entrada_bloqueo = false;
+            self.avisos_apertura.fijar(0.0);
+            for m in &mut self.avisos_tarjetas {
+                m.fijar(0.0);
+            }
+            self.avisos_pendientes = [None; AVISOS_MAX + 1];
+            return true;
+        }
+        if self.entrada_desde.is_some() {
+            if estaba_vacio {
+                self.avisos_entrada_bloqueo = false;
+                self.avisos_offset_y.fijar(self.avisos_offset_y_objetivo());
+                if self.entrada_animada() {
+                    self.avisos_entrada.fijar(0.0);
+                    self.avisos_entrada.ir_a(1.0);
+                } else {
+                    self.avisos_entrada.fijar(1.0);
+                }
+            } else if primero_cambio && self.entrada_animada() {
+                if self.avisos_abiertos {
+                    self.avisos_pendientes[0] = None;
+                    self.avisos_tarjetas[0].poner_parametros(tema::M_SUAVE);
+                    self.avisos_tarjetas[0].fijar(0.0);
+                    self.avisos_tarjetas[0].ir_a(1.0);
+                    if self.avisos.len() > AVISOS_MAX && self.avisos_tarjetas[AVISOS_MAX].destino() < 0.5 {
+                        self.avisos_pendientes[AVISOS_MAX] = None;
+                        self.avisos_tarjetas[AVISOS_MAX].poner_parametros(tema::M_SUAVE);
+                        self.avisos_tarjetas[AVISOS_MAX].ir_a(1.0);
+                    }
+                } else {
+                    self.avisos_entrada_bloqueo = false;
+                    self.avisos_entrada.fijar(0.35);
+                    self.avisos_entrada.ir_a(1.0);
+                }
+            }
+        }
+        true
+    }
+
     // 0.1.0
     fn medios_y_actual(&self, alto_pantalla: f32, medios_avance: f32) -> f32 {
         self.medios_y_asentada(alto_pantalla) + (1.0 - medios_avance) * 28.0
@@ -1108,7 +1641,7 @@ impl Bloqueo {
             Huella::NoCoincide => ESTADO_TOTAL,
             Huella::Reconocida => D_RECONOCIDA,
             Huella::Aviso(_) => PULSO_HUELLA,
-            Huella::Callada => return 0.0,
+            Huella::Callada | Huella::Lista => return 0.0,
         };
         let elapsed = self.huella_desde.elapsed();
         if elapsed >= duracion {
@@ -1125,7 +1658,7 @@ impl Bloqueo {
     // 0.1.0
     fn aviso_huella<'a>(&self, alfa: f32) -> PanelElement<'a> {
         let (texto, senal) = match self.huella {
-            Huella::Callada => ("", None),
+            Huella::Callada | Huella::Lista => ("", None),
             Huella::Aviso(texto) => (texto, None),
             // En rojo como la contraseña mala, y diciendo que PAM sigue
             // escuchando: no hace falta hacer nada más que volver a poner el
@@ -1262,6 +1795,7 @@ impl Bloqueo {
         let cancion = |m: &[Medio]| m.first().map(|m| (m.bus.clone(), m.titulo.clone()));
         let otra = cancion(&self.medios) != cancion(&nuevos);
         self.medios = nuevos;
+        self.sincronizar_avisos_offset_y();
         // Una tarjeta que llega unas décimas después del bloqueo entra desde
         // cero, no aparece ya terminada en mitad de la pantalla. Solo al
         // llegar otra canción: con la lectura de cada segundo, la misma
@@ -1323,20 +1857,8 @@ impl Bloqueo {
                 t("Bloq Mayús está activado", "Caps Lock is on").to_string(),
                 Some(tema::amarillo()),
             ),
-            // El aviso de la huella ya dice «o introduce tu contraseña»; con los
-            // dos renglones seguidos el mismo ruego salía dos veces.
-            Estado::Escribiendo
-                if self.escritos == 0 && !matches!(self.huella, Huella::Aviso(_)) =>
-            {
-                (
-                    t(
-                        "Introduce tu contraseña para desbloquear",
-                        "Enter your password to unlock",
-                    )
-                    .to_string(),
-                    None,
-                )
-            }
+            // modificado en la 0.2.4 -- sin ruego en reposo: el campo ya dice
+            // «Contraseña» y lleva la huella dentro si hay lector.
             Estado::Escribiendo => (String::new(), None),
         };
         aviso(texto_estado, senal, alfa)
@@ -1376,17 +1898,33 @@ impl Bloqueo {
     /// apagando el equipo sin querer.
     // 0.1.0
     pub fn pulsar(&mut self, x: f32, y: f32, pantalla: (f32, f32)) -> (Option<Peticion>, bool) {
+        let (peticion, cambio, _) = self.pulsar_capas(x, y, pantalla);
+        (peticion, cambio)
+    }
+
+    /// Igual que [`Self::pulsar`], indicando además qué capas cambiaron de
+    /// contenido y necesitan repintarse en CPU. Abrir o plegar avisos anima en
+    /// GPU y devuelve la lista vacía.
+    // añadido en la 0.2.4
+    pub fn pulsar_capas(
+        &mut self,
+        x: f32,
+        y: f32,
+        pantalla: (f32, f32),
+    ) -> (Option<Peticion>, bool, Vec<Capa>) {
         if let Some((peticion, c)) = &self.confirmacion {
             let (cw, ch) = c.size();
-            let resultado = c.pulsar(
-                x - (pantalla.0 - cw) / 2.0,
-                y - (pantalla.1 - ch) / 2.0,
-            );
+            let resultado = c.pulsar(x - (pantalla.0 - cw) / 2.0, y - (pantalla.1 - ch) / 2.0);
             let accion = resultado.filter(|si| *si).map(|_| *peticion);
             if resultado.is_some() {
                 self.confirmacion = None;
             }
-            return (accion, resultado.is_some());
+            let capas = if resultado.is_some() {
+                vec![Capa::Energia]
+            } else {
+                Vec::new()
+            };
+            return (accion, resultado.is_some(), capas);
         }
         let dentro =
             |r: (f32, f32, f32, f32)| x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3;
@@ -1395,11 +1933,11 @@ impl Bloqueo {
                 if dentro(self.entrada_energia(i, pantalla)) {
                     self.cerrar_menu();
                     let Some(energia) = peticion.energia() else {
-                        return (Some(*peticion), true);
+                        return (Some(*peticion), true, vec![Capa::Energia]);
                     };
                     self.confirmacion =
                         Some((*peticion, crate::confirmacion::Confirmacion::new(energia)));
-                    return (None, true);
+                    return (None, true, vec![Capa::Energia]);
                 }
             }
         }
@@ -1410,12 +1948,12 @@ impl Bloqueo {
                 self.menu = true;
                 self.menu_desde = Some((std::time::Instant::now(), true));
             }
-            return (None, true);
+            return (None, true, vec![Capa::Energia]);
         }
         if self.en_barra(x, y, pantalla) {
             self.arrastre = Some(self.fraccion_barra(x, pantalla));
             self.engordar_barra();
-            return (None, true);
+            return (None, true, vec![Capa::Medios]);
         }
         // modified 0.2.3 -- se hunde al apretar y actúa al soltar
         let mando = self
@@ -1428,11 +1966,72 @@ impl Bloqueo {
             self.hundido.ir_a(1.0);
             self.hundido_desde = Instant::now();
             self.vuelta_pendiente = false;
-            return (None, true);
+            return (None, true, vec![Capa::Medios]);
+        }
+        // añadido en la 0.2.4 -- la isla y los avisos se despliegan al tocarlos
+        // y se pliegan al tocar fuera, como los menús: lo abierto nunca se
+        // queda tapando la pantalla.
+        let mut cambio = false;
+        let mut capas = Vec::new();
+        let avisos_r = (!self.avisos.is_empty()).then(|| self.avisos_rect(pantalla, self.medio_avance()));
+        if self.config.medios && !self.medios.is_empty() {
+            let (tx, ty) = self.en_tarjeta(x, y, pantalla);
+            let dentro_isla = tx >= 0.0 && tx <= self.ancho_medios() && ty >= 0.0 && ty <= self.alto_medios();
+            if dentro_isla && !self.isla_abierta {
+                self.isla_abierta = true;
+                self.poner_avisos_abiertos(false);
+                self.medio_desde = Some(Instant::now());
+                self.sincronizar_avisos_offset_y();
+                let menu_abierto = self.menu;
+                self.cerrar_menu();
+                capas.push(Capa::Medios);
+                if menu_abierto {
+                    capas.push(Capa::Energia);
+                }
+                return (None, true, capas);
+            }
+            if !dentro_isla && self.isla_abierta {
+                self.isla_abierta = false;
+                self.medio_desde = Some(Instant::now());
+                self.sincronizar_avisos_offset_y();
+                capas.push(Capa::Medios);
+                cambio = true;
+            }
+        }
+        if let Some(r) = avisos_r {
+            let dentro_avisos = dentro(r);
+            if !self.avisos_abiertos && dentro_avisos {
+                self.poner_avisos_abiertos(true);
+                if self.isla_abierta {
+                    self.isla_abierta = false;
+                    self.medio_desde = Some(Instant::now());
+                    self.sincronizar_avisos_offset_y();
+                    if !capas.contains(&Capa::Medios) {
+                        capas.push(Capa::Medios);
+                    }
+                }
+                if self.menu {
+                    self.cerrar_menu();
+                    capas.push(Capa::Energia);
+                }
+                return (None, true, capas);
+            }
+            if self.avisos_abiertos {
+                // «Plegar» es la cabecera entera; tocar una tarjeta no hace nada:
+                // abrir la aplicación pide desbloquear antes.
+                let en_cabecera = y >= r.1 && y <= r.1 + AVISOS_CABECERA && x >= r.0 && x <= r.0 + r.2;
+                if !dentro_avisos || en_cabecera {
+                    self.poner_avisos_abiertos(false);
+                    cambio = true;
+                }
+            }
         }
         let estaba_abierto = self.menu;
         self.cerrar_menu();
-        (None, estaba_abierto)
+        if estaba_abierto {
+            capas.push(Capa::Energia);
+        }
+        (None, estaba_abierto || cambio, capas)
     }
 
     /// Lo que hace un mando al soltarlo. `true` si cambió algo que se ve.
@@ -1477,6 +2076,21 @@ impl Bloqueo {
             return None;
         }
         let (x, y) = self.en_tarjeta(x, y, pantalla);
+        // añadido en la 0.2.4 -- plegada, los dos mandos de la derecha de la píldora.
+        if !self.isla_abierta {
+            if !(0.0..=ISLA_ALTO).contains(&y) {
+                return None;
+            }
+            let siguiente = ISLA_ANCHO - ISLA_PAD - ISLA_BOTON;
+            let pausa = siguiente - ISLA_BOTON;
+            return if (siguiente..=ISLA_ANCHO).contains(&x) {
+                Some(crate::medios::Orden::Siguiente)
+            } else if (pausa..siguiente).contains(&x) {
+                Some(crate::medios::Orden::Alternar)
+            } else {
+                None
+            };
+        }
         if !(MEDIOS_CONTROLES_Y..=MEDIOS_CONTROLES_Y + MEDIOS_CONTROL).contains(&y) {
             return None;
         }
@@ -1498,7 +2112,7 @@ impl Bloqueo {
     /// los cinco mandos.
     // añadido en la 0.2.3
     fn lateral_en(&self, x: f32, y: f32, pantalla: (f32, f32)) -> Option<Lateral> {
-        if !self.config.medios || self.medios.is_empty() || !self.con_modos() {
+        if !self.config.medios || self.medios.is_empty() || !self.con_modos() || !self.isla_abierta {
             return None;
         }
         let (x, y) = self.en_tarjeta(x, y, pantalla);
@@ -1520,7 +2134,7 @@ impl Bloqueo {
     // añadido en la 0.2.3
     fn en_tarjeta(&self, x: f32, y: f32, pantalla: (f32, f32)) -> (f32, f32) {
         (
-            x - (pantalla.0 - MEDIOS_ANCHO) / 2.0,
+            x - (pantalla.0 - self.ancho_medios()) * self.config.medios_x,
             y - self.medios_y_actual(pantalla.1, self.medio_avance()),
         )
     }
@@ -1543,6 +2157,7 @@ impl Bloqueo {
                 .is_some_and(|m| m.duracion.is_some_and(|d| d > 0));
         let (x, y) = self.en_tarjeta(x, y, pantalla);
         con_duracion
+            && self.isla_abierta
             && (MEDIOS_BARRA_Y - 8.0..=MEDIOS_BARRA_Y + MEDIOS_BARRA_FILA + 8.0).contains(&y)
             && (MEDIOS_BARRA_X - 8.0..=MEDIOS_BARRA_X + MEDIOS_BARRA_W + 8.0).contains(&x)
     }
@@ -1682,15 +2297,32 @@ impl Bloqueo {
         }
     }
 
+    // añadido en la 0.2.4 -- muelles de avisos vivos en GPU (sin re-rasterizar en CPU).
+    pub fn avisos_animando(&self) -> bool {
+        if !self.entrada_animada() || self.avisos.is_empty() {
+            return false;
+        }
+        self.avisos_entrada_bloqueo
+            || !self.avisos_entrada.quieto()
+            || !self.avisos_apertura.quieto()
+            || !self.avisos_offset_y.quieto()
+            || self.avisos_tarjetas.iter().any(|m| !m.quieto())
+            || self.avisos_pendientes.iter().any(Option::is_some)
+    }
+
     /// ¿Hay que seguir repintando el bloqueo?
     ///
     /// Mira si la animación **está en marcha**, no si existe: preguntar por
     /// `is_some()` deja al compositor dibujando para siempre.
     // 0.1.0
     pub fn animando(&self) -> bool {
-        self.contenido_animando()
+        (self.config.animaciones && !tema::efectos_reducidos()
+            && self.hora_desde.is_some_and(|desde| desde.elapsed() < tema::D_POPOVER))
+            || self.contenido_animando()
             || self.tarjeta_animando()
-            || (self.entrada_animada() && self.entrada.iter().any(|m| !m.quieto()))
+            || self.avisos_animando()
+            || (self.entrada_animada()
+                && (self.entrada_desde.is_none() || self.entrada.iter().any(|m| !m.quieto())))
             || (!self.medios.is_empty() && self.medio_avance() < 1.0)
     }
 
@@ -1709,7 +2341,7 @@ impl Bloqueo {
             Huella::NoCoincide => ESTADO_TOTAL,
             Huella::Reconocida => D_RECONOCIDA,
             Huella::Aviso(_) => PULSO_HUELLA,
-            Huella::Callada => Duration::ZERO,
+            Huella::Callada | Huella::Lista => Duration::ZERO,
         };
         let huella = self.config.animaciones
             && self.huella != Huella::Callada
@@ -1921,12 +2553,11 @@ impl Bloqueo {
             columna = columna.push(
                 container(filas)
                     .style(move |_| container::Style {
-                        // Más opaco que el campo: es un menú de acciones que
-                        // apagan el equipo, y leerlo no puede depender de lo que
-                        // haya en el fondo de pantalla.
+                        // Cristal sigue el ajuste común; Opaco conserva el
+                        // respaldo del menú de acciones de energía.
                         background: Some(
                             Color {
-                                a: 0.94 * alfa,
+                                a: if tema::cristal() { fondo_campo().a } else { 0.94 } * alfa,
                                 ..fondo_campo()
                             }
                             .into(),
@@ -1987,10 +2618,8 @@ impl Bloqueo {
                     .to_uppercase();
                 text(iniciales)
                     .size(lado * 0.34)
-                    .color(Color {
-                        a: alfa,
-                        ..Color::WHITE
-                    })
+                    .font(iced_core::Font { weight: iced_core::font::Weight::Semibold, ..iced_core::Font::DEFAULT })
+                    .color(con_alfa(tono_claro(), alfa))
                     .into()
             }
         };
@@ -2015,13 +2644,10 @@ impl Bloqueo {
             .center_y(Length::Fixed(lado))
             .clip(true)
             .style(move |_theme: &iced_widget::Theme| container::Style {
-                background: Some(
-                    Color {
-                        a: 0.55 * alfa,
-                        ..tema::acento()
-                    }
-                    .into(),
-                ),
+                // modificado en la 0.2.4 -- el contenedor del acento, opaco y
+                // oscuro: el azul vivo era lo que más gritaba de la pantalla y
+                // gastaba en algo que no se pulsa el color de las acciones.
+                background: Some(con_alfa(tono_oscuro(), alfa).into()),
                 border: Border {
                     radius: (lado / 2.0).into(),
                     width: ancho_aro,
@@ -2035,12 +2661,12 @@ impl Bloqueo {
     /// Cuántos puntos caben en el campo sin salirse.
     // 0.1.0
     fn caben(&self) -> usize {
-        // Quitando el candado con su aire (16 + 22 + 10) y el botón (36 + 6).
-        ((CAMPO - 90.0) / (PUNTO + 6.0)) as usize
+        // Quitando el margen izquierdo (20) y el botón con su aire (36 + 8).
+        ((CAMPO - 64.0) / (PUNTO + 6.0)) as usize
     }
 
-    /// El campo de contraseña: una sola píldora con el candado, los puntos y
-    /// el botón de entrar dentro.
+    /// El campo de contraseña: una sola píldora con los puntos y, a la
+    /// derecha, la huella en reposo o el botón de entrar al escribir.
     // 0.1.0
     fn campo<'a>(&self, alfa: f32) -> PanelElement<'a> {
         let visibles = self.escritos.min(self.caben());
@@ -2123,13 +2749,18 @@ impl Bloqueo {
                     a: 0.35,
                     ..tinta_campo()
                 },
-                _ => Color {
-                    a: 0.85,
-                    ..tema::acento()
-                },
+                // modificado en la 0.2.4 -- en reposo un filo fino del material:
+                // el anillo de acento era lo que más pesaba de la pantalla y
+                // aquí no hay otro sitio donde escribir.
+                _ => tema::material_borde(tema::alfa(tinta_campo(), 0.12)),
             },
             alfa,
         );
+        let ancho_borde = match self.estado {
+            Estado::Escribiendo | Estado::Comprobando
+                if !fallo_huella && self.huella != Huella::Reconocida => 1.0,
+            _ => 2.0,
+        };
         // El botón se enciende con el acento cuando hay algo que mandar. Vacío
         // no lleva a ninguna parte, y un botón encendido que no hace nada se
         // prueba dos veces antes de mirar el teclado.
@@ -2164,25 +2795,39 @@ impl Bloqueo {
             },
             ..Default::default()
         });
-        let dentro = row![
-            crate::icono::ver_teñido_propio(
-                &self.candado,
-                16.0,
-                Color {
-                    a: 0.6 * alfa,
-                    ..tinta_campo()
-                },
-            ),
-            Space::new().width(Length::Fixed(10.0)),
-            puntos,
-            Space::new().width(Length::Fill),
-            boton,
-        ]
-        .align_y(Vertical::Center);
+        // modificado en la 0.2.4 -- como el prototipo: vacío dice «Contraseña»
+        // y lleva la huella si hay lector; la flecha sale al escribir, que es
+        // cuando hay algo que mandar. El candado sobraba: ya es un bloqueo.
+        let vacio = self.escritos == 0 && self.estado != Estado::Comprobando;
+        let derecha: PanelElement<'a> = if !vacio {
+            boton.into()
+        } else if self.huella != Huella::Callada {
+            container(crate::icono::ver_teñido_propio(
+                &self.icono_huella,
+                20.0,
+                con_alfa(tinta_campo(), 0.85 * alfa),
+            ))
+            .width(Length::Fixed(BOTON))
+            .height(Length::Fixed(BOTON))
+            .center_x(Length::Fixed(BOTON))
+            .center_y(Length::Fixed(BOTON))
+            .into()
+        } else {
+            Space::new().width(Length::Fixed(BOTON)).into()
+        };
+        let mut dentro = row![puntos].align_y(Vertical::Center);
+        if vacio {
+            dentro = dentro.push(Space::new().width(Length::Fixed(4.0))).push(
+                text(t("Contraseña", "Password"))
+                    .size(15.0)
+                    .color(con_alfa(tinta_campo(), 0.6 * alfa)),
+            );
+        }
+        let dentro = dentro.push(Space::new().width(Length::Fill)).push(derecha);
         container(dentro)
             .width(Length::Fixed(CAMPO))
             .height(Length::Fixed(ALTO_CAMPO))
-            .padding(iced_core::Padding::ZERO.left(18.0).right(4.0))
+            .padding(iced_core::Padding::ZERO.left(20.0).right(4.0))
             // Fijo y no `Fill`: `center_y(Fill)` **fija la altura a Fill**, no
             // solo centra, y el campo se estiraba hasta ocupar media pantalla.
             .center_y(Length::Fixed(ALTO_CAMPO))
@@ -2190,7 +2835,7 @@ impl Bloqueo {
                 background: Some(con_alfa(fondo_campo(), alfa).into()),
                 border: Border {
                     radius: (ALTO_CAMPO / 2.0).into(),
-                    width: 2.0,
+                    width: ancho_borde,
                     color: borde,
                 },
                 ..Default::default()
@@ -2213,6 +2858,249 @@ impl Bloqueo {
     // 0.1.0
     // modified 0.1.1 -- tarjeta de música en blanco sobre cristal, sin seguir el tema
     // modificado en la 0.2.3 -- campo, menú y tarjeta siguen el tema claro
+    /// La isla plegada: carátula redonda, título y artista, pausa y siguiente.
+    // añadido en la 0.2.4
+    fn isla<'a>(&self, medio: &'a Medio, alfa: f32) -> PanelElement<'a> {
+        use crate::actividad::{PAUSA, PLAY, SIGUIENTE};
+        use iced_core::font::Weight;
+        let texto = con_alfa(tinta_campo(), alfa);
+        let texto2 = con_alfa(tinta_campo(), 0.6 * alfa);
+        let lado = ISLA_ALTO - 2.0 * ISLA_PAD;
+        let arte: PanelElement<'a> = match medio.caratula.clone() {
+            Some(h) => iced_widget::image(h)
+                .width(lado)
+                .height(lado)
+                .content_fit(iced_core::ContentFit::Cover)
+                .opacity(alfa)
+                .into(),
+            None => Space::new().width(lado).height(lado).into(),
+        };
+        let arte = container(arte)
+            .width(lado)
+            .height(lado)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(con_alfa(tinta_campo(), 0.1 * alfa).into()),
+                border: Border { radius: (lado / 2.0).into(), ..Default::default() },
+                ..Default::default()
+            });
+        let info_ancho = ISLA_ANCHO - 2.0 * ISLA_PAD - lado - 10.0 - 2.0 * ISLA_BOTON - 4.0;
+        let linea = |cadena: &str, tam: f32, peso, color: Color| {
+            text(crate::emergente::recortar_texto(cadena, info_ancho, tam))
+                .size(tam)
+                .font(iced_core::Font { weight: peso, ..iced_core::Font::DEFAULT })
+                .wrapping(iced_core::text::Wrapping::None)
+                .color(color)
+        };
+        let info = column![
+            linea(&medio.titulo, 14.0, Weight::Semibold, texto),
+            linea(&medio.detalle, 12.0, Weight::Normal, texto2),
+        ]
+        .width(Length::Fixed(info_ancho));
+        let hundir = |mando: Mando, base: f32| base * (1.0 - 0.08 * self.hundimiento(mando));
+        let boton = |svg: &str, mando: Mando| {
+            let icono = crate::icono::desde_svg(svg);
+            container(crate::icono::ver_teñido_propio(&icono, hundir(mando, 18.0), texto))
+                .width(Length::Fixed(ISLA_BOTON))
+                .height(Length::Fixed(ISLA_BOTON))
+                .center_x(Length::Fixed(ISLA_BOTON))
+                .center_y(Length::Fixed(ISLA_BOTON))
+        };
+        let fila = row![
+            arte,
+            Space::new().width(Length::Fixed(10.0)),
+            info,
+            Space::new().width(Length::Fill),
+            boton(if medio.reproduciendo { PAUSA } else { PLAY }, Mando::Orden(crate::medios::Orden::Alternar)),
+            boton(SIGUIENTE, Mando::Orden(crate::medios::Orden::Siguiente)),
+        ]
+        .align_y(Vertical::Center);
+        container(fila)
+            .width(Length::Fixed(ISLA_ANCHO))
+            .height(Length::Fixed(ISLA_ALTO))
+            .padding(ISLA_PAD)
+            .center_y(Length::Fixed(ISLA_ALTO))
+            .style(move |_| container::Style {
+                background: Some(con_alfa(fondo_medio(medio), alfa).into()),
+                border: Border {
+                    radius: (ISLA_ALTO / 2.0).into(),
+                    width: 1.0,
+                    color: con_alfa(tema::material_borde(tema::alfa(tinta_campo(), 0.09)), alfa),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// Los avisos: plegados, iconos y cuántos hay sin superficie detrás;
+    /// desplegados, una tarjeta por aplicación. El contenido no se enseña con
+    /// la sesión bloqueada, solo de quién es y cuándo.
+    // añadido en la 0.2.4
+    fn vista_avisos<'a>(&'a self, alfa: f32) -> PanelElement<'a> {
+        if !self.avisos_abiertos {
+            return self.vista_avisos_resumen(alfa);
+        }
+        let mut lista = column![self.vista_avisos_cabecera(alfa)]
+            .spacing(AVISOS_HUECO)
+            .width(Length::Fixed(AVISOS_ANCHO));
+        for a in self.avisos.iter().take(AVISOS_MAX) {
+            lista = lista.push(self.vista_aviso_tarjeta(a, alfa));
+        }
+        if self.avisos.len() > AVISOS_MAX {
+            lista = lista.push(self.vista_avisos_mas(alfa));
+        }
+        lista.into()
+    }
+
+    // añadido en la 0.2.4
+    fn vista_avisos_resumen<'a>(&'a self, alfa: f32) -> PanelElement<'a> {
+        use iced_core::font::Weight;
+        let blanco = |a: f32| Color { a: a * alfa, ..Color::WHITE };
+        let n = self.avisos.len();
+        let titulo = if n == 1 {
+            t("1 aviso", "1 notification").to_string()
+        } else {
+            format!("{n} {}", t("avisos", "notifications"))
+        };
+        let mut apps: Vec<&str> = Vec::new();
+        for a in &self.avisos {
+            if !apps.contains(&a.app.as_str()) {
+                apps.push(&a.app);
+            }
+        }
+        let nombres = match apps.as_slice() {
+            [] => String::new(),
+            [uno] => (*uno).to_owned(),
+            [resto @ .., ultima] => format!("{} {} {}", resto.join(", "), t("y", "and"), ultima),
+        };
+        let mut iconos = row![].spacing(3.0);
+        for a in self.avisos.iter().take(3) {
+            iconos = iconos.push(icono_aviso(a, 22.0));
+        }
+        row![
+            iconos,
+            Space::new().width(Length::Fixed(12.0)),
+            column![
+                text(titulo)
+                    .size(14.0)
+                    .font(iced_core::Font {
+                        weight: Weight::Semibold,
+                        ..iced_core::Font::DEFAULT
+                    })
+                    .color(blanco(1.0)),
+                text(crate::emergente::recortar_texto(&nombres, 252.0, 13.0))
+                    .size(13.0)
+                    .wrapping(iced_core::text::Wrapping::None)
+                    .color(blanco(0.82)),
+            ],
+        ]
+        .width(Length::Fixed(AVISOS_ANCHO))
+        .height(Length::Fixed(AVISOS_PLEGADO))
+        .align_y(Vertical::Center)
+        .into()
+    }
+
+    // añadido en la 0.2.4
+    fn vista_avisos_cabecera<'a>(&'a self, alfa: f32) -> PanelElement<'a> {
+        use iced_core::font::Weight;
+        let blanco = |a: f32| Color { a: a * alfa, ..Color::WHITE };
+        row![
+            text(t("Avisos", "Notifications"))
+                .size(15.0)
+                .font(iced_core::Font {
+                    weight: Weight::Bold,
+                    ..iced_core::Font::DEFAULT
+                })
+                .color(blanco(1.0)),
+            Space::new().width(Length::Fill),
+            text(t("Plegar", "Collapse"))
+                .size(13.0)
+                .font(iced_core::Font {
+                    weight: Weight::Semibold,
+                    ..iced_core::Font::DEFAULT
+                })
+                .color(blanco(0.9)),
+        ]
+        .width(Length::Fixed(AVISOS_ANCHO))
+        .height(Length::Fixed(AVISOS_CABECERA))
+        .align_y(Vertical::Center)
+        .padding([0.0, 4.0])
+        .into()
+    }
+
+    // añadido en la 0.2.4
+    fn vista_aviso_tarjeta<'a>(&'a self, a: &'a AvisoBloqueo, alfa: f32) -> PanelElement<'a> {
+        use iced_core::font::Weight;
+        let tinta = tinta_campo();
+        let cabeza = row![
+            text(crate::emergente::recortar_texto(&a.app, 200.0, 13.0))
+                .size(13.0)
+                .font(iced_core::Font {
+                    weight: Weight::Semibold,
+                    ..iced_core::Font::DEFAULT
+                })
+                .wrapping(iced_core::text::Wrapping::None)
+                .color(con_alfa(tinta, alfa)),
+            Space::new().width(Length::Fill),
+            text(a.hace())
+                .size(12.0)
+                .color(con_alfa(tinta, 0.6 * alfa)),
+        ];
+        let tarjeta = row![
+            icono_aviso(a, 32.0),
+            Space::new().width(Length::Fixed(12.0)),
+            column![
+                cabeza,
+                text(t(
+                    "Desbloquea para ver el contenido",
+                    "Unlock to see the content",
+                ))
+                .size(13.0)
+                .wrapping(iced_core::text::Wrapping::None)
+                .color(con_alfa(tinta, 0.75 * alfa)),
+            ]
+            .spacing(2.0),
+        ]
+        .align_y(Vertical::Center);
+        container(tarjeta)
+            .width(Length::Fixed(AVISOS_ANCHO))
+            .height(Length::Fixed(AVISO_ALTO))
+            .padding([0.0, 14.0])
+            .center_y(Length::Fixed(AVISO_ALTO))
+            .style(move |_| container::Style {
+                background: Some(con_alfa(fondo_campo(), alfa).into()),
+                border: Border {
+                    radius: 20.0.into(),
+                    width: 1.0,
+                    color: con_alfa(tema::material_borde(tema::alfa(tinta, 0.09)), alfa),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    // añadido en la 0.2.4
+    fn vista_avisos_mas<'a>(&'a self, alfa: f32) -> PanelElement<'a> {
+        let n = self.avisos.len();
+        container(
+            text(format!(
+                "{} {} {}",
+                t("y", "and"),
+                n - AVISOS_MAX,
+                t("más", "more")
+            ))
+            .size(13.0)
+            .color(Color {
+                a: 0.9 * alfa,
+                ..Color::WHITE
+            }),
+        )
+        .width(Length::Fixed(AVISOS_ANCHO))
+        .height(Length::Fixed(20.0))
+        .align_y(Vertical::Center)
+        .into()
+    }
+
     fn tarjeta<'a>(&self, medio: &'a Medio, alfa: f32) -> PanelElement<'a> {
         use crate::actividad::{ANTERIOR, PAUSA, PLAY, SIGUIENTE};
         let blanco = move |a: f32| Color {
@@ -2405,72 +3293,79 @@ impl Bloqueo {
                 30.0,
                 Mando::Orden(crate::medios::Orden::Alternar)
             ),
-            mando(SIGUIENTE, 22.0, Mando::Orden(crate::medios::Orden::Siguiente)),
+            mando(
+                SIGUIENTE,
+                22.0,
+                Mando::Orden(crate::medios::Orden::Siguiente)
+            ),
         ];
         // Con BookOS Player, aleatorio y repetir a los lados, como en el
         // Player: puestos, sobre una placa; quitados, en gris.
-        let lateral =
-            |icono: crate::icono::Icono, puesto: Option<bool>, uno: bool, cual: Lateral| -> PanelElement<'a> {
-                let on = puesto == Some(true);
-                let (lado, color) = hundir(Mando::Lateral(cual), 18.0, if on { texto } else { texto2 });
-                let glifo = crate::icono::ver_teñido_propio(&icono, lado, color);
-                let mut capa = iced_widget::stack![
-                    container(glifo)
-                        .width(Length::Fixed(36.0))
-                        .height(Length::Fixed(36.0))
-                        .center_x(Length::Fixed(36.0))
-                        .center_y(Length::Fixed(36.0))
+        let lateral = |icono: crate::icono::Icono,
+                       puesto: Option<bool>,
+                       uno: bool,
+                       cual: Lateral|
+         -> PanelElement<'a> {
+            let on = puesto == Some(true);
+            let (lado, color) = hundir(Mando::Lateral(cual), 18.0, if on { texto } else { texto2 });
+            let glifo = crate::icono::ver_teñido_propio(&icono, lado, color);
+            let mut capa = iced_widget::stack![
+                container(glifo)
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .center_x(Length::Fixed(36.0))
+                    .center_y(Length::Fixed(36.0))
+                    .style(move |_| container::Style {
+                        background: on.then(|| blanco(0.14).into()),
+                        border: Border {
+                            radius: 18.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+            ];
+            // Repetir la canción lleva el «1», como en el centro de control.
+            if uno {
+                capa = capa.push(
+                    container(
+                        container(
+                            text("1")
+                                .size(8.0)
+                                .font(iced_core::Font {
+                                    weight: Weight::Bold,
+                                    ..iced_core::Font::DEFAULT
+                                })
+                                .color(con_alfa(fondo_campo(), alfa)),
+                        )
+                        .width(Length::Fixed(11.0))
+                        .height(Length::Fixed(11.0))
+                        .center_x(Length::Fixed(11.0))
+                        .center_y(Length::Fixed(11.0))
                         .style(move |_| container::Style {
-                            background: on.then(|| blanco(0.14).into()),
+                            background: Some(texto.into()),
                             border: Border {
-                                radius: 18.0.into(),
+                                radius: 5.5.into(),
                                 ..Default::default()
                             },
                             ..Default::default()
-                        })
-                ];
-                // Repetir la canción lleva el «1», como en el centro de control.
-                if uno {
-                    capa = capa.push(
-                        container(
-                            container(
-                                text("1")
-                                    .size(8.0)
-                                    .font(iced_core::Font {
-                                        weight: Weight::Bold,
-                                        ..iced_core::Font::DEFAULT
-                                    })
-                                    .color(con_alfa(fondo_campo(), alfa)),
-                            )
-                            .width(Length::Fixed(11.0))
-                            .height(Length::Fixed(11.0))
-                            .center_x(Length::Fixed(11.0))
-                            .center_y(Length::Fixed(11.0))
-                            .style(move |_| container::Style {
-                                background: Some(texto.into()),
-                                border: Border {
-                                    radius: 5.5.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            }),
-                        )
-                        .width(Length::Fixed(36.0))
-                        .padding(iced_core::Padding {
-                            top: 4.0,
-                            right: 4.0,
-                            ..Default::default()
-                        })
-                        .align_x(Horizontal::Right),
-                    );
-                }
-                container(capa)
-                    .width(Length::Fixed(MEDIOS_PASO))
-                    .height(Length::Fixed(MEDIOS_CONTROL))
-                    .center_x(Length::Fixed(MEDIOS_PASO))
-                    .center_y(Length::Fixed(MEDIOS_CONTROL))
-                    .into()
-            };
+                        }),
+                    )
+                    .width(Length::Fixed(36.0))
+                    .padding(iced_core::Padding {
+                        top: 4.0,
+                        right: 4.0,
+                        ..Default::default()
+                    })
+                    .align_x(Horizontal::Right),
+                );
+            }
+            container(capa)
+                .width(Length::Fixed(MEDIOS_PASO))
+                .height(Length::Fixed(MEDIOS_CONTROL))
+                .center_x(Length::Fixed(MEDIOS_PASO))
+                .center_y(Length::Fixed(MEDIOS_CONTROL))
+                .into()
+        };
         let fila: PanelElement<'a> = if self.con_modos() {
             use crate::medios::Repetir;
             row![
@@ -2509,12 +3404,12 @@ impl Bloqueo {
         .padding(MEDIOS_PAD)
         .style(move |_| container::Style {
             background: Some(con_alfa(fondo_medio(medio), alfa).into()),
-            // El borde que el HIG pide a una tarjeta superpuesta, al 9 % del
-            // texto: es lo que la separa del fondo de pantalla.
+            // El filo separa la tarjeta del fondo sin rasterizar una sombra
+            // cada vez que se arrastra la posición de reproducción.
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 width: 1.0,
-                color: blanco(0.09),
+                color: con_alfa(tema::material_borde(tema::alfa(tinta_campo(), 0.09)), alfa),
             },
             // Sin sombra, a diferencia de las tarjetas del escritorio: iced la
             // calcula en CPU píxel a píxel en cada repintado, y el bloqueo se
@@ -2606,6 +3501,25 @@ fn aviso<'a>(texto: String, senal: Option<Color>, alfa: f32) -> PanelElement<'a>
 
 /// Conserva el color y modula su opacidad para las entradas escalonadas.
 // 0.1.0
+/// El acento aclarado: la tinta del avatar sin foto y la hora en «Tono».
+// añadido en la 0.2.4
+fn tono_claro() -> Color {
+    tema::mezclar(tema::acento(), Color::WHITE, 0.75)
+}
+
+/// El acento oscurecido: el fondo del avatar sin foto.
+// añadido en la 0.2.4
+fn tono_oscuro() -> Color {
+    tema::mezclar(tema::acento(), Color::BLACK, 0.6)
+}
+
+fn icono_aviso<'a>(aviso: &'a AvisoBloqueo, lado: f32) -> PanelElement<'a> {
+    match &aviso.icono {
+        Some(ic) => crate::icono::ver(ic, lado, lado),
+        None => Space::new().width(lado).height(lado).into(),
+    }
+}
+
 fn con_alfa(mut color: Color, alfa: f32) -> Color {
     color.a *= alfa.clamp(0.0, 1.0);
     color
@@ -2745,9 +3659,13 @@ mod tests {
         // que este montaje no dispara de verdad.
         let config = crate::config::Bloqueo {
             animaciones: false,
+            // La música centrada: es la cuenta que hacen las comprobaciones.
+            medios_x: 0.5,
             ..Default::default()
         };
         let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        // La tarjeta grande es la isla desplegada (0.2.4).
+        b.isla_abierta = true;
         b.medios.push(Medio {
             fuente: None,
             caratula: None,
@@ -2778,6 +3696,65 @@ mod tests {
         assert_eq!(b.medio_en(x0 - 2.0, y, pantalla), None);
     }
 
+    #[test]
+    fn la_isla_plegada_se_abre_al_tocarla_y_se_pliega_fuera() {
+        let config = crate::config::Bloqueo { animaciones: false, ..Default::default() };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        b.poner_medio(Some(sonando_a(30)));
+        let pantalla = (1280.0, 800.0);
+        let (_, _, w, h) = b.geometria_capa(Capa::Medios, pantalla).expect("hay música");
+        assert_eq!((w, h), (ISLA_ANCHO, ISLA_ALTO));
+        let (x, y, _, _) = b.geometria_capa(Capa::Medios, pantalla).expect("hay música");
+        // En el título, lejos de los mandos: despliega.
+        let (_, repinta) = b.pulsar(x + 80.0, y + ISLA_ALTO / 2.0, pantalla);
+        assert!(repinta && b.isla_abierta);
+        let (_, _, w, _) = b.geometria_capa(Capa::Medios, pantalla).expect("hay música");
+        assert_eq!(w, MEDIOS_ANCHO);
+        b.pulsar(5.0, 5.0, pantalla);
+        assert!(!b.isla_abierta);
+    }
+
+    #[test]
+    fn plegada_la_pausa_y_el_siguiente_no_despliegan() {
+        let config = crate::config::Bloqueo { animaciones: false, ..Default::default() };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        b.poner_medio(Some(sonando_a(30)));
+        let pantalla = (1280.0, 800.0);
+        let (x, y, _, _) = b.geometria_capa(Capa::Medios, pantalla).expect("hay música");
+        let siguiente = x + ISLA_ANCHO - ISLA_PAD - ISLA_BOTON / 2.0;
+        assert_eq!(b.medio_en(siguiente, y + 20.0, pantalla), Some(crate::medios::Orden::Siguiente));
+        assert_eq!(b.medio_en(siguiente - ISLA_BOTON, y + 20.0, pantalla), Some(crate::medios::Orden::Alternar));
+        b.pulsar(siguiente, y + 20.0, pantalla);
+        assert!(!b.isla_abierta);
+    }
+
+    #[test]
+    fn los_avisos_van_bajo_la_isla_y_se_despliegan() {
+        let config = crate::config::Bloqueo { animaciones: false, ..Default::default() };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        b.poner_medio(Some(sonando_a(30)));
+        let ahora = Instant::now();
+        assert!(b.poner_avisos(vec![
+            AvisoBloqueo { app: "Correo".into(), icono: None, llegada: ahora },
+            AvisoBloqueo { app: "Mensajes".into(), icono: None, llegada: ahora },
+        ]));
+        let pantalla = (1280.0, 800.0);
+        let (_, my, _, mh) = b.geometria_capa(Capa::Medios, pantalla).expect("hay música");
+        let (ax, ay, _, ah) = b.avisos_rect(pantalla, 1.0);
+        assert_eq!(ay, my + mh + AVISOS_TRAS_ISLA);
+        assert_eq!(ah, AVISOS_PLEGADO);
+        b.pulsar(ax + 10.0, ay + 10.0, pantalla);
+        assert!(b.avisos_abiertos);
+        // La cabecera es «Plegar».
+        b.pulsar(ax + 10.0, ay + 10.0, pantalla);
+        assert!(!b.avisos_abiertos);
+        // Los mismos avisos no repintan.
+        assert!(!b.poner_avisos(vec![
+            AvisoBloqueo { app: "Correo".into(), icono: None, llegada: ahora },
+            AvisoBloqueo { app: "Mensajes".into(), icono: None, llegada: ahora },
+        ]));
+    }
+
     fn sonando_a(posicion: u64) -> crate::medios::Sonando {
         crate::medios::Sonando {
             bus: "org.mpris.MediaPlayer2.prueba".into(),
@@ -2798,8 +3775,11 @@ mod tests {
     /// dedo) y soltar deja la posición donde quedó.
     #[test]
     fn la_barra_se_arrastra_y_salta_al_soltar() {
-        let config = crate::config::Bloqueo::default();
+        // La música centrada: es la cuenta que hacen las comprobaciones.
+        let config = crate::config::Bloqueo { medios_x: 0.5, ..Default::default() };
         let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        // La tarjeta grande es la isla desplegada (0.2.4).
+        b.isla_abierta = true;
         b.poner_medio(Some(sonando_a(30)));
         let pantalla = (1645.0, 1029.0);
         let x0 = (pantalla.0 - MEDIOS_ANCHO) / 2.0 + MEDIOS_BARRA_X;
@@ -2823,8 +3803,11 @@ mod tests {
     /// por el resto de la pantalla no pide repintar.
     #[test]
     fn la_barra_engorda_bajo_el_cursor() {
-        let config = crate::config::Bloqueo::default();
+        // La música centrada: es la cuenta que hacen las comprobaciones.
+        let config = crate::config::Bloqueo { medios_x: 0.5, ..Default::default() };
         let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        // La tarjeta grande es la isla desplegada (0.2.4).
+        b.isla_abierta = true;
         b.poner_medio(Some(sonando_a(30)));
         let pantalla = (1645.0, 1029.0);
         let x = (pantalla.0 - MEDIOS_ANCHO) / 2.0 + MEDIOS_BARRA_X + 20.0;
@@ -2844,8 +3827,11 @@ mod tests {
     #[test]
     fn aleatorio_y_repetir_solo_con_modos() {
         use crate::medios::Repetir;
-        let config = crate::config::Bloqueo::default();
+        // La música centrada: es la cuenta que hacen las comprobaciones.
+        let config = crate::config::Bloqueo { medios_x: 0.5, ..Default::default() };
         let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        // La tarjeta grande es la isla desplegada (0.2.4).
+        b.isla_abierta = true;
         b.poner_medio(Some(sonando_a(30)));
         let pantalla = (1645.0, 1029.0);
         let centro = pantalla.0 / 2.0;
@@ -2894,7 +3880,11 @@ mod tests {
         b.pulsar(derecha, y, pantalla);
         assert!(b.mover(derecha, y + CANCELA_TOQUE + 1.0, pantalla));
         b.soltar();
-        assert_eq!(b.repetir, Some(Repetir::Lista), "el toque cancelado no actúa");
+        assert_eq!(
+            b.repetir,
+            Some(Repetir::Lista),
+            "el toque cancelado no actúa"
+        );
     }
 
     /// La lectura de cada segundo cambia la posición; con la misma canción la
@@ -2923,8 +3913,11 @@ mod tests {
     /// hacía nada.
     #[test]
     fn el_clic_acierta_aunque_la_tarjeta_siga_entrando() {
-        let config = crate::config::Bloqueo::default();
+        // La música centrada: es la cuenta que hacen las comprobaciones.
+        let config = crate::config::Bloqueo { medios_x: 0.5, ..Default::default() };
         let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        // La tarjeta grande es la isla desplegada (0.2.4).
+        b.isla_abierta = true;
         // `poner_medio`, no un `push` a mano: es lo que arranca de verdad la
         // animación de entrada, con `medio_desde` recién puesto.
         b.poner_medio(Some(crate::medios::Sonando {
@@ -2961,6 +3954,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn el_grupo_de_acceso_respeta_el_centro_y_los_extremos_del_editor() {
+        fn centros(nodo: &iced_core::layout::Node, origen: iced_core::Point, encontrados: &mut Vec<f32>) {
+            let limites = nodo.bounds();
+            let origen = iced_core::Point::new(origen.x + limites.x, origen.y + limites.y);
+            if (limites.width - CAMPO).abs() < 0.1 && (limites.height - ALTO_CAMPO).abs() < 0.1 {
+                encontrados.push(origen.x + limites.width / 2.0);
+            }
+            for hijo in nodo.children() { centros(hijo, origen, encontrados); }
+        }
+        let renderer = iced_tiny_skia::Renderer::new(iced_core::Font::DEFAULT, iced_core::Pixels(13.0));
+        for pantalla in [(1280.0, 800.0), (1920.0, 1080.0)] {
+            for x in [0.0, 0.5, 1.0] {
+                let config = crate::config::Bloqueo { avatar_x: x, animaciones: false, medios: false, ..Default::default() };
+                let bloqueo = Bloqueo::new("15:35".into(), "lunes".into(), None, config);
+                let mut vista = bloqueo.view_capa(pantalla, Capa::Acceso);
+                let mut arbol = iced_core::widget::Tree::new(&vista);
+                let limites = iced_core::layout::Limits::new(iced_core::Size::ZERO, iced_core::Size::new(pantalla.0, pantalla.1));
+                let nodo = vista.as_widget_mut().layout(&mut arbol, &renderer, &limites);
+                let mut encontrados = Vec::new();
+                centros(&nodo, iced_core::Point::ORIGIN, &mut encontrados);
+                assert!(!encontrados.is_empty(), "el árbol contiene el campo de contraseña");
+                let esperado = (pantalla.0 - CAMPO) * x + CAMPO / 2.0;
+                for centro in encontrados { assert!((centro - esperado).abs() < 0.5, "centro {centro}, esperado {esperado}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn el_reloj_solo_inicia_transicion_si_cambia_la_hora() {
+        let mut b = Bloqueo::new("23:59".into(), "domingo".into(), None, crate::config::Bloqueo::default());
+        assert!(!b.cambiar_hora("23:59".into()));
+        assert!(b.hora_desde.is_none());
+        assert!(b.cambiar_hora("00:00".into()));
+        if !tema::efectos_reducidos() { assert!(b.hora_desde.is_some()); }
+        b.hora_desde = None;
+        b.config.animaciones = false;
+        assert!(b.cambiar_hora("00:01".into()));
+        assert!(b.hora_desde.is_none());
+    }
+
     /// En una resolución lógica baja, la tarjeta de medios no puede tapar el
     /// bloque de acceso.
     ///
@@ -2969,7 +4003,8 @@ mod tests {
     /// del bloque de acceso, que a esa altura llega hasta `288 + 274 = 562`.
     #[test]
     fn la_tarjeta_de_medios_no_tapa_el_acceso_en_pantallas_bajas() {
-        let config = crate::config::Bloqueo::default();
+        // Centrada comparte columna con el acceso; a un lado ya no hay piso.
+        let config = crate::config::Bloqueo { medios_x: 0.5, ..Default::default() };
         let b = Bloqueo::new("23:50".into(), "jueves".into(), None, config);
         let alto = 800.0;
         let fin_acceso = b.acceso_y(alto) + b.alto_acceso(alto);
@@ -3037,8 +4072,140 @@ mod tests {
         assert!(b.apretado.is_none());
         assert!(b.arrastre.is_none());
         assert!(!b.vuelta_pendiente);
-        assert!(!b.medios[0].reproduciendo, "cancelar no debe disparar play/pause");
-        assert_eq!(b.medios[0].posicion, Some(15), "cancelar no debe hacer seek");
+        assert!(
+            !b.medios[0].reproduciendo,
+            "cancelar no debe disparar play/pause"
+        );
+        assert_eq!(
+            b.medios[0].posicion,
+            Some(15),
+            "cancelar no debe hacer seek"
+        );
         assert!(!b.cancelar_interaccion());
+    }
+
+    #[test]
+    fn todas_las_fuentes_instaladas_respetan_su_familia_en_todos_los_grosores() {
+        use iced_graphics::text::cosmic_text::{Buffer, Metrics, Shaping};
+        let instaladas = estilos_instalados();
+        assert!(!instaladas.is_empty());
+        let mut sistema = iced_graphics::text::font_system()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let fs = sistema.raw();
+        let grosores = [100, 200, 300, 400, 500, 600, 700, 800, 900];
+        for estilo in instaladas {
+            let familia = iced_core::font::Family::Name(estilo.familia());
+            for peso in grosores {
+                let fuente = iced_core::Font {
+                    family: familia,
+                    weight: grosor(peso),
+                    ..iced_core::Font::DEFAULT
+                };
+                let attrs = iced_graphics::text::to_attributes(fuente);
+                let mut buffer = Buffer::new(fs, Metrics::new(144.0, 144.0 * 1.3));
+                buffer.set_text(fs, "4", &attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(fs, false);
+                let glifo = buffer
+                    .layout_runs()
+                    .flat_map(|r| r.glyphs.iter())
+                    .next()
+                    .expect("debe haber un glifo para '4'");
+                let cara = fs.db().face(glifo.font_id).expect("cara en fontdb");
+                assert!(
+                    cara.families.iter().any(|(n, _)| n == estilo.familia()),
+                    "estilo {:?} ({}) con grosor {} cayó en {:?} en vez de su familia",
+                    estilo,
+                    estilo.familia(),
+                    peso,
+                    cara.families
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn los_avisos_se_despliegan_e_interrumpen_con_muelle_y_reposan() {
+        let config = crate::config::Bloqueo {
+            animaciones: true,
+            medios: false,
+            ..Default::default()
+        };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        let ahora = Instant::now();
+        b.poner_avisos(vec![
+            AvisoBloqueo { app: "Correo".into(), icono: None, llegada: ahora },
+            AvisoBloqueo { app: "Mensajes".into(), icono: None, llegada: ahora },
+            AvisoBloqueo { app: "Calendario".into(), icono: None, llegada: ahora },
+        ]);
+        // Simula entrada asentada del bloqueo.
+        std::thread::sleep(Duration::from_millis(230));
+        b.avanzar_entrada(Instant::now());
+        b.avisos_entrada.fijar(1.0);
+        b.avisos_entrada_bloqueo = false;
+
+        let pantalla = (1280.0, 800.0);
+        let (ax, ay, _, _) = b.avisos_rect(pantalla, 1.0);
+        let (_, cambio, capas) = b.pulsar_capas(ax + 10.0, ay + 10.0, pantalla);
+        assert!(cambio);
+        assert!(capas.is_empty(), "abrir avisos no debe repintar capas CPU");
+        assert!(b.avisos_abiertos);
+        assert!(b.avisos_animando());
+        assert!(!b.contenido_animando());
+
+        // Avanza ~35 ms: Aviso0 ya arrancó y está por delante de Aviso2 (escalonado 25 ms).
+        std::thread::sleep(Duration::from_millis(35));
+        b.avanzar_entrada(Instant::now());
+        let t0 = b.transformacion_capa(Capa::Aviso0).0;
+        let t2 = b.transformacion_capa(Capa::Aviso2).0;
+        assert!(t0 > 0.01 && t0 >= t2, "t0={t0}, t2={t2}");
+
+        // Interrumpe a mitad: pulsar cabecera cierra inmediatamente sin saltar a 0.
+        let (_, _, r_capas) = b.pulsar_capas(ax + 10.0, ay + 10.0, pantalla);
+        assert!(r_capas.is_empty());
+        assert!(!b.avisos_abiertos);
+        assert!(b.transformacion_capa(Capa::Aviso0).0 > 0.01);
+
+        // Con efectos reducidos salta directo al destino y queda quieto.
+        assert!(tema::aplicar_efectos_reducidos(true));
+        b.avanzar_entrada(Instant::now());
+        assert!(!b.avisos_animando());
+        assert_eq!(b.transformacion_capa(Capa::AvisosResumen).0, 1.0);
+        assert_eq!(b.transformacion_capa(Capa::Aviso0).0, 0.0);
+        tema::aplicar_efectos_reducidos(false);
+    }
+
+    #[test]
+    fn pulsar_avisos_con_isla_abierta_acierta_y_desliza() {
+        let config = crate::config::Bloqueo {
+            animaciones: true,
+            medios: true,
+            ..Default::default()
+        };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        b.poner_medio(Some(sonando_a(30)));
+        let ahora = Instant::now();
+        b.poner_avisos(vec![
+            AvisoBloqueo { app: "Correo".into(), icono: None, llegada: ahora },
+        ]);
+        b.avanzar_entrada(ahora);
+        // Abrir la isla de música en su posición actual (con la entrada de medios).
+        let pantalla = (1280.0, 800.0);
+        let (mx, _, _, _) = b.geometria_capa(Capa::Medios, pantalla).expect("hay medios");
+        let my = b.medios_y_actual(pantalla.1, b.medio_avance());
+        b.pulsar(mx + 80.0, my + 20.0, pantalla);
+        assert!(b.isla_abierta);
+        // Asentar offset bajo la tarjeta grande.
+        b.avisos_offset_y.fijar(b.avisos_offset_y_objetivo());
+        let (ax, ay, _, _) = b.avisos_rect(pantalla, 1.0);
+        assert!(ay > my + ISLA_ALTO + AVISOS_TRAS_ISLA);
+
+        // Pulsar avisos debajo de la tarjeta abierta acierta, cierra la isla y abre avisos.
+        let (_, cambio, capas) = b.pulsar_capas(ax + 10.0, ay + 10.0, pantalla);
+        assert!(cambio);
+        assert!(b.avisos_abiertos);
+        assert!(!b.isla_abierta);
+        assert_eq!(capas, vec![Capa::Medios]);
+        assert!(b.avisos_animando());
     }
 }

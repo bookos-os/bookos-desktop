@@ -13,7 +13,7 @@ impl Control {
     // 0.1.0
     pub fn new() -> Self {
         Self {
-            icono: icono::propio("control"),
+            icono: icono::propio("panel/control"),
         }
     }
 }

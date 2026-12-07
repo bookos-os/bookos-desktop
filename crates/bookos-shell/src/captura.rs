@@ -63,7 +63,7 @@ const PASTILLA_HUECO: f32 = 8.0;
 const BARRA_ALTO: f32 = 48.0;
 const BARRA_MARGEN: f32 = 22.0;
 const BARRA_PADDING: f32 = 6.0;
-const BARRA_RADIO: f32 = 20.0;
+pub(crate) const BARRA_RADIO: f32 = 20.0;
 const CONTROL_ALTO: f32 = 36.0;
 const CONTROL_RADIO: f32 = 14.0;
 const SEG_PADDING: f32 = 3.0;
@@ -374,8 +374,16 @@ impl Captura {
     // 0.1.0
     pub fn new(pantalla: (f32, f32)) -> Self {
         let pantalla = (
-            if pantalla.0.is_finite() { pantalla.0.max(1.0) } else { 1.0 },
-            if pantalla.1.is_finite() { pantalla.1.max(1.0) } else { 1.0 },
+            if pantalla.0.is_finite() {
+                pantalla.0.max(1.0)
+            } else {
+                1.0
+            },
+            if pantalla.1.is_finite() {
+                pantalla.1.max(1.0)
+            } else {
+                1.0
+            },
         );
         Self {
             pantalla,
@@ -929,7 +937,7 @@ impl Captura {
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .style(|_| iced_widget::container::Style {
-            background: Some(tema::card().into()),
+            background: Some(tema::material_relleno(tema::card())),
             border: Border {
                 radius: tema::R_PILL.into(),
                 ..Default::default()
@@ -963,7 +971,11 @@ impl Captura {
             Some(ic) => crate::icono::ver_teñido_propio(
                 &ic,
                 15.0,
-                if cerrar_señal { tema::texto() } else { tema::texto2() },
+                if cerrar_señal {
+                    tema::texto()
+                } else {
+                    tema::texto2()
+                },
             ),
             None => Space::new().width(Length::Fixed(15.0)).into(),
         })
@@ -972,7 +984,14 @@ impl Captura {
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .style(move |_| iced_widget::container::Style {
-            background: Some(if cerrar_señal { tema::hover() } else { track_fondo }.into()),
+            background: Some(
+                if cerrar_señal {
+                    tema::hover()
+                } else {
+                    track_fondo
+                }
+                .into(),
+            ),
             border: Border {
                 radius: CONTROL_RADIO.into(),
                 width: 1.0,
@@ -1108,7 +1127,14 @@ impl Captura {
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .style(move |_| iced_widget::container::Style {
-            background: Some(if opt_señal { tema::hover() } else { track_fondo }.into()),
+            background: Some(
+                if opt_señal {
+                    tema::hover()
+                } else {
+                    track_fondo
+                }
+                .into(),
+            ),
             border: Border {
                 radius: CONTROL_RADIO.into(),
                 width: 1.0,
@@ -1125,7 +1151,11 @@ impl Captura {
             },
             TipoCaptura::Video => {
                 if self.retardo > 0 {
-                    format!("{} ({}s)", crate::emergente::t("Grabar", "Record"), self.retardo)
+                    format!(
+                        "{} ({}s)",
+                        crate::emergente::t("Grabar", "Record"),
+                        self.retardo
+                    )
                 } else {
                     crate::emergente::t("Grabar", "Record").to_string()
                 }
@@ -1175,11 +1205,11 @@ impl Captura {
             .width(Length::Fixed(self.ancho_barra()))
             .height(Length::Fixed(BARRA_ALTO))
             .style(|_| iced_widget::container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_relleno(tema::card())),
                 border: Border {
                     radius: BARRA_RADIO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })
@@ -1190,17 +1220,13 @@ impl Captura {
     pub fn vista_opciones(&self) -> PanelElement<'_> {
         let (_, ph) = self.tamano_opciones();
         let pill = |etiqueta: String, activa: bool, señal: bool, w: f32| -> PanelElement<'_> {
-            container(
-                text(etiqueta)
-                    .size(tema::T_PEQUENO)
-                    .color(if activa {
-                        iced_core::Color::WHITE
-                    } else if señal {
-                        tema::texto()
-                    } else {
-                        tema::texto2()
-                    }),
-            )
+            container(text(etiqueta).size(tema::T_PEQUENO).color(if activa {
+                iced_core::Color::WHITE
+            } else if señal {
+                tema::texto()
+            } else {
+                tema::texto2()
+            }))
             .width(Length::Fixed(w))
             .height(Length::Fixed(28.0))
             .align_x(Horizontal::Center)
@@ -1368,11 +1394,11 @@ impl Captura {
             .width(Length::Fixed(OPCIONES_POPOVER_W))
             .height(Length::Fixed(ph))
             .style(|_| iced_widget::container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_relleno(tema::card())),
                 border: Border {
                     radius: tema::R_POPOVER.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })
@@ -1398,10 +1424,7 @@ pub struct GrabacionPill {
 
 impl GrabacionPill {
     pub fn new(pantalla: (f32, f32), tiene_mic: bool) -> Self {
-        let origen = (
-            (pantalla.0 - PILL_GRABACION_W - 20.0).max(12.0),
-            48.0,
-        );
+        let origen = ((pantalla.0 - PILL_GRABACION_W - 20.0).max(12.0), 48.0);
         Self {
             pantalla,
             origen,
@@ -1569,7 +1592,11 @@ impl GrabacionPill {
 
         if self.tiene_mic {
             fila = fila.push(icono_btn(
-                if self.silenciado { "micro-silencio" } else { "micro" },
+                if self.silenciado {
+                    "micro-silencio"
+                } else {
+                    "micro"
+                },
                 self.señalado == Some(0),
                 self.silenciado,
             ));
@@ -1624,11 +1651,11 @@ impl GrabacionPill {
             .height(Length::Fixed(PILL_GRABACION_H))
             .align_y(Vertical::Center)
             .style(|_| iced_widget::container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_relleno(tema::card())),
                 border: Border {
                     radius: tema::R_PILL.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })
@@ -1948,7 +1975,10 @@ mod tests {
     fn cada_celda_de_la_barra_responde_en_su_sitio() {
         let c = Captura::new(PANTALLA);
         let (cx, cy, cw, ch) = c.rect_cerrar();
-        assert_eq!(c.celda_en(cx + cw / 2.0, cy + ch / 2.0), Some(CeldaBarra::Cerrar));
+        assert_eq!(
+            c.celda_en(cx + cw / 2.0, cy + ch / 2.0),
+            Some(CeldaBarra::Cerrar)
+        );
         for i in 0..TipoCaptura::TODOS.len() {
             let (tx, ty) = centro_tipo(&c, i);
             assert_eq!(c.celda_en(tx, ty), Some(CeldaBarra::Tipo(i)));
@@ -2017,17 +2047,31 @@ mod tests {
         // Activar cursor
         assert_eq!(
             c.pulsar(px + 40.0, py + 12.0 + 82.0),
-            Some(Accion::CapturaOpciones { cursor: true, retardo: 0 })
+            Some(Accion::CapturaOpciones {
+                cursor: true,
+                retardo: 0
+            })
         );
         // Elegir 3 s
         assert_eq!(
-            c.pulsar(px + 12.0 + (pill_w4 + 4.0) + pill_w4 / 2.0, py + 12.0 + 36.0),
-            Some(Accion::CapturaOpciones { cursor: true, retardo: 3 })
+            c.pulsar(
+                px + 12.0 + (pill_w4 + 4.0) + pill_w4 / 2.0,
+                py + 12.0 + 36.0
+            ),
+            Some(Accion::CapturaOpciones {
+                cursor: true,
+                retardo: 3
+            })
         );
         let (ax, ay) = centro_accion(&c);
         assert!(matches!(
             c.pulsar(ax, ay),
-            Some(Accion::Capturar { cursor: true, retardo: 3, guardar: false, .. })
+            Some(Accion::Capturar {
+                cursor: true,
+                retardo: 3,
+                guardar: false,
+                ..
+            })
         ));
     }
 
@@ -2041,7 +2085,11 @@ mod tests {
         c.soltar();
         assert!(matches!(
             c.pulsar(ax, ay),
-            Some(Accion::Capturar { cursor: true, retardo: 5, .. })
+            Some(Accion::Capturar {
+                cursor: true,
+                retardo: 5,
+                ..
+            })
         ));
     }
 
@@ -2086,14 +2134,27 @@ mod tests {
         let (ax, ay) = centro_accion(&c);
         assert!(matches!(
             c.pulsar(ax, ay),
-            Some(Accion::GrabarIniciar { ancho: 1920, alto: 1080, .. })
+            Some(Accion::GrabarIniciar {
+                ancho: 1920,
+                alto: 1080,
+                ..
+            })
         ));
 
         let mut pill = GrabacionPill::new(PANTALLA, true);
         let (ox, oy) = pill.origen();
-        assert_eq!(pill.pulsar(ox + 90.0, oy + 20.0), Some(Accion::GrabarSilenciar(true)));
-        assert_eq!(pill.pulsar(ox + 125.0, oy + 20.0), Some(Accion::GrabarPausar(true)));
-        assert_eq!(pill.pulsar(ox + 200.0, oy + 20.0), Some(Accion::GrabarDetener));
+        assert_eq!(
+            pill.pulsar(ox + 90.0, oy + 20.0),
+            Some(Accion::GrabarSilenciar(true))
+        );
+        assert_eq!(
+            pill.pulsar(ox + 125.0, oy + 20.0),
+            Some(Accion::GrabarPausar(true))
+        );
+        assert_eq!(
+            pill.pulsar(ox + 200.0, oy + 20.0),
+            Some(Accion::GrabarDetener)
+        );
     }
 
     #[test]
@@ -2201,7 +2262,10 @@ mod tests {
 
         // Retardo 10s (índice 3)
         assert_eq!(
-            c.pulsar(px + 12.0 + 3.0 * (pill_w4 + 4.0) + pill_w4 / 2.0, py + 12.0 + 36.0),
+            c.pulsar(
+                px + 12.0 + 3.0 * (pill_w4 + 4.0) + pill_w4 / 2.0,
+                py + 12.0 + 36.0
+            ),
             Some(Accion::CapturaOpciones {
                 cursor: false,
                 retardo: 10
@@ -2227,7 +2291,10 @@ mod tests {
         c.pulsar(vx, vy);
         c.pulsar(ox, oy);
         let (px, py) = c.origen_opciones().expect("popover video abierto");
-        c.pulsar(px + 12.0 + 2.0 * (pill_w4 + 4.0) + pill_w4 / 2.0, py + 12.0 + 142.0);
+        c.pulsar(
+            px + 12.0 + 2.0 * (pill_w4 + 4.0) + pill_w4 / 2.0,
+            py + 12.0 + 142.0,
+        );
         assert_eq!(c.audio, AudioGrabacion::Sistema);
     }
 
@@ -2242,8 +2309,17 @@ mod tests {
         pill.soltar();
 
         let (nx, ny) = pill.origen();
-        assert_eq!(pill.pulsar(nx + 92.0, ny + 21.0), Some(Accion::GrabarSilenciar(true)));
-        assert_eq!(pill.pulsar(nx + 126.0, ny + 21.0), Some(Accion::GrabarPausar(true)));
-        assert_eq!(pill.pulsar(nx + 195.0, ny + 21.0), Some(Accion::GrabarDetener));
+        assert_eq!(
+            pill.pulsar(nx + 92.0, ny + 21.0),
+            Some(Accion::GrabarSilenciar(true))
+        );
+        assert_eq!(
+            pill.pulsar(nx + 126.0, ny + 21.0),
+            Some(Accion::GrabarPausar(true))
+        );
+        assert_eq!(
+            pill.pulsar(nx + 195.0, ny + 21.0),
+            Some(Accion::GrabarDetener)
+        );
     }
 }

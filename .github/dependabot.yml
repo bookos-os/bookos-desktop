@@ -13,6 +13,15 @@ updates:
     groups:
       menores-y-parches:
         update-types: [minor, patch]
+    # Van atadas a iced: `iced_tiny_skia` 0.14 pide tiny-skia 0.11 y resvg 0.45,
+    # y el shell le pasa sus `Pixmap`. Con otra versión conviven dos tipos
+    # distintos y `bookos-shell` deja de compilar (E0308, probado con los PR
+    # #5 y #6). Se suben junto con iced; al hacerlo, quitar este bloque.
+    ignore:
+      - dependency-name: tiny-skia
+        versions: [">=0.12"]
+      - dependency-name: resvg
+        versions: [">=0.46"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

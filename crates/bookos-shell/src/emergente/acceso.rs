@@ -313,12 +313,7 @@ impl Acceso {
             rol: accesskit::Role::Button,
             nombre: self.etiqueta_permitir.clone(),
             valor: String::new(),
-            rect: (
-                SOMBRA + LATERAL + medio + HUECO_BOTON,
-                y_bot,
-                medio,
-                BOTON,
-            ),
+            rect: (SOMBRA + LATERAL + medio + HUECO_BOTON, y_bot, medio, BOTON),
             marcada: None,
             seleccionada: self.señalado == Some(Pieza::Permitir),
         });
@@ -477,8 +472,9 @@ impl Acceso {
             .height(FILA_OPCION)
             .center_y(FILA_OPCION)
             .style(move |_| container::Style {
-                background: señalada
-                    .then(|| tema::mezclar(tema::superficie_en_tarjeta(), tema::tinta(), 0.06).into()),
+                background: señalada.then(|| {
+                    tema::mezclar(tema::superficie_en_tarjeta(), tema::tinta(), 0.06).into()
+                }),
                 ..Default::default()
             });
             col = col.push(fila);
@@ -568,11 +564,11 @@ impl Acceso {
             .width(ANCHO)
             .height(self.alto)
             .style(|_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             });

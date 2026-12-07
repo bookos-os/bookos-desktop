@@ -201,6 +201,13 @@ fn config_json(config: &bookos_shell::Config) -> serde_json::Value {
     json["atenuacion_inactividad"] = config.atenuacion_inactividad.into();
     json["salvapantallas_estilo"] = config.salvapantallas_estilo.nombre().into();
     json["fondo_encaje"] = config.fondo_encaje.nombre().into();
+    // añadido en la 0.2.4
+    json["superficies"] = match config.superficies {
+        bookos_shell::Superficies::Opaco => "opaco",
+        bookos_shell::Superficies::Cristal => "cristal",
+    }
+    .into();
+    json["cristal_transparencia"] = config.cristal_transparencia.into();
     json["apagado_inactividad"] = config.apagado_inactividad.into();
     // Fuera del `json!`: con una clave más, el macro pasa del límite de
     // recursión de rustc.
@@ -214,12 +221,27 @@ fn config_json(config: &bookos_shell::Config) -> serde_json::Value {
     json["volumen_paso_mantener"] = config.pasos.volumen_mantener.into();
     json["brillo_paso"] = config.pasos.brillo.into();
     json["brillo_paso_mantener"] = config.pasos.brillo_mantener.into();
+    json["bloqueo_avatar_x"] = config.bloqueo.avatar_x.into();
+    json["bloqueo_nombre_x"] = config.bloqueo.nombre_x.into();
+    json["bloqueo_campo_x"] = config.bloqueo.campo_x.into();
+    json["bloqueo_medios_x"] = config.bloqueo.medios_x.into();
+    json["bloqueo_avatar_dy"] = config.bloqueo.avatar_dy.into();
+    json["bloqueo_nombre_dy"] = config.bloqueo.nombre_dy.into();
+    json["bloqueo_campo_dy"] = config.bloqueo.campo_dy.into();
+    json["bloqueo_reloj_x"] = config.bloqueo.reloj_x.into();
     json["bloqueo_nombre"] = config.bloqueo.nombre.into();
     json["bloqueo_energia"] = config.bloqueo.energia.into();
     json["dock_esquiva"] = config.dock_esquiva.into();
     json["pantalla_tactil"] = config.entrada.pantalla_tactil.into();
     json["teclado_pantalla"] = config.entrada.teclado_pantalla.into();
     json["panel_esquiva"] = config.panel_esquiva.into();
+    let fondo_bloqueo = bookos_shell::bloqueo::fondo_campo();
+    let tinta_bloqueo = bookos_shell::bloqueo::tinta_campo();
+    json["bloqueo_fondo_campo"] = serde_json::json!([fondo_bloqueo.r, fondo_bloqueo.g, fondo_bloqueo.b, fondo_bloqueo.a]);
+    json["bloqueo_tinta_campo"] = serde_json::json!([tinta_bloqueo.r, tinta_bloqueo.g, tinta_bloqueo.b, tinta_bloqueo.a]);
+    json["bloqueo_reloj_formato"] = config.bloqueo.reloj_formato.nombre().into();
+    json["bloqueo_reloj_diseno"] = config.bloqueo.reloj_diseno.nombre().into();
+    json["bloqueo_reloj_color"] = config.bloqueo.reloj_color.nombre().into();
     json["bloqueo_reloj_fuente"] = config.bloqueo.reloj_fuente.nombre().into();
     json["bloqueo_reloj_grosor"] = config.bloqueo.reloj_grosor.into();
     // Solo lectura: los estilos que se pueden elegir porque su fuente está
@@ -447,9 +469,17 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             | "atenuacion_inactividad"
             | "apagado_inactividad" => entero(valor, clave, 0, 86_400)?,
             "velocidad_touchpad" | "velocidad_raton" => numero(valor, clave, -1.0, 1.0)?,
+            "bloqueo_avatar_x" => numero(valor, clave, 0.0, 1.0)?,
+            "bloqueo_nombre_x" => numero(valor, clave, 0.0, 1.0)?,
+            "bloqueo_campo_x" => numero(valor, clave, 0.0, 1.0)?,
+            "bloqueo_medios_x" => numero(valor, clave, 0.0, 1.0)?,
+            "bloqueo_avatar_dy" => numero(valor, clave, -0.8, 0.8)?,
+            "bloqueo_nombre_dy" => numero(valor, clave, -0.8, 0.8)?,
+            "bloqueo_campo_dy" => numero(valor, clave, -0.8, 0.8)?,
+            "bloqueo_reloj_x" => numero(valor, clave, 0.0, 1.0)?,
             "bloqueo_reloj_y" => numero(valor, clave, 0.02, 0.40)?,
             "bloqueo_acceso_y" => numero(valor, clave, 0.18, 0.72)?,
-            "bloqueo_medios_y" => numero(valor, clave, 0.42, 0.88)?,
+            "bloqueo_medios_y" => numero(valor, clave, 0.10, 0.88)?,
             "bloqueo_reloj_tamano" => numero(valor, clave, 72.0, 220.0)?,
             "bloqueo_avatar_tamano" => numero(valor, clave, 64.0, 220.0)?,
             "bloqueo_reloj_grosor" => {
@@ -473,6 +503,27 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 let v = texto(valor, clave)?;
                 if bookos_shell::EstiloSalvapantallas::desde_nombre(&v).is_none() {
                     return Err("«salvapantallas_estilo» debe ser estela o rebote".into());
+                }
+                v
+            }
+            "bloqueo_reloj_formato" => {
+                let v = texto(valor, clave)?;
+                if bookos_shell::FormatoReloj::desde_nombre(&v).is_none() {
+                    return Err("«bloqueo_reloj_formato» debe ser 12h o 24h".into());
+                }
+                v
+            }
+            "bloqueo_reloj_color" => {
+                let v = texto(valor, clave)?;
+                if bookos_shell::ColorReloj::desde_nombre(&v).is_none() {
+                    return Err("«bloqueo_reloj_color» debe ser blanco o tono".into());
+                }
+                v
+            }
+            "bloqueo_reloj_diseno" => {
+                let v = texto(valor, clave)?;
+                if bookos_shell::DisenoReloj::desde_nombre(&v).is_none() {
+                    return Err("«bloqueo_reloj_diseno» debe ser linea, apilado, texto, digital o compacto".into());
                 }
                 v
             }
@@ -514,6 +565,19 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 }
                 v
             }
+            "superficies" => {
+                let v = texto(valor, clave)?.trim().to_ascii_lowercase();
+                match v.as_str() {
+                    "opaco" | "opaque" => "opaco".to_string(),
+                    "cristal" | "frosted" => "cristal".to_string(),
+                    _ => return Err("«superficies» debe ser opaco o cristal".into()),
+                }
+            }
+            "cristal_transparencia" => valor
+                .as_u64()
+                .filter(|&n| n <= 100)
+                .ok_or("«cristal_transparencia» debe ser un entero entre 0 y 100")?
+                .to_string(),
             "alto_contraste"
             | "bateria_porcentaje"
             | "bateria_tiempo"
@@ -556,7 +620,8 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 let v = texto(valor, clave)?;
                 if bookos_shell::AperturaVentanas::desde_nombre(&v).is_none() {
                     return Err(
-                        "«apertura_ventanas» debe ser normal, maximizada o pantalla_completa".into(),
+                        "«apertura_ventanas» debe ser normal, maximizada o pantalla_completa"
+                            .into(),
                     );
                 }
                 v
@@ -632,9 +697,9 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 v
             }
             "concentracion_permitidas" => {
-                let mapa = valor.as_object().ok_or(
-                    "«concentracion_permitidas» debe ser un objeto { modo: [apps...] }",
-                )?;
+                let mapa = valor
+                    .as_object()
+                    .ok_or("«concentracion_permitidas» debe ser un objeto { modo: [apps...] }")?;
                 for (modo, apps_val) in mapa {
                     let m = modo.trim().to_lowercase();
                     if m.is_empty()
@@ -653,9 +718,7 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty() && !s.contains(',') && !s.contains('\n'))
-                            .ok_or(
-                                "cada app de concentración debe ser texto no vacío sin comas",
-                            )?;
+                            .ok_or("cada app de concentración debe ser texto no vacío sin comas")?;
                         if !limpias.iter().any(|x: &String| x.eq_ignore_ascii_case(s)) {
                             limpias.push(s.to_string());
                         }
@@ -670,6 +733,8 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             "tema_efectivo"
             | "luz_nocturna_activa"
             | "bloqueo_reloj_fuentes"
+            | "bloqueo_fondo_campo"
+            | "bloqueo_tinta_campo"
             | "widgets_disponibles" => {
                 continue;
             }
@@ -907,7 +972,34 @@ impl Servidor {
         if let Err(err) = bookos_shell::guardar_configuracion(&valores) {
             return (false, format!("no se pudo guardar la configuración: {err}"));
         }
-        if self.canal.send(Aviso::Recargar("all".into())).is_err() {
+        let seccion = if !valores.is_empty()
+            && valores
+                .iter()
+                .all(|(clave, _)| matches!(clave.as_str(), "superficies" | "cristal_transparencia"))
+        {
+            "material"
+        } else if !valores.is_empty()
+            && valores.iter().all(|(clave, _)| {
+                matches!(
+                    clave.as_str(),
+                    "fondo" | "fondo_claro" | "fondo_oscuro" | "fondo_encaje"
+                )
+            })
+        {
+            "wallpaper"
+        } else if !valores.is_empty()
+            && valores.iter().all(|(clave, _)| {
+                matches!(
+                    clave.as_str(),
+                    "tema" | "acento" | "tema_claro_desde" | "tema_oscuro_desde"
+                )
+            })
+        {
+            "appearance"
+        } else {
+            "all"
+        };
+        if self.canal.send(Aviso::Recargar(seccion.into())).is_err() {
             return (
                 false,
                 "se guardó, pero el compositor no pudo aplicarla en vivo".into(),
@@ -1404,7 +1496,14 @@ const CONFIGURAN: &[&str] = &["bookos-settings"];
 /// accesibilidad, que el usuario pide de viva voz («pon el modo oscuro»); nada
 /// de pantallas, bloqueo, teclas ni privacidad.
 // añadido en la 0.2.3
-const APARIENCIA: &[&str] = &["tema", "alto_contraste", "efectos", "luz_nocturna"];
+const APARIENCIA: &[&str] = &[
+    "tema",
+    "alto_contraste",
+    "efectos",
+    "superficies",
+    "cristal_transparencia",
+    "luz_nocturna",
+];
 // añadido en la 0.2.3
 const APARIENCIA_PERMITIDOS: &[&str] = &["bookos-settings", "bookos-assistant"];
 /// Quién puede remapear teclas y capturar la siguiente pulsación.
@@ -1529,6 +1628,7 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
         "teclas",
         "desktop",
         "escritorio",
+        "material",
         "brightness",
         "brillo",
         "entrada",
@@ -1549,6 +1649,7 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
     {
         shell.aplicar_canal(bookos_shell::marca::Canal::leer());
     }
+    let tema_anterior = bookos_shell::tema::actual();
     let mut config = bookos_shell::Config::cargar();
 
     // Velocidad, toque y scroll caían en los dispositivos solo al aparecer.
@@ -1603,11 +1704,7 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
     // Un modificador pegado al apagar las teclas especiales se suelta aquí.
     // añadido en la 0.2.3
     if matches!(seccion, "entrada" | "all") {
-        crate::teclas_accesibles::configurar(
-            state,
-            config.teclas_especiales,
-            config.teclas_lentas,
-        );
+        crate::teclas_accesibles::configurar(state, config.teclas_especiales, config.teclas_lentas);
     }
     // El cursor y el texto de las aplicaciones. El cursor lo dibuja el
     // compositor para los clientes que piden una forma por nombre; los que
@@ -1646,6 +1743,20 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
         state.revisar_barras();
     }
 
+    if matches!(seccion, "material" | "desktop" | "escritorio") {
+        bookos_shell::tema::aplicar_cristal(
+            config.superficies == bookos_shell::Superficies::Cristal,
+        );
+        bookos_shell::tema::aplicar_transparencia_cristal(config.cristal_transparencia);
+        if let Some(shell) = state.shell.as_mut() {
+            shell.repintar_barras();
+        }
+        if seccion == "material" {
+            state.needs_redraw = true;
+            return;
+        }
+    }
+
     // El tema se aplica **antes** de tocar el fondo: `Eleccion::para_el_tema`
     // pregunta por el que esté puesto, y con el orden al revés se recargaría la
     // imagen del tema viejo. Lo aplica el shell, que es quien tiene que
@@ -1655,6 +1766,20 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
         state.horas_tema = (config.tema_claro_desde, config.tema_oscuro_desde);
         bookos_shell::tema::aplicar_modo(config.modo_tema);
         bookos_shell::tema::aplicar_alto_contraste(config.alto_contraste);
+        // Antes de `aplicar_apariencia`, para que panel y dock pinten ya con el
+        // material y estado efectivo de efectos correctos.
+        // añadido en la 0.2.4
+        bookos_shell::tema::aplicar_cristal(
+            config.superficies == bookos_shell::Superficies::Cristal,
+        );
+        bookos_shell::tema::aplicar_transparencia_cristal(config.cristal_transparencia);
+        // Antes de avisar al portal: este lee los efectos reducidos (para
+        // `reduced-motion` y `enable-animations`) y con el orden al revés
+        // contestaba con el valor de la vez anterior.
+        // modificado en la 0.2.3
+        if let Some(shell) = state.shell.as_mut() {
+            shell.aplicar_efectos_config(config.efectos);
+        }
         // `config.tema` ya viene resuelto contra el reloj por `Config::cargar`.
         let cambia_tema = bookos_shell::tema::actual() != config.tema;
         if let Some(shell) = state.shell.as_mut() {
@@ -1666,13 +1791,6 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
                 shell.recargar_iconos();
             }
         }
-        // Antes de avisar al portal: este lee los efectos reducidos (para
-        // `reduced-motion` y `enable-animations`) y con el orden al revés
-        // contestaba con el valor de la vez anterior.
-        // modificado en la 0.2.3
-        if let Some(shell) = state.shell.as_mut() {
-            shell.aplicar_efectos_config(config.efectos);
-        }
         crate::portal::apariencia_cambiada(state, cambia_tema);
         // Y el despertar del próximo cambio, que pudo cambiar de hora o dejar
         // de existir si el modo pasó a fijo.
@@ -1682,12 +1800,17 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
         seccion,
         "wallpaper" | "fondo" | "appearance" | "apariencia" | "all"
     ) {
-        state.fondo_config = crate::fondo::Eleccion {
+        let eleccion = crate::fondo::Eleccion {
             ambos: config.fondo.clone(),
             claro: config.fondo_claro.clone(),
             oscuro: config.fondo_oscuro.clone(),
             encaje: config.fondo_encaje,
         };
+        // El acento automático puede recargar Apariencia después del fondo.
+        // Esa segunda orden conserva la carga que ya está en curso.
+        let cambio =
+            state.fondo_config != eleccion || tema_anterior != bookos_shell::tema::actual();
+        state.fondo_config = eleccion;
         // Y qué familia queda marcada en la tarjeta de Apariencia.
         bookos_shell::fondos::poner_elegida(
             state
@@ -1696,10 +1819,10 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
                 .map(std::path::Path::new)
                 .and_then(bookos_shell::fondos::familia_de),
         );
-        // Aquí no se compara con lo que había: quien pide recargar el fondo lo
-        // pide porque cambió el fichero, y ahorrarse la comparación es más
-        // barato que llevar la cuenta de qué imagen estaba puesta.
-        state.recargar_fondo = true;
+        bookos_shell::fondos::poner_ruta_actual(
+            state.fondo_config.para_el_tema().map(std::path::Path::new),
+        );
+        state.recargar_fondo |= cambio || matches!(seccion, "wallpaper" | "fondo" | "all");
     }
 
     if let Some(shell) = state.shell.as_mut() {
@@ -1752,12 +1875,24 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
             shell.actualizar_vista_escritorios(activo, nombres);
         }
     }
+    if matches!(seccion, "desktop" | "escritorio" | "all") {
+        state.genio_activo = config.genio;
+        state.apertura_ventanas = config.apertura_ventanas;
+        if !state.genio_activo {
+            state.capturas.clear();
+        }
+        if state.genio_activo || bookos_shell::tema::efectos_reducidos() {
+            let ventanas: Vec<_> = state.space.elements().cloned().collect();
+            for w in ventanas {
+                crate::ventanas::cancelar_foco_escala(&w);
+            }
+        }
+    }
+
     if seccion == "all" {
         state.sonido_volumen = config.sonido_volumen;
         state.sonidos_interfaz = config.sonidos_interfaz;
         state.pasos = config.pasos;
-        state.genio_activo = config.genio;
-        state.apertura_ventanas = config.apertura_ventanas;
         state.vrr_refresco_max = config.vrr_refresco_max;
         let cambio_ahorro = state.bajo_consumo != config.bajo_consumo;
         state.bajo_consumo = config.bajo_consumo;
@@ -2291,6 +2426,13 @@ mod pruebas {
     /// ellos el compositor rechaza la actualización entera.
     #[test]
     fn el_estilo_del_reloj_se_valida() {
+        assert!(validar_config_json(r#"{"bloqueo_reloj_formato":"12h","bloqueo_reloj_diseno":"texto"}"#).is_ok());
+        assert!(validar_config_json(r#"{"bloqueo_reloj_formato":"13h"}"#).is_err());
+        assert!(validar_config_json(r#"{"bloqueo_reloj_diseno":"otro"}"#).is_err());
+        assert!(validar_config_json(r#"{"bloqueo_reloj_x":0.25}"#).is_ok());
+        for json in [r#"{"bloqueo_reloj_x":-0.1}"#, r#"{"bloqueo_reloj_x":1.1}"#] {
+            assert!(validar_config_json(json).is_err());
+        }
         let valores =
             validar_config_json(r#"{"bloqueo_reloj_fuente":"clasica","bloqueo_reloj_grosor":700}"#)
                 .expect("estilo válido");
@@ -2357,6 +2499,20 @@ mod pruebas {
             validar_config_json(r#"{"sonidos_interfaz":false}"#),
             Ok(vec![("sonidos_interfaz".into(), "no".into())])
         );
+        assert_eq!(json["superficies"], "opaco");
+        assert_eq!(
+            validar_config_json(r#"{"superficies":"opaco"}"#),
+            Ok(vec![("superficies".into(), "opaco".into())])
+        );
+        assert_eq!(
+            validar_config_json(r#"{"superficies":"cristal"}"#),
+            Ok(vec![("superficies".into(), "cristal".into())])
+        );
+        assert_eq!(
+            validar_config_json(r#"{"superficies":"frosted"}"#),
+            Ok(vec![("superficies".into(), "cristal".into())])
+        );
+        assert!(validar_config_json(r#"{"superficies":"madera"}"#).is_err());
     }
 
     /// `tema` es la preferencia y `tema_efectivo` el color pintado. Con

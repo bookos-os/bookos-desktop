@@ -10,7 +10,7 @@
 //! terminan en el mismo sitio, [`set_pointer`].
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, ButtonState, Event, GestureBeginEvent, GestureEndEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent, GestureEndEvent,
     GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
     KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchEvent,
     TouchSlot,
@@ -89,6 +89,7 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     let mut repetir: Option<TeclaPulsada> = None;
     let mut pegar_shell = false;
     let mut tecla_vista = None;
+    let mut cerro_emergente = false;
     // Hay un menú abierto que aún no tiene el teclado: se le da ahora, antes
     // de que la tecla salga hacia el cliente. El grab de popups ignora los
     // cambios de foco mientras está puesto, así que se quita y se vuelve a
@@ -504,11 +505,15 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                         | TeclaPulsada::Abajo
                 )
                 .then(|| tecla.clone());
+                let habia_emergente = state.shell.as_ref().is_some_and(|s| s.hay_emergente());
                 let (consumida, accion) = state
                     .shell
                     .as_mut()
                     .map(|s| s.tecla(tecla))
                     .unwrap_or((false, None));
+                if habia_emergente && state.shell.as_ref().is_some_and(|s| !s.hay_emergente()) {
+                    cerro_emergente = true;
+                }
                 if consumida {
                     state.needs_redraw = true;
                     repetir = repetible;
@@ -527,6 +532,9 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     );
     if let Some((tecla, mayus)) = tecla_vista {
         crate::multitarea_tactil::tecla(state, tecla, mayus);
+    }
+    if cerro_emergente {
+        state.revisar_barras();
     }
     if let Some(Some(accion)) = accion {
         crate::multitarea_tactil::cancelar(state);
@@ -1013,12 +1021,12 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
 
         InputEvent::PointerAxis { event } => {
             mostrar_cursor_raton(state);
-            // Con una emergente abierta, el gesto es suyo: en el launchpad pasa
-            // de página, como el swipe horizontal del plasmoide. `amount` viene
-            // en píxeles lógicos con el touchpad y en muescas con la rueda, y a
-            // las dos se les da el mismo trato porque el umbral está en píxeles.
-            let dx = event.amount(Axis::Horizontal).unwrap_or(0.0);
-            let dy = event.amount(Axis::Vertical).unwrap_or(0.0);
+            let fuente = event.source();
+            let dedos = fuente == AxisSource::Finger;
+            let horizontal = event.amount(Axis::Horizontal);
+            let vertical = event.amount(Axis::Vertical);
+            let dx = horizontal.unwrap_or(0.0);
+            let dy = vertical.unwrap_or(0.0);
             let punto = state.pointer_location;
             if dx != 0.0
                 && let Some(accion) = state
@@ -1032,7 +1040,11 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
                 state.needs_redraw = true;
                 return;
             }
-            if (dx != 0.0 || dy != 0.0) && state.shell.as_mut().is_some_and(|s| s.desplazar(dx, dy))
+            if (dx != 0.0 || dy != 0.0 || dedos && (horizontal.is_some() || vertical.is_some()))
+                && state
+                    .shell
+                    .as_mut()
+                    .is_some_and(|s| s.desplazar(dx, dy, dedos))
             {
                 state.needs_redraw = true;
                 return;
@@ -1046,7 +1058,7 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
             // (gesto continuo): etiquetar siempre como `Wheel` hace que un
             // gesto de dos dedos pueda quedarse abierto y el siguiente deje
             // de llegar. Se conserva la fuente real que da libinput.
-            let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+            let mut frame = AxisFrame::new(event.time_msec()).source(fuente);
             for axis in [Axis::Horizontal, Axis::Vertical] {
                 if let Some(discreto) = event.amount_v120(axis) {
                     frame = frame.v120(axis, discreto as i32);
@@ -1423,6 +1435,72 @@ pub(crate) fn mostrar_cursor_raton(state: &mut BookosComp) {
         crate::extras::toque_fuera(state);
         state.needs_redraw = true;
     }
+}
+
+fn arista_raton(
+    rect: smithay::utils::Rectangle<f64, Logical>,
+    punto: Point<f64, Logical>,
+    ejes: (bool, bool),
+) -> Option<crate::ventanas::Modo> {
+    // Cuatro puntos interiores permiten agarrar ventanas sin marco sin ocupar
+    // una franja ancha de su contenido; seis exteriores facilitan acertar al borde.
+    let x = punto.x - rect.loc.x;
+    let y = punto.y - rect.loc.y;
+    if x < -6.0 || y < -6.0 || x >= rect.size.w + 6.0 || y >= rect.size.h + 6.0 { return None; }
+    let horizontal = if !ejes.0 { None } else if x < 4.0 { Some(true) }
+        else if x >= rect.size.w - 4.0 { Some(false) } else { None };
+    let vertical = if !ejes.1 { None } else if y < 4.0 { Some(true) }
+        else if y >= rect.size.h - 4.0 { Some(false) } else { None };
+    (horizontal.is_some() || vertical.is_some()).then_some(crate::ventanas::Modo::RedimensionarBorde { horizontal, vertical })
+}
+
+fn cursor_de_arista(modo: crate::ventanas::Modo) -> smithay::input::pointer::CursorIcon {
+    use crate::ventanas::Modo;
+    use smithay::input::pointer::CursorIcon;
+    match modo {
+        Modo::RedimensionarBorde { horizontal: Some(izquierda), vertical: Some(arriba) }
+        | Modo::Redimensionar { izquierda, arriba } => if izquierda == arriba { CursorIcon::NwseResize } else { CursorIcon::NeswResize },
+        Modo::RedimensionarBorde { horizontal: Some(_), vertical: None } => CursorIcon::EwResize,
+        Modo::RedimensionarBorde { horizontal: None, vertical: Some(_) } => CursorIcon::NsResize,
+        _ => CursorIcon::Default,
+    }
+}
+
+fn borde_redimension_raton(state: &BookosComp, punto: Point<f64, Logical>) -> Option<(smithay::desktop::Window, crate::ventanas::Modo)> {
+    use smithay::utils::Rectangle;
+    use smithay::wayland::seat::WaylandFocus;
+    if state.pointer.is_grabbed() || state.shell_contiene(punto)
+        || state.shell.as_ref().is_some_and(|s| s.esta_bloqueado() || s.hay_conmutador() || s.vista_escritorios_abierta())
+    { return None; }
+    for salida in state.space.output_under(punto) {
+        let Some(geometria) = state.space.output_geometry(salida) else { continue };
+        let mapa = smithay::desktop::layer_map_for_output(salida);
+        let local = punto - geometria.loc.to_f64();
+        if [smithay::wayland::shell::wlr_layer::Layer::Overlay, smithay::wayland::shell::wlr_layer::Layer::Top]
+            .into_iter().any(|capa| mapa.layer_under(capa, local).is_some()) { return None; }
+    }
+    for ventana in state.space.elements().rev().filter(|w| crate::multitarea::visible(state, w) && crate::ventanas::encogido(w).is_none()) {
+        let Some(loc) = state.space.element_location(ventana) else { continue };
+        let tam = ventana.geometry().size;
+        let barra = if crate::decoracion::decorada(ventana) { crate::decoracion::ALTO } else { 0 };
+        let rect = Rectangle::new((loc.x, loc.y - barra).into(), (tam.w, tam.h + barra).into()).to_f64();
+        if !crate::ventanas::completa(ventana) && !crate::ventanas::maximizada(ventana) && !crate::multitarea::agrupada(state, ventana) {
+            let (min, max) = if let Some(x11) = ventana.x11_surface() {
+                (x11.min_size().unwrap_or_default(), x11.max_size().unwrap_or_default())
+            } else if let Some(surface) = ventana.wl_surface() {
+                smithay::wayland::compositor::with_states(&surface, |states| {
+                    let mut guard = states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                    let actual = guard.current();
+                    (actual.min_size, actual.max_size)
+                })
+            } else { (Default::default(), Default::default()) };
+            let ejes = (max.w == 0 || max.w > min.w, max.h == 0 || max.h > min.h);
+            if let Some(modo) = arista_raton(rect, punto, ejes) { return Some((ventana.clone(), modo)); }
+        }
+        // El cuerpo o la barra de la primera ventana tapa los bordes de las de atrás.
+        if rect.contains(punto) { return None; }
+    }
+    None
 }
 
 fn borde_redimension_tactil(
@@ -2454,10 +2532,18 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
         }
         // El shell primero: si tenía un deslizador agarrado, el soltar
         // es suyo aunque el puntero esté ya fuera de su superficie.
-        if button == BTN_LEFT
-            && let Some(accion) = state.shell.as_mut().and_then(|s| s.soltar())
-        {
-            crate::keybinds::hacer(state, accion);
+        if button == BTN_LEFT {
+            let era_agarrada = state
+                .shell
+                .as_ref()
+                .is_some_and(|s| s.emergente_agarrada());
+            if let Some(accion) = state.shell.as_mut().and_then(|s| s.soltar()) {
+                crate::keybinds::hacer(state, accion);
+            }
+            if era_agarrada {
+                state.needs_redraw = true;
+                return;
+            }
         }
         // Un botón de la barra de título se dispara al soltar y sobre
         // el mismo botón donde se pulsó, como cualquier botón del
@@ -2613,6 +2699,15 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
                 && state
                     .shell
                     .as_ref()
+                    .is_some_and(|s| s.emergente_nombre() == Some("privacidad"))
+                && let Some(monitor) = state.privacidad_monitor.as_ref()
+            {
+                monitor.solicitar();
+            }
+            if button == BTN_LEFT
+                && state
+                    .shell
+                    .as_ref()
                     .is_some_and(|s| s.emergente_tiene_alarma())
             {
                 crate::backend::schedule_panel_tick(state);
@@ -2640,6 +2735,19 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
         && button == BTN_LEFT
         && crate::multitarea::empezar_separador(state)
     {
+        return;
+    }
+
+    if pulsado == ButtonState::Pressed && button == BTN_LEFT
+        && let Some((ventana, modo)) = borde_redimension_raton(state, punto)
+    {
+        state.enfocar(&ventana);
+        let pointer = state.pointer.clone();
+        pointer.motion(state, None, &MotionEvent { location: punto, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(state);
+        state.arrastrar_ventana(&ventana, modo, false);
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::Named(cursor_de_arista(modo));
+        state.needs_redraw = true;
         return;
     }
 
@@ -2997,6 +3105,14 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
     }
     if repintar {
         state.needs_redraw = true;
+    }
+
+    if !bloqueado && let Some((_, modo)) = borde_redimension_raton(state, location) {
+        let pointer = state.pointer.clone();
+        pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(state);
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::Named(cursor_de_arista(modo));
+        return;
     }
 
     // El botón de la barra de título bajo el cursor. Repinta solo cuando
@@ -3626,6 +3742,23 @@ mod tests {
         };
         assert!(modificador_conmutador_suelto(Modo::Aplicaciones, &meta));
         assert!(!modificador_conmutador_suelto(Modo::Ventanas, &meta));
+    }
+
+    #[test]
+    fn el_raton_reconoce_bordes_esquinas_y_ejes_fijos() {
+        use smithay::input::pointer::CursorIcon;
+        let rect = smithay::utils::Rectangle::new((100.0, 100.0).into(), (400.0, 300.0).into());
+        for (punto, cursor) in [((98.0, 250.0), CursorIcon::EwResize), ((300.0, 102.0), CursorIcon::NsResize),
+            ((101.0, 101.0), CursorIcon::NwseResize), ((499.0, 101.0), CursorIcon::NeswResize),
+            ((499.0, 399.0), CursorIcon::NwseResize), ((101.0, 399.0), CursorIcon::NeswResize)] {
+            let modo = arista_raton(rect, punto.into(), (true, true)).expect("punto dentro del agarre");
+            assert_eq!(cursor_de_arista(modo), cursor);
+        }
+        assert!(arista_raton(rect, (250.0, 250.0).into(), (true, true)).is_none());
+        assert!(arista_raton(rect, (90.0, 250.0).into(), (true, true)).is_none());
+        assert!(arista_raton(rect, (101.0, 250.0).into(), (false, true)).is_none());
+        assert!(arista_raton(rect, (101.0, 101.0).into(), (false, false)).is_none());
+        assert_eq!(cursor_de_arista(arista_raton(rect, (101.0, 101.0).into(), (false, true)).expect("eje vertical disponible")), CursorIcon::NsResize);
     }
 
     #[test]

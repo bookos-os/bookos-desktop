@@ -6,8 +6,8 @@ use std::path::Path;
 
 use bookos_shell::tema::Tema;
 use bookos_shell::{
-    Config, Emergente, IdentidadPolkit, OpcionAcceso, PeticionAcceso, PeticionElegirApp,
-    PeticionPolkit, Shell, TeclaPulsada,
+    Config, Emergente, IdentidadPolkit, OpcionAcceso, PantallaCompartible, PeticionAcceso,
+    PeticionElegirApp, PeticionPolkit, Shell, TeclaPulsada, VentanaCompartible,
 };
 
 const ESCALA: f32 = 2.0;
@@ -149,6 +149,56 @@ fn main() {
         volcar(
             &mut shell,
             &dir.join(format!("elegir-app-{sufijo}.png")),
+            claro,
+        );
+
+        shell.abrir(Emergente::compartir(
+            4,
+            "Discord".into(),
+            vec![
+                PantallaCompartible {
+                    nombre: "Pantalla integrada".into(),
+                    ancho: 2880,
+                    alto: 1800,
+                },
+                PantallaCompartible {
+                    nombre: "Monitor HDMI".into(),
+                    ancho: 1920,
+                    alto: 1080,
+                },
+            ],
+            vec![
+                VentanaCompartible {
+                    titulo: "YouTube — Mozilla Firefox".into(),
+                    app: "Firefox".into(),
+                    app_id: "org.mozilla.firefox".into(),
+                    ancho: 1920,
+                    alto: 1080,
+                    detalle: None,
+                },
+                VentanaCompartible {
+                    titulo: "Hollow Knight".into(),
+                    app: "Hollow Knight".into(),
+                    app_id: "hollow_knight".into(),
+                    ancho: 1920,
+                    alto: 1080,
+                    detalle: Some("Otro escritorio".into()),
+                },
+                VentanaCompartible {
+                    titulo: "Spotify".into(),
+                    app: "Spotify".into(),
+                    app_id: "spotify".into(),
+                    ancho: 1280,
+                    alto: 800,
+                    detalle: Some("Minimizada".into()),
+                },
+            ],
+            true,
+            true,
+        ));
+        volcar(
+            &mut shell,
+            &dir.join(format!("compartir-{sufijo}.png")),
             claro,
         );
     }

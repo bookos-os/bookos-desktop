@@ -29,13 +29,15 @@ pub mod accesible;
 pub mod actividad;
 mod apps;
 pub mod bloqueo;
-pub mod carga_sesion;
+mod reloj_bloqueo;
 pub mod captura;
+pub mod carga_sesion;
 mod config;
 pub mod confirmacion;
 /// El conmutador de Alt+Tab. Público porque el compositor le da la lista de
 /// aplicaciones por orden de uso: el shell no ve el foco.
 pub mod conmutador;
+mod contorno;
 /// La barra de título que el escritorio dibuja por las ventanas que la aceptan.
 /// Pública porque el compositor decide quién la lleva y qué hace cada botón.
 pub mod decoracion;
@@ -95,6 +97,16 @@ pub enum PiezaCaptura {
     Pastilla,
     Opciones,
 }
+
+impl PiezaCaptura {
+    pub fn radio_cristal(self) -> f32 {
+        match self {
+            Self::Barra => captura::BARRA_RADIO,
+            Self::Pastilla => tema::R_PILL,
+            Self::Opciones => tema::R_POPOVER,
+        }
+    }
+}
 pub use emergente::RADIO_MINIATURA_ESCRITORIO;
 /// Un cambio de vista del launchpad que anima el compositor. Público porque es
 /// él quien tiene las dos superficies que hay que cruzar.
@@ -109,14 +121,15 @@ pub use emergente::recortar_texto;
 pub use emergente::t;
 mod menus;
 pub use apps::{LanzadorMime, poner_al_iniciar, visor_imagenes};
-pub use emergente::{
-    Ancla, ContenidoPortapapeles, ElementoPortapapeles, Emergente, EntradaMenu, FilaMenu,
-    IdentidadPolkit, MarcaMenu, MiniaturaPortapapeles, ModoProyeccion, OpcionAcceso,
-    PantallaCompartible, PeticionAcceso, PeticionElegirApp, PeticionPolkit, RapidaMenu,
-    miniatura_de_imagen,
-};
 /// El icono ya cargado de una aplicación. Sale al exterior porque el conmutador
 /// lo arma el compositor, que conoce las ventanas pero no el tema de iconos.
+pub use dock::MARGEN_REALCE as DOCK_MARGEN_REALCE;
+pub use emergente::{
+    Ancla, ContenidoPortapapeles, ElementoPortapapeles, Emergente, EntradaMenu, FilaMenu,
+    FuenteCompartir, IdentidadPolkit, MarcaMenu, MiniaturaPortapapeles, ModoProyeccion,
+    OpcionAcceso, PantallaCompartible, PeticionAcceso, PeticionElegirApp, PeticionPolkit,
+    RapidaMenu, UsoPrivacidad, VentanaCompartible, miniatura_de_imagen,
+};
 pub use icono::Icono;
 
 /// Busca el icono de una aplicación por su nombre, en el tema del sistema.
@@ -151,7 +164,9 @@ pub fn entrada_de_ventana(app_id: &str, titulo: &str) -> conmutador::Entrada {
     };
     conmutador::Entrada {
         nombre,
-        app: app.as_ref().map_or_else(|| app_id.to_string(), |a| a.nombre.clone()),
+        app: app
+            .as_ref()
+            .map_or_else(|| app_id.to_string(), |a| a.nombre.clone()),
         // Sin `.desktop` se prueba con el propio `app_id`: hay programas cuyo
         // icono se llama igual que ellos, y un hueco es peor que intentarlo.
         icono: icono::cargar(app.as_ref().map_or(app_id, |a| a.icono.as_str())),
@@ -159,9 +174,9 @@ pub fn entrada_de_ventana(app_id: &str, titulo: &str) -> conmutador::Entrada {
 }
 
 pub use config::{
-    Actividades as ConfigActividades, AperturaVentanas, Bloqueo as ConfigBloqueo,
-    BrilloAutomatico, Config, Efectos, EncajeFondo, Entrada, EstiloSalvapantallas, FuenteReloj,
-    LuzNocturna, MAXIMO_ESCRITORIOS, ModoLuzNocturna, Pasos, RETARDOS_CAPTURA, TamanoPanel,
+    Actividades as ConfigActividades, AperturaVentanas, Bloqueo as ConfigBloqueo, BrilloAutomatico,
+    Config, Efectos, EncajeFondo, Entrada, EstiloSalvapantallas, FuenteReloj, FormatoReloj, DisenoReloj, ColorReloj, LuzNocturna,
+    MAXIMO_ESCRITORIOS, ModoLuzNocturna, Pasos, RETARDOS_CAPTURA, Superficies, TamanoPanel,
     apps_encima, guardar_apariencia, guardar_brillo_automatico, guardar_captura,
     guardar_configuracion, guardar_dock, guardar_efectos, guardar_escritorios, guardar_esquiva,
     guardar_fondo, guardar_iconos_escritorio, guardar_luz_nocturna,
@@ -170,7 +185,7 @@ pub use config::{
 };
 pub use dock::{
     Dock, DockItem, ICON as DOCK_ICON, MARGIN as DOCK_MARGIN, PAD as DOCK_PAD,
-    icon_path as icon_debug,
+    fondo as dock_fondo, icon_path as icon_debug,
 };
 /// Donde cada sesión deja la apariencia que la pantalla de acceso puede leer
 /// antes de que nadie haya entrado: `<login>/panel.conf`, los fondos y el
@@ -180,10 +195,10 @@ pub use state::PanelData;
 /// La hora local de ahora, en `(hora, minuto)`. La necesita el compositor para
 /// el temporizador del tema automático.
 pub use state::hora_local_ahora;
-pub use state::{Battery, Fecha, Link, Network};
-pub use widgets::Privacidad;
+pub use state::{Battery, Fecha, Link, Network, al_cambiar_bateria, releer_bateria};
 pub use widget::Widget;
 pub use widgets::NOMBRES as WIDGETS_DISPONIBLES;
+pub use widgets::Privacidad;
 pub use widgets::bateria_sobre_fondo;
 
 /// Alto del panel en píxeles lógicos.
@@ -312,6 +327,8 @@ pub enum Accion {
     },
     /// Detener la grabación activa desde el pill flotante.
     GrabarDetener,
+    /// Detener una sesión de compartir pantalla del portal desde la tarjeta de privacidad.
+    DetenerEmision(u32),
     /// Pausar o reanudar la grabación activa desde el pill flotante.
     GrabarPausar(bool),
     /// Silenciar o reactivar el micrófono desde el pill flotante.
@@ -329,12 +346,13 @@ pub enum Accion {
     Proyeccion(ModoProyeccion),
     /// Contestar al permiso de compartir pantalla del portal de escritorio.
     ///
-    /// `pantalla` es el índice dentro de la lista que se le pasó a la tarjeta,
-    /// y `None` es la negativa. Lleva la sesión porque puede haber más de una
-    /// petición en vuelo y la respuesta tiene que llegar a la suya.
+    /// `fuente` indica si el usuario eligió una pantalla concreta o una ventana
+    /// (con o sin su audio), y `None` es la negativa. Lleva la sesión porque
+    /// puede haber más de una petición en vuelo y la respuesta tiene que llegar
+    /// a la suya.
     Compartir {
         sesion: u32,
-        pantalla: Option<usize>,
+        fuente: Option<FuenteCompartir>,
     },
     /// Retirar esa notificación. La lista vive en el shell, pero avisar a la
     /// aplicación de que se cerró es D-Bus, y eso lo hace el compositor.
@@ -389,7 +407,10 @@ pub enum Accion {
     /// (`com.bookos.player`) no es el de su ventana (`bookos-player`): se
     /// comparan con [`es_de_la_app`].
     // añadido en la 0.2.2
-    AbrirAppDeActividad { app_id: String, exec: String },
+    AbrirAppDeActividad {
+        app_id: String,
+        exec: String,
+    },
     /// Poner o quitar los efectos reducidos. El compositor la escribe en la
     /// configuración, como el resto de lo que se elige desde el shell.
     AlternarEfectos,
@@ -456,15 +477,28 @@ pub enum Accion {
     EscritorioVistaRapida,
     // añadido en la 0.2.3 -- lo del menú contextual nuevo del dock.
     /// Traer al frente la ventana `n` (en el orden del compositor) de una app.
-    VentanaDeApp { app_id: String, n: usize },
+    VentanaDeApp {
+        app_id: String,
+        n: usize,
+    },
     /// Que la app se abra al iniciar sesión (`~/.config/autostart`).
-    AbrirAlIniciar { app_id: String, abrir: bool },
+    AbrirAlIniciar {
+        app_id: String,
+        abrir: bool,
+    },
     /// Envía la contraseña o respuesta escrita en el diálogo de Polkit.
-    PolkitEnviar { id: u64 },
+    PolkitEnviar {
+        id: u64,
+    },
     /// Cancela la petición de Polkit en curso.
-    PolkitCancelar { id: u64 },
+    PolkitCancelar {
+        id: u64,
+    },
     /// Cambia la cuenta activa en el diálogo de Polkit.
-    PolkitCambiarIdentidad { id: u64, indice: usize },
+    PolkitCambiarIdentidad {
+        id: u64,
+        indice: usize,
+    },
     /// Respuesta del diálogo de permisos `org.freedesktop.impl.portal.Access`.
     PortalAcceso {
         id: u32,
@@ -472,7 +506,10 @@ pub enum Accion {
         opciones: Vec<(String, String)>,
     },
     /// Respuesta del diálogo «Abrir con…» (`org.freedesktop.impl.portal.AppChooser`).
-    PortalElegirApp { id: u32, eleccion: Option<String> },
+    PortalElegirApp {
+        id: u32,
+        eleccion: Option<String>,
+    },
 }
 
 impl Accion {
@@ -528,6 +565,8 @@ impl Accion {
                 | Self::PortapapelesFijar(_)
                 | Self::PortapapelesEliminar(_)
                 | Self::PortapapelesVaciar
+                | Self::DetenerEmision(_)
+                | Self::GrabarDetener
         )
     }
 
@@ -559,6 +598,7 @@ fn emergente_de(nombre: &str) -> Option<fn() -> Emergente> {
         "red" => Some(Emergente::red),
         "bluetooth" => Some(Emergente::bluetooth),
         "usuarios" => Some(Emergente::usuarios),
+        "privacidad" => Some(Emergente::privacidad),
         "notificaciones" => Some(Emergente::notificaciones),
         "control" => Some(Emergente::centro),
         // No es un widget del panel: es la tarjeta que abre el menú de BookOS.
@@ -588,6 +628,7 @@ fn nombre_emergente_de(nombre: &str) -> Option<&'static str> {
         "red" => Some("red"),
         "bluetooth" => Some("bluetooth"),
         "usuarios" => Some("usuarios"),
+        "privacidad" => Some("privacidad"),
         "notificaciones" => Some("notificaciones"),
         "control" => Some("centro"),
         "apariencia" => Some("apariencia"),
@@ -604,7 +645,7 @@ pub fn brillo_actual() -> Option<u8> {
 
 /// El brillo actual sin redondear a enteros, para arrancar rampas suaves
 /// desde el valor real del hardware sin salto inicial.
-// añadido en la 0.2.3
+// añadido en la 0.2.4
 pub fn brillo_exacto() -> Option<f64> {
     state::read_brightness_exact()
 }
@@ -614,6 +655,7 @@ pub fn brillo_exacto() -> Option<f64> {
 /// un solo fotograma. Seguro desde un hilo secundario (solo toca cachés
 /// protegidas por `OnceLock`/`Mutex`).
 pub fn precalentar() {
+    emergente::precalentar_fondos();
     let apps = apps::leer();
     for nombre in [
         "wifi",
@@ -635,6 +677,8 @@ pub fn precalentar() {
         "apariencia",
         "bateria-100",
         "usuarios",
+        "micro",
+        "camara",
     ] {
         let _ = icono::propio(nombre);
     }
@@ -823,10 +867,7 @@ fn programa_de_actividad(app_id: &str) -> Option<String> {
 }
 
 // añadido en la 0.2.2
-fn programa_en(
-    dirs: impl Iterator<Item = std::path::PathBuf>,
-    app_id: &str,
-) -> Option<String> {
+fn programa_en(dirs: impl Iterator<Item = std::path::PathBuf>, app_id: &str) -> Option<String> {
     dirs.filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .filter_map(Result::ok)
@@ -1078,6 +1119,8 @@ pub struct Shell {
     /// Último estado de privacidad recibido del compositor, para conservarlo al
     /// reordenar widgets del panel.
     privacidad_vista: Privacidad,
+    /// Aplicaciones activas que usan micrófono, cámara o pantalla compartida.
+    privacidad_usos: Vec<UsoPrivacidad>,
     /// El control del panel o del dock que tiene el foco de teclado, si se
     /// llegó a ellos con Meta+Alt+P. Ver [`accesible::Foco`].
     // añadido en la 0.2.2
@@ -1097,6 +1140,12 @@ pub struct Shell {
     bajo_consumo: bool,
     // añadido en la 0.2.4
     perfil_ahorro: bool,
+    /// Batería ≤ 20 % sin cargador, según la última `revisar_efectos`.
+    /// `bajo_consumo_efectivo` se consulta en cada fotograma y no puede leer
+    /// sysfs: al caducar la caché de 1 s del driver ACPI, leer `capacity`
+    /// tarda 102 ms (medido) y congelaba el bucle, cursor incluido.
+    // añadido en la 0.2.4
+    bateria_baja: bool,
     /// Alto lógico de la pantalla; 0 hasta que lo diga el compositor.
     pantalla_alto: f32,
 
@@ -1251,6 +1300,7 @@ impl Shell {
                     fondos::por_defecto(config.tema == tema::Tema::Claro).map(|f| f.nombre)
                 }),
         );
+        fondos::poner_ruta_actual(puesto.map(std::path::Path::new));
         tema::aplicar_efectos_reducidos(config.efectos == config::Efectos::Reducidos);
         let widgets = panel_de(config.centro.as_deref(), &config.derecha);
         let mut dock_items = Dock::from_config(&config.dock);
@@ -1270,6 +1320,7 @@ impl Shell {
             widgets_pedidos: (config.centro.clone(), config.derecha.clone()),
             escritorios_vistos: (0, 0),
             privacidad_vista: Privacidad::default(),
+            privacidad_usos: Vec::new(),
             foco_barra: None,
             escala: scale,
             panel_ancho: width as f32,
@@ -1278,11 +1329,19 @@ impl Shell {
             apps_silenciadas: config.notificaciones_silenciadas.clone(),
             bajo_consumo: config.bajo_consumo,
             perfil_ahorro: false,
+            bateria_baja: state::Battery::read(false)
+                .is_some_and(|b| !b.plugged && b.percent <= 20),
             pantalla_alto: 0.0,
             dock: Canvas::new(Size::new(dw, dh), scale),
             dock_items,
             avatar: config.avatar.clone(),
-            efectos_config: config.efectos,
+            efectos_config: {
+                // añadido en la 0.2.4 -- global como los efectos: lo leen el
+                // dock al pintarse y el compositor al poner el desenfoque.
+                tema::aplicar_cristal(config.superficies == config::Superficies::Cristal);
+                tema::aplicar_transparencia_cristal(config.cristal_transparencia);
+                config.efectos
+            },
             launchpad_dock: config.launchpad_dock,
             bloqueo_config: config.bloqueo,
             actividades_config: config.actividades,
@@ -1442,7 +1501,7 @@ impl Shell {
     // --- Iconos del escritorio ---------------------------------------------
 
     /// Alto lógico del panel, que es donde empieza la rejilla del escritorio.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn panel_alto(&self) -> f32 {
         self.panel_alto
     }
@@ -1562,7 +1621,8 @@ impl Shell {
     /// Relee solo la tarjeta abierta; no consulta batería ni carpetas.
     // 0.1.0
     pub fn refresh_emergente(&mut self) -> bool {
-        if matches!(&self.emergente, Some((Emergente::Buscador(b), _)) if b.confirmacion_vencida()) {
+        if matches!(&self.emergente, Some((Emergente::Buscador(b), _)) if b.confirmacion_vencida())
+        {
             self.cerrar_emergente();
             return true;
         }
@@ -1843,10 +1903,14 @@ impl Shell {
             .is_some_and(|(a, c)| !c.painted_once || a.ondas_pendientes() || a.animando_relevo())
     }
 
+    pub fn actividad_forma_cristal(&self) -> Option<tema::FormaCristal> {
+        self.actividad.as_ref().and_then(|(a, _)| a.forma_cristal())
+    }
+
     /// Cierra el relevo de la isla cuando termina y devuelve el lienzo a su
     /// tamaño. `true` si hay que repintar. Lo llama el compositor en cada
     /// fotograma de animación de la isla.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn avanzar_relevo_actividad(&mut self) -> bool {
         let escala = self.escala;
         let Some((a, canvas)) = self.actividad.as_mut() else {
@@ -1885,17 +1949,16 @@ impl Shell {
     /// que termine o se elija otra. `false` si no hay a cuál pasar.
     // añadido en la 0.2.0
     pub fn actividad_pasar(&mut self, paso: i32) -> bool {
-        let orden: Vec<String> =
-            vivas_ordenadas(
+        let orden: Vec<String> = vivas_ordenadas(
             &self.actividades,
             self.app_enfocada.as_deref(),
             &self.actividades_config,
             self.actividad_primera.as_deref(),
             &self.actividades_ocultas,
         )
-                .iter()
-                .map(|e| e.app_id.clone())
-                .collect();
+        .iter()
+        .map(|e| e.app_id.clone())
+        .collect();
         if orden.len() < 2 {
             return false;
         }
@@ -2001,7 +2064,9 @@ impl Shell {
     /// Si la tarjeta abierta puede recogerse sola al apartar el puntero.
     // añadido en la 0.2.2
     pub fn actividad_recogible(&self) -> bool {
-        self.actividad.as_ref().is_some_and(|(a, _)| a.desplegada() && a.recogible())
+        self.actividad
+            .as_ref()
+            .is_some_and(|(a, _)| a.desplegada() && a.recogible())
     }
 
     // 0.1.0
@@ -2317,6 +2382,10 @@ impl Shell {
         self.toast(id).map(|(_, c)| c.buffer_size())
     }
 
+    pub fn toast_alto_tarjeta(&self, id: u32) -> Option<f32> {
+        self.toast(id).map(|(t, _)| t.alto_tarjeta())
+    }
+
     // 0.1.0
     pub fn toast_logical_size(&self, id: u32) -> Option<(f32, f32)> {
         self.toast(id).map(|(_, c)| (c.size.width, c.size.height))
@@ -2582,6 +2651,11 @@ impl Shell {
         if self.widgets.notificaciones(cuantas) {
             self.panel.painted_once = false;
         }
+        if let Some((b, canvas)) = self.bloqueo.as_mut()
+            && b.poner_avisos(avisos_bloqueo(self.notificaciones.lista()))
+        {
+            canvas.painted_once = false;
+        }
         let lista = self.notificaciones.lista().to_vec();
         if let Some((Emergente::Notificaciones(n), canvas)) = self.emergente.as_mut() {
             n.actualizar(lista);
@@ -2602,6 +2676,7 @@ impl Shell {
         tema::aplicar(tema_nuevo);
         tema::aplicar_acento(acento);
         self.theme = view::theme();
+        self.widgets.aplicar_tema();
         if cambia_tema {
             icono::refrescar_segun_tema();
             self.recargar_iconos_internos();
@@ -2611,6 +2686,10 @@ impl Shell {
         for (_, canvas) in &mut self.toasts {
             canvas.painted_once = false;
             canvas.cache = None;
+        }
+        self.captura_repintar_todo();
+        if let Some((_, canvas, _)) = self.grabacion_pill.as_mut() {
+            canvas.painted_once = false;
         }
         for canvas in [
             Some(&mut self.panel),
@@ -2662,12 +2741,38 @@ impl Shell {
         self.panel.cache = None;
     }
 
+    /// Invalida panel y dock cuando cambia su material (`opaco` ↔ `cristal`)
+    /// sin haber cambiado tema ni iconos.
+    // añadido en la 0.2.4
+    pub fn invalidar_barras(&mut self) {
+        self.theme = view::theme();
+        self.panel.painted_once = false;
+        self.panel.cache = None;
+        self.dock.painted_once = false;
+        self.dock.cache = None;
+    }
+
+    pub fn invalidar_material(&mut self) {
+        self.invalidar_barras();
+        if let Some((_, canvas)) = self.emergente.as_mut() {
+            canvas.painted_once = false;
+        }
+        for (_, canvas) in &mut self.toasts {
+            canvas.painted_once = false;
+        }
+        self.captura_repintar_todo();
+        if let Some((_, canvas, _)) = self.grabacion_pill.as_mut() {
+            canvas.painted_once = false;
+        }
+    }
+
     /// Marca sucia únicamente la tarjeta de Apariencia cuando cambia la paleta
     /// extraída del fondo y el acento activo es fijo (solo cambia la muestra de
     /// franjas del acento automático dentro de la tarjeta).
     // added 0.2.3
     pub fn invalidar_apariencia(&mut self) {
-        if let Some((Emergente::Apariencia(_), canvas)) = self.emergente.as_mut() {
+        if let Some((Emergente::Apariencia(apariencia), canvas)) = self.emergente.as_mut() {
+            apariencia.refrescar_fondo_actual();
             canvas.painted_once = false;
         }
     }
@@ -2691,7 +2796,10 @@ impl Shell {
     // 0.1.0
     pub fn next_tick(&self) -> Option<std::time::Duration> {
         let widget = self.widgets.proxima_alarma();
-        let emergente = self.emergente.as_ref().and_then(|(e, _)| e.proxima_alarma());
+        let emergente = self
+            .emergente
+            .as_ref()
+            .and_then(|(e, _)| e.proxima_alarma());
         match (widget, emergente) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -2792,6 +2900,9 @@ impl Shell {
         }
         if let Emergente::Centro(c) = &mut emergente {
             c.poner_no_molestar(self.notificaciones_silenciadas());
+        }
+        if let Emergente::Privacidad(p) = &mut emergente {
+            p.actualizar(self.privacidad_usos.clone());
         }
         let (w, h) = emergente.size();
         let canvas = Canvas::new(Size::new(w, h), self.escala);
@@ -2967,7 +3078,8 @@ impl Shell {
     // añadido en la 0.2.0
     pub fn ajustar_emergente(&mut self) {
         // añadido en la 0.2.2 -- el buscador se cierra solo al acabar su confirmación.
-        if matches!(&self.emergente, Some((Emergente::Buscador(b), _)) if b.confirmacion_vencida()) {
+        if matches!(&self.emergente, Some((Emergente::Buscador(b), _)) if b.confirmacion_vencida())
+        {
             self.cerrar_emergente();
             return;
         }
@@ -3015,8 +3127,12 @@ impl Shell {
             _ => None,
         };
         let antes = pagina(e);
+        let ancla_antes = e.ancla();
         if !e.puntero(punto) {
             return false;
+        }
+        if e.ancla() != ancla_antes {
+            return true;
         }
         // Una emergente con realce propio resuelve el hover moviendo esa
         // superficie, sin tocar su buffer. Las demás son pequeñas y se repintan
@@ -3082,10 +3198,14 @@ impl Shell {
     /// Desplazamiento sobre la emergente abierta. `true` si hay que repintar.
     // 0.1.0
     pub fn emergente_desplazar(&mut self, dx: f32, dy: f32) -> bool {
+        self.emergente_desplazar_con_origen(dx, dy, false)
+    }
+
+    pub fn emergente_desplazar_con_origen(&mut self, dx: f32, dy: f32, dedos: bool) -> bool {
         let Some((e, canvas)) = self.emergente.as_mut() else {
             return false;
         };
-        if !e.desplazar(dx, dy) {
+        if !e.desplazar_con_origen(dx, dy, dedos) {
             return false;
         }
         canvas.painted_once = false;
@@ -3163,6 +3283,12 @@ impl Shell {
         self.emergente
             .as_ref()
             .is_some_and(|(e, _)| e.usa_cristal())
+    }
+
+    pub fn emergente_formas_cristal(&self) -> [Option<tema::FormaCristal>; 2] {
+        self.emergente
+            .as_ref()
+            .map_or([None; 2], |(e, _)| e.formas_cristal())
     }
 
     /// El compositor recortó una emergente anclada a un punto para que no se
@@ -3469,6 +3595,7 @@ impl Shell {
         self.widgets
             .zonas_derecha(self.panel.size.width, view::MARGEN_PANEL, view::HUECO)
             .into_iter()
+            .chain(self.widgets.zona_centro(self.panel.size.width, view::HUECO))
             .map(|(nombre, x0, x1)| (nombre, x0 * zoom, x1 * zoom))
             .collect()
     }
@@ -3481,8 +3608,9 @@ impl Shell {
         let Some((e, canvas)) = self.emergente.as_mut() else {
             return (false, None);
         };
+        let solo_posicion = matches!(e, Emergente::Emojis(_) | Emergente::Portapapeles(_));
         let (repintar, accion) = e.soltar();
-        if repintar {
+        if repintar && !solo_posicion {
             canvas.painted_once = false;
         }
         // Lanzar algo cierra el launchpad, igual que hacía cuando la acción
@@ -3491,7 +3619,7 @@ impl Shell {
             self.emergente = None;
             self.limpiar_cache_modal();
         }
-        (repintar, accion)
+        (repintar && !solo_posicion, accion)
     }
 
     /// ¿Se enseña el dock con el launchpad abierto? Lo decide la configuración.
@@ -3643,9 +3771,13 @@ impl Shell {
                 "noviembre",
                 "diciembre",
             ];
+            // modificado en la 0.2.4 -- la primera letra en mayúscula: abre la frase.
+            let dia = DIAS[hoy.dia_semana() as usize];
+            let mut letras = dia.chars();
+            let dia: String = letras.next().into_iter().flat_map(char::to_uppercase).chain(letras).collect();
             format!(
                 "{}, {} de {}",
-                DIAS[hoy.dia_semana() as usize],
+                dia,
                 hoy.dia,
                 MESES[(hoy.mes - 1) as usize]
             )
@@ -3718,6 +3850,14 @@ impl Shell {
     // 0.1.0
     pub fn osd_escala(&self) -> f32 {
         self.osd.as_ref().map_or(1.0, |(o, _)| o.escala())
+    }
+
+    /// Dimensiones lógicas `(ancho, alto)` de la cápsula interior del OSD
+    /// (sin el margen reservado para la sombra).
+    pub fn osd_capsula_size(&self) -> Option<(f32, f32)> {
+        self.osd
+            .as_ref()
+            .map(|(o, _)| (o.ancho_capsula(), osd::ALTO))
     }
 
     /// ¿Se está moviendo algo del aviso? La desaparición no cuenta: es alfa, y
@@ -3923,15 +4063,17 @@ impl Shell {
     /// de ahorro: dos umbrales distintos para «va justo de batería» harían que
     /// el escritorio cambiara de aspecto en un momento y de perfil en otro.
     /// Leer la batería aquí cuesta 0,02 ms —`capacity` y `status`, sin
-    /// `current_now`— y se hace solo cuando el panel ya se estaba refrescando.
+    /// `current_now`—, pero 102 ms si ha caducado la caché del driver ACPI:
+    /// por eso solo se hace cuando el panel ya se estaba refrescando.
     // 0.1.0
     // modified 0.2.4 -- bajo consumo unificado y perfil power-saver también reducen efectos
-    pub fn revisar_efectos(&self) -> bool {
-        let bateria_baja =
+    // modified 0.2.4 -- guarda la batería baja para bajo_consumo_efectivo
+    pub fn revisar_efectos(&mut self) -> bool {
+        self.bateria_baja =
             state::Battery::read(false).is_some_and(|b| !b.plugged && b.percent <= 20);
         tema::aplicar_efectos_reducidos(
             self.efectos_config == config::Efectos::Reducidos
-                || bateria_baja
+                || self.bateria_baja
                 || self.bajo_consumo
                 || self.perfil_ahorro,
         )
@@ -3941,9 +4083,7 @@ impl Shell {
     /// `power-saver` o por batería ≤ 20 % sin cargador)?
     // añadido en la 0.2.4
     pub fn bajo_consumo_efectivo(&self) -> bool {
-        self.bajo_consumo
-            || self.perfil_ahorro
-            || state::Battery::read(false).is_some_and(|b| !b.plugged && b.percent <= 20)
+        self.bajo_consumo || self.perfil_ahorro || self.bateria_baja
     }
 
     // añadido en la 0.2.4
@@ -3978,6 +4118,23 @@ impl Shell {
         } else {
             false
         }
+    }
+
+    /// Actualiza la lista de aplicaciones que usan cámara, micrófono o pantalla.
+    pub fn poner_privacidad_usos(&mut self, usos: Vec<UsoPrivacidad>) -> bool {
+        if self.privacidad_usos == usos {
+            return false;
+        }
+        self.privacidad_usos = usos.clone();
+        if let Some((e @ Emergente::Privacidad(_), canvas)) = self.emergente.as_mut()
+            && let Emergente::Privacidad(p) = e
+            && p.actualizar(usos)
+        {
+            canvas.painted_once = false;
+            Self::ajustar(e, canvas);
+            return true;
+        }
+        false
     }
 
     // --- Panel de diagnóstico -----------------------------------------------
@@ -4151,7 +4308,11 @@ impl Shell {
 
     // 0.1.0
     pub fn conmutador_logical_size(&self) -> Option<(f32, f32)> {
-        self.conmutador.as_ref().map(|(c, _)| c.size())
+        // El del lienzo, ya cuadrado a píxel entero: con `c.size()` el buffer
+        // medía más de lo que se le decía al compositor y salía encogido.
+        self.conmutador
+            .as_ref()
+            .map(|(_, c)| (c.size.width, c.size.height))
     }
 
     // 0.1.0
@@ -4257,8 +4418,9 @@ impl Shell {
     // 0.1.0
     pub fn bloquear(&mut self, hora: String, fecha: String, pantalla: (f32, f32)) {
         let canvas = Canvas::new(Size::new(pantalla.0, pantalla.1), self.escala);
-        let bloqueo =
+        let mut bloqueo =
             bloqueo::Bloqueo::new(hora, fecha, self.avatar.as_deref(), self.bloqueo_config);
+        bloqueo.poner_avisos(avisos_bloqueo(self.notificaciones.lista()));
         self.bloqueo_capas.clear();
         self.bloqueo = Some((bloqueo, canvas));
     }
@@ -4335,7 +4497,9 @@ impl Shell {
 
     // 0.1.0
     pub fn captura_animando(&self) -> bool {
-        self.captura.as_ref().is_some_and(|(c, _, _, _)| c.animando())
+        self.captura
+            .as_ref()
+            .is_some_and(|(c, _, _, _)| c.animando())
     }
 
     // 0.1.0
@@ -4541,21 +4705,37 @@ impl Shell {
     /// que hacer —apagar, reiniciar, suspender— y si hay que repintar.
     // 0.1.0
     pub fn bloqueo_pulsado(&mut self, x: f32, y: f32) -> (Option<bloqueo::Peticion>, bool) {
+        let (peticion, cambio, _) = self.bloqueo_pulsado_capas(x, y);
+        (peticion, cambio)
+    }
+
+    /// Igual que [`Self::bloqueo_pulsado`], devolviendo también las capas cuyo
+    /// contenido cambió y deben repintarse en CPU.
+    // añadido en la 0.2.4
+    pub fn bloqueo_pulsado_capas(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> (Option<bloqueo::Peticion>, bool, Vec<bloqueo::Capa>) {
         let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
-            return (None, false);
+            return (None, false, Vec::new());
         };
         let pantalla = (canvas.size.width, canvas.size.height);
         let menu_antes = bloqueo.menu;
-        let (peticion, cambio_interno) = bloqueo.pulsar(x, y, pantalla);
+        let (peticion, cambio_interno, mut capas) = bloqueo.pulsar_capas(x, y, pantalla);
+        if bloqueo.menu != menu_antes && !capas.contains(&bloqueo::Capa::Energia) {
+            capas.push(bloqueo::Capa::Energia);
+        }
         (
             peticion,
             cambio_interno || peticion.is_some() || bloqueo.menu != menu_antes,
+            capas,
         )
     }
 
     /// El puntero se mueve sobre el bloqueo. `true` si cambia la barra de la
     /// música: agarrada la arrastra, y bajo el cursor engorda.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn bloqueo_mover(&mut self, x: f32, y: f32) -> bool {
         let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
             return false;
@@ -4572,7 +4752,7 @@ impl Shell {
     }
 
     /// Se suelta el botón: si se arrastraba la barra, salta ahí.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn bloqueo_soltar(&mut self) -> bool {
         self.bloqueo.as_mut().is_some_and(|(b, _)| b.soltar())
     }
@@ -4694,6 +4874,20 @@ impl Shell {
             .map_or([1.0; 4], |(b, _)| b.entradas())
     }
 
+    // añadido en la 0.2.4
+    pub fn bloqueo_transformacion_capa(&self, capa: bloqueo::Capa) -> (f32, f32, f32, f32) {
+        self.bloqueo
+            .as_ref()
+            .map_or((0.0, 1.0, 0.0, 0.0), |(b, _)| b.transformacion_capa(capa))
+    }
+
+    // añadido en la 0.2.4
+    pub fn bloqueo_avisos_animando(&self) -> bool {
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, _)| b.avisos_animando())
+    }
+
     // añadido en la 0.2.0
     pub fn bloqueo_avanzar_entrada(&mut self, ahora: std::time::Instant) -> bool {
         self.bloqueo
@@ -4711,7 +4905,9 @@ impl Shell {
     /// La tarjeta de música del bloqueo moviéndose: la barra o un mando.
     // added 0.2.3
     pub fn bloqueo_tarjeta_animando(&self) -> bool {
-        self.bloqueo.as_ref().is_some_and(|(b, _)| b.tarjeta_animando())
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, _)| b.tarjeta_animando())
     }
 
     // añadido en la 0.2.0
@@ -4853,7 +5049,7 @@ impl Shell {
     }
 
     /// El diálogo de pegar: acceso directo o copia de `rutas`.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf]) {
         let nombres: Vec<String> = rutas
             .iter()
@@ -4872,20 +5068,27 @@ impl Shell {
     }
 
     /// El diálogo de renombrar lo seleccionado (uno solo).
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn abrir_renombrar(&mut self) {
-        let Some(nombre) = self.escritorio.seleccionados().next().map(|e| e.nombre.clone()) else {
+        let Some(nombre) = self
+            .escritorio
+            .seleccionados()
+            .next()
+            .map(|e| e.nombre.clone())
+        else {
             return;
         };
         if self.escritorio.seleccionados().count() != 1 {
             return;
         }
-        self.abrir(Emergente::Dialogo(emergente::dialogo::Dialogo::renombrar(&nombre)));
+        self.abrir(Emergente::Dialogo(emergente::dialogo::Dialogo::renombrar(
+            &nombre,
+        )));
     }
 
     /// Renombra; si falla, el diálogo sigue abierto y dice por qué.
     /// `true` si se renombró.
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn renombrar_a(&mut self, nombre: &str) -> bool {
         match self.escritorio.renombrar(nombre) {
             Ok(()) => {
@@ -4903,7 +5106,7 @@ impl Shell {
     }
 
     /// La ficha de información de lo seleccionado (uno solo).
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn abrir_informacion(&mut self) {
         let Some(d) = menus::informacion(&self.escritorio) else {
             return;
@@ -4912,7 +5115,7 @@ impl Shell {
     }
 
     /// La vista rápida de lo seleccionado (uno solo).
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn abrir_vista_rapida(&mut self) {
         let Some(d) = menus::vista_rapida(&self.escritorio) else {
             return;
@@ -4920,7 +5123,7 @@ impl Shell {
         self.abrir(Emergente::Dialogo(d));
     }
 
-    // añadido en la 0.2.3
+    // añadido en la 0.2.4
     pub fn escritorio_seleccionar_nombre(&mut self, nombre: &str) {
         self.escritorio.seleccionar_nombre(nombre);
     }
@@ -4984,6 +5187,13 @@ impl Shell {
         self.dock_items.esta_anclada(app_id)
     }
 
+    /// Le dice al dock qué aplicación tiene el foco. `true` si hay que
+    /// repintarlo.
+    // añadido en la 0.2.4
+    pub fn dock_enfocada(&mut self, app_id: Option<&str>) -> bool {
+        self.dock_items.set_enfocada(app_id)
+    }
+
     /// Marca en el dock qué aplicaciones tienen ventana, a partir de los
     /// `app_id` que hay en el escritorio. Devuelve `true` si hay que repintar.
     // 0.1.0
@@ -5044,7 +5254,7 @@ impl Shell {
             mask,
             ..
         } = self;
-        Self::paint(panel, renderer_panel, mask, theme, view, buf)
+        Self::paint_con_fondo(panel, renderer_panel, mask, theme, view, buf, tema::panel())
     }
 
     // añadido en la 0.2.0
@@ -5090,7 +5300,16 @@ impl Shell {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| iced_widget::container::Style {
-                background: Some(tema::alfa(tema::tinta(), 0.18).into()),
+                // modificado en la 0.2.4 -- en cristal un realce translúcido;
+                // en opaco un escalón más claro que el dock sin ensuciar el relleno.
+                background: Some(
+                    if tema::cristal() {
+                        tema::alfa(tema::tinta(), if tema::es_claro() { 0.10 } else { 0.14 })
+                    } else {
+                        tema::mezclar(crate::dock::fondo(), tema::tinta(), 0.08)
+                    }
+                    .into(),
+                ),
                 border: Border {
                     radius: tema::R_CONTROL.into(),
                     ..Default::default()
@@ -5250,49 +5469,46 @@ fn vivas_ordenadas<'a>(
     primera: Option<&str>,
     ocultas: &std::collections::HashSet<String>,
 ) -> Vec<&'a actividad::Estado> {
-        let prioridad = |e: &actividad::Estado| match e.clase {
-            // Se le está hablando: es lo que se mira ahora. Minimizado cede,
-            // porque se pidió apartarlo.
-            actividad::Clase::Asistente(actividad::Fase::Minimizado) => 8,
-            actividad::Clase::Asistente(_) => 50,
-            actividad::Clase::Recorder => 40,
-            actividad::Clase::Timer if e.restante_ms < 0 => 30,
-            // Un aviso de clase pide atención como un temporizador vencido, pero
-            // la grabadora en marcha manda más: no se puede perder un audio.
-            actividad::Clase::Calendar => 35,
-            actividad::Clase::Timer => 20,
-            actividad::Clase::Transfer => 15,
-            // Dura unos segundos al sacarlos: por encima de la música, que
-            // sigue ahí cuando se cierre.
-            actividad::Clase::Auriculares => 12,
-            actividad::Clase::Player => 10,
-            // Ambiental: nunca le quita la píldora a algo que esté pasando.
-            actividad::Clase::Monitor => 5,
-        };
-        let mut vivas: Vec<&actividad::Estado> = actividades
-            .values()
-            // Zenith no se oculta: la isla es su única forma de verse.
-            .filter(|e| !ocultas.contains(&e.app_id) || es_asistente(e))
-            .filter(|e| {
-                !enfocada
-                    .is_some_and(|ventana| es_de_la_app(&e.app_id, ventana))
-            })
-            .filter(|e| {
-                e.clase != actividad::Clase::Timer
-                    || config.temporizador_siempre
-                    || e.restante_ms <= 60_000
-            })
-            .collect();
-        // De más a menos prioridad, y por app_id a igualdad para que las
-        // burbujas no bailen entre publicaciones.
-        vivas.sort_by(|a, b| {
-            let fija = |e: &actividad::Estado| primera == Some(e.app_id.as_str());
-            fija(b)
-                .cmp(&fija(a))
-                .then(prioridad(b).cmp(&prioridad(a)))
-                .then(a.app_id.cmp(&b.app_id))
-        });
-        vivas
+    let prioridad = |e: &actividad::Estado| match e.clase {
+        // Se le está hablando: es lo que se mira ahora. Minimizado cede,
+        // porque se pidió apartarlo.
+        actividad::Clase::Asistente(actividad::Fase::Minimizado) => 8,
+        actividad::Clase::Asistente(_) => 50,
+        actividad::Clase::Recorder => 40,
+        actividad::Clase::Timer if e.restante_ms < 0 => 30,
+        // Un aviso de clase pide atención como un temporizador vencido, pero
+        // la grabadora en marcha manda más: no se puede perder un audio.
+        actividad::Clase::Calendar => 35,
+        actividad::Clase::Timer => 20,
+        actividad::Clase::Transfer => 15,
+        // Dura unos segundos al sacarlos: por encima de la música, que
+        // sigue ahí cuando se cierre.
+        actividad::Clase::Auriculares => 12,
+        actividad::Clase::Player => 10,
+        // Ambiental: nunca le quita la píldora a algo que esté pasando.
+        actividad::Clase::Monitor => 5,
+    };
+    let mut vivas: Vec<&actividad::Estado> = actividades
+        .values()
+        // Zenith no se oculta: la isla es su única forma de verse.
+        .filter(|e| !ocultas.contains(&e.app_id) || es_asistente(e))
+        .filter(|e| !enfocada.is_some_and(|ventana| es_de_la_app(&e.app_id, ventana)))
+        .filter(|e| {
+            e.clase != actividad::Clase::Timer
+                || config.temporizador_siempre
+                || e.restante_ms <= 60_000
+        })
+        .collect();
+    // De más a menos prioridad, y por app_id a igualdad para que las
+    // burbujas no bailen entre publicaciones.
+    vivas.sort_by(|a, b| {
+        let fija = |e: &actividad::Estado| primera == Some(e.app_id.as_str());
+        fija(b)
+            .cmp(&fija(a))
+            .then(prioridad(b).cmp(&prioridad(a)))
+            .then(a.app_id.cmp(&b.app_id))
+    });
+    vivas
 }
 
 #[cfg(test)]
@@ -5443,4 +5659,17 @@ mod pruebas_actividades {
         shell.publicar_actividad(zenith);
         assert_eq!(shell.actividad_app_id(), Some("com.bookos.assistant"));
     }
+}
+
+/// Lo que el bloqueo enseña de cada notificación: aplicación, icono y hora.
+// añadido en la 0.2.4
+fn avisos_bloqueo(lista: &[notificaciones::Notificacion]) -> Vec<bloqueo::AvisoBloqueo> {
+    lista
+        .iter()
+        .map(|n| bloqueo::AvisoBloqueo {
+            app: n.app.clone(),
+            icono: n.icono.clone(),
+            llegada: n.llegada,
+        })
+        .collect()
 }

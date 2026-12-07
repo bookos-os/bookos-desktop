@@ -200,6 +200,7 @@ impl Usuarios {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn desde_passwd(passwd: &str, propia: &str, abiertas: &[u32]) -> Self {
         let mut cuentas: Vec<Cuenta> = crate::bloqueo::listables(passwd)
             .into_iter()

@@ -41,7 +41,7 @@ impl Usuarios {
         let passwd = std::fs::read_to_string(PASSWD).unwrap_or_default();
         let (varias, actual) = leer_estado(&passwd, &usuario);
         Self {
-            icono: icono::propio("usuarios"),
+            icono: icono::propio("panel/usuario"),
             varias,
             actual,
             mtime: passwd_mtime(),
@@ -52,7 +52,7 @@ impl Usuarios {
     pub(crate) fn desde_passwd(passwd: &str, usuario_actual: &str) -> Self {
         let (varias, actual) = leer_estado(passwd, usuario_actual);
         Self {
-            icono: icono::propio("usuarios"),
+            icono: icono::propio("panel/usuario"),
             varias,
             actual,
             mtime: None,

@@ -50,7 +50,12 @@ pub(crate) fn bateria_accesible(dato: Option<&crate::state::Battery>) -> String 
         valor.push_str(t(", enchufada", ", plugged in"));
     }
     if let Some(m) = b.minutes {
-        valor.push_str(&format!(", {} {} h {} min", t("quedan", "remaining"), m / 60, m % 60));
+        valor.push_str(&format!(
+            ", {} {} h {} min",
+            t("quedan", "remaining"),
+            m / 60,
+            m % 60
+        ));
     }
     valor
 }
@@ -72,6 +77,11 @@ pub trait Widget {
     /// Relee su fuente. `true` si lo que enseña ha cambiado.
     // 0.1.0
     fn refrescar(&mut self) -> bool;
+
+    /// El tema o el contraste del shell han cambiado: los widgets que
+    /// precalculan un SVG o recurso con colores del tema lo rehacen aquí
+    /// sin releer hardware ni esperar al próximo evento.
+    fn aplicar_tema(&mut self) {}
 
     /// Dentro de cuánto tiene algo nuevo que enseñar aunque no pase nada.
     /// `None` = solo reacciona a eventos.
@@ -247,6 +257,113 @@ impl Cruce {
     }
 }
 
+/// Lo que tiene de «apagado» una capa: lo que falta del nivel se queda a esta
+/// opacidad en vez de desaparecer, como el hueco vacío de la batería, y así el
+/// icono mide siempre lo mismo.
+pub const TENUE: f32 = 0.28;
+
+/// Cómo entra y sale una capa de [`Capas`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Entrada {
+    /// Solo cambia de opacidad: arcos del Wi‑Fi, ondas del volumen, rayos.
+    Funde,
+    /// Además crece desde el 60 % con rebote: lo que aparece como noticia
+    /// (el tachado, el aspa del silencio, los puntos del enlace Bluetooth).
+    Brota,
+}
+
+/// Un icono del panel hecho de capas apiladas, cada una con su opacidad
+/// animada por separado.
+///
+/// Sustituye a [`Cruce`] en los iconos que tienen nivel: con un cruce, pasar de
+/// dos a tres barras fundía el dibujo entero; aquí solo se enciende la barra
+/// que entra, que es lo que ha cambiado. Cada capa es un `Handle` cacheado por
+/// [`crate::icono::propio`], así que animar no rasteriza nada nuevo: solo
+/// cambia la opacidad con la que iced compone.
+// 0.2.4
+pub struct Capas {
+    capas: Vec<(crate::icono::Icono, Entrada, crate::tema::Transicion)>,
+}
+
+impl Capas {
+    /// Las capas, de abajo arriba, todas invisibles. `None` si falta alguna,
+    /// que solo pasa por una errata en el nombre.
+    // 0.2.4
+    pub fn nuevas(capas: &[(&str, Entrada)]) -> Option<Self> {
+        let capas = capas
+            .iter()
+            .map(|&(nombre, entrada)| {
+                let muelle = match entrada {
+                    Entrada::Funde => crate::tema::M_RAPIDO,
+                    Entrada::Brota => crate::tema::M_REBOTE,
+                };
+                Some((
+                    crate::icono::propio(nombre)?,
+                    entrada,
+                    crate::tema::Transicion::nueva(0.0, muelle),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { capas })
+    }
+
+    /// Lleva cada capa a su opacidad. Sin animar si `animar` es falso (el
+    /// primer dibujo) o con los efectos reducidos.
+    // 0.2.4
+    pub fn ir_a(&mut self, destinos: &[f32], animar: bool) {
+        debug_assert_eq!(destinos.len(), self.capas.len(), "un destino por capa");
+        let animar = animar && !crate::tema::efectos_reducidos();
+        for ((_, _, t), &d) in self.capas.iter_mut().zip(destinos) {
+            if animar {
+                t.ir_a(d);
+            } else {
+                t.fijar(d);
+            }
+        }
+    }
+
+    // 0.2.4
+    pub fn animando(&self) -> bool {
+        self.capas.iter().any(|(_, _, t)| t.animando())
+    }
+
+    // 0.2.4
+    pub fn ver(&self, color: iced_core::Color) -> PanelElement<'_> {
+        use crate::tema::ICONO_PANEL;
+        let capas = self.capas.iter().filter_map(|(icono, entrada, t)| {
+            let v = t.valor();
+            // Una capa a cero no se manda a iced: con cinco por icono, la
+            // mitad suele estar apagada del todo.
+            if v <= 0.001 {
+                return None;
+            }
+            // La opacidad no rebota (por encima de 1 no significa nada); la
+            // escala sí, que es donde se ve el muelle.
+            let escala = match entrada {
+                Entrada::Funde => 1.0,
+                Entrada::Brota => 0.6 + 0.4 * v,
+            };
+            let capa: PanelElement<'_> = iced_widget::container(crate::icono::ver_escalado(
+                icono,
+                ICONO_PANEL * escala.max(0.0),
+                v.clamp(0.0, 1.0),
+                color,
+            ))
+            .center_x(Length::Fixed(ICONO_PANEL))
+            .center_y(Length::Fixed(ICONO_PANEL))
+            .into();
+            Some(capa)
+        });
+        // La primera capa fija el tamaño del `stack`: un hueco del icono
+        // entero, aunque todas las demás estén apagadas.
+        let base: PanelElement<'_> = Space::new()
+            .width(Length::Fixed(ICONO_PANEL))
+            .height(Length::Fixed(ICONO_PANEL))
+            .into();
+        iced_widget::Stack::with_children(std::iter::once(base).chain(capas)).into()
+    }
+}
+
 /// Lo que dura «Desconectado» junto al icono. Lo bastante para leerlo de
 /// reojo; quedarse fijo sería ocupar el panel con algo que el icono ya dice.
 const D_DESCONECTADO: Duration = Duration::from_secs(3);
@@ -382,7 +499,23 @@ pub fn ancho_de(texto: &str, tamaño: f32) -> f32 {
 /// la regular lo dejaría recortado por la derecha.
 // 0.1.0
 pub fn ancho_con_fuente(texto: &str, tamaño: f32, fuente: iced_core::Font) -> f32 {
-    use iced_core::text::{Paragraph as _, Shaping, Wrapping};
+    ancho_con_shaping(texto, tamaño, fuente, iced_core::text::Shaping::Basic)
+}
+
+/// Medición con `Shaping::Advanced` (HarfBuzz/HarfRust), necesaria para que
+/// fuentes variables como `Adwaita Sans` midan sus avances con el `wght` pedido.
+// añadido en la 0.2.4
+pub fn ancho_con_fuente_avanzado(texto: &str, tamaño: f32, fuente: iced_core::Font) -> f32 {
+    ancho_con_shaping(texto, tamaño, fuente, iced_core::text::Shaping::Advanced)
+}
+
+fn ancho_con_shaping(
+    texto: &str,
+    tamaño: f32,
+    fuente: iced_core::Font,
+    shaping: iced_core::text::Shaping,
+) -> f32 {
+    use iced_core::text::{Paragraph as _, Wrapping};
     use iced_core::{Pixels, Size, alignment};
 
     let parrafo = iced_graphics::text::Paragraph::with_text(iced_core::Text {
@@ -394,8 +527,7 @@ pub fn ancho_con_fuente(texto: &str, tamaño: f32, fuente: iced_core::Font) -> f
         font: fuente,
         align_x: iced_core::text::Alignment::Left,
         align_y: alignment::Vertical::Top,
-        // La misma que usa `text()` de iced_widget por defecto.
-        shaping: Shaping::Basic,
+        shaping,
         wrapping: Wrapping::None,
     });
     parrafo.min_bounds().width
@@ -522,6 +654,13 @@ impl Panel {
         cambio
     }
 
+    /// Avisa a todos los widgets de que el tema o el contraste han cambiado.
+    pub fn aplicar_tema(&mut self) {
+        for ranura in self.ranuras_mut() {
+            ranura.guard("aplicar_tema", |w| w.aplicar_tema());
+        }
+    }
+
     /// Conserva el último frame pendiente hasta pintarlo, incluso si el bucle
     /// estuvo parado más que la animación. Nunca consulta hardware por frame.
     // 0.1.0
@@ -599,11 +738,12 @@ impl Panel {
     /// Se calcula de derecha a izquierda porque esa fila está anclada al borde
     /// derecho: el primero de la lista es el que queda más a la izquierda, pero
     /// el que tiene la posición fija es el último.
-    /// Nombre y valor del widget de la derecha que se llama así.
+    /// Nombre y valor del widget que se llama así.
     // añadido en la 0.2.2
     pub fn accesible_de(&self, nombre: &str) -> Option<(&'static str, String)> {
         self.derecha
             .iter()
+            .chain(self.centro.iter())
             .find(|r| !r.muerto && r.widget.nombre() == nombre)
             .map(|r| r.widget.accesible())
     }
@@ -709,6 +849,18 @@ impl Panel {
         self.centro.as_ref().and_then(|r| ver(r, 0.0))
     }
 
+    pub(crate) fn zona_centro(
+        &self,
+        ancho_panel: f32,
+        hueco: f32,
+    ) -> Option<(&'static str, f32, f32)> {
+        let ranura = self.centro.as_ref().filter(|r| !r.muerto)?;
+        let ancho = ranura.widget.ancho();
+        let medio = ancho_panel / 2.0;
+        let radio = (ancho + hueco) / 2.0;
+        (ancho > 0.0).then(|| (ranura.widget.nombre(), medio - radio, medio + radio))
+    }
+
     /// Los que de verdad se dibujan, en orden.
     ///
     /// Los de ancho cero se quedan fuera —y no como un elemento vacío— porque
@@ -730,10 +882,16 @@ impl Panel {
                 // El acento de la abierta tapa el velo del ratón según entra:
                 // los dos a la vez se sumaban en un tono que no es ninguno.
                 let abierto = self.abierto.intensidad(i);
-                let hover = tema::hover();
+                let cristal = tema::cristal();
+                let hover = if cristal {
+                    tema::cristal_hover()
+                } else {
+                    tema::hover()
+                };
                 let acento = tema::acento();
-                let a_hover = hover.a * self.señalado.intensidad(i) * (1.0 - abierto);
-                let a_acento = 0.14 * abierto;
+                let senalado = self.señalado.intensidad(i);
+                let a_hover = hover.a * senalado * (1.0 - abierto);
+                let a_acento = (if cristal { 0.20 } else { 0.14 }) * abierto;
                 let a = a_hover + a_acento;
                 let resalte = if a <= 0.0 {
                     iced_core::Color::TRANSPARENT
@@ -746,15 +904,26 @@ impl Panel {
                         a,
                     }
                 };
+                let borde_pill = if cristal && a > 0.01 {
+                    let b = tema::cristal_borde();
+                    let intensidad_borde = senalado.max(abierto);
+                    iced_core::Border {
+                        radius: RADIO_RESALTE.into(),
+                        width: 1.0,
+                        color: tema::alfa(b, b.a * intensidad_borde),
+                    }
+                } else {
+                    iced_core::Border {
+                        radius: RADIO_RESALTE.into(),
+                        ..Default::default()
+                    }
+                };
                 ver(r, crate::view::HUECO / 2.0).map(|elemento| {
                     iced_widget::container(elemento)
                         .center_y(Length::Fixed(ALTO_RESALTE))
                         .style(move |_| iced_widget::container::Style {
                             background: Some(resalte.into()),
-                            border: iced_core::Border {
-                                radius: RADIO_RESALTE.into(),
-                                ..Default::default()
-                            },
+                            border: borde_pill,
                             ..Default::default()
                         })
                         .into()
@@ -808,6 +977,50 @@ pub(crate) fn vacio<'a>() -> PanelElement<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Todas las capas de los iconos del panel existen y van en la tabla: un
+    /// nombre mal escrito dejaría el icono sin dibujar, sin error.
+    #[test]
+    fn las_capas_del_panel_cargan() {
+        for nombre in [
+            "wifi-punto",
+            "wifi-arco-1",
+            "wifi-arco-2",
+            "wifi-arco-3",
+            "tachado",
+            "cable",
+            "bluetooth",
+            "bluetooth-enlace",
+            "altavoz",
+            "onda-1",
+            "onda-2",
+            "onda-3",
+            "silencio",
+            "rayos",
+            "sol",
+            "sol-auto",
+            "campana",
+            "control",
+            "usuario",
+        ] {
+            assert!(
+                crate::icono::propio(&format!("panel/{nombre}")).is_some(),
+                "falta panel/{nombre}"
+            );
+        }
+    }
+
+    /// Con efectos reducidos las capas saltan a su destino: nada que animar.
+    #[test]
+    fn capas_sin_efectos_no_animan() {
+        let previo = tema::efectos_reducidos();
+        tema::aplicar_efectos_reducidos(true);
+        let mut c = Capas::nuevas(&[("panel/sol", Entrada::Funde)]).expect("capa en la tabla");
+        c.ir_a(&[1.0], true);
+        let animando = c.animando();
+        tema::aplicar_efectos_reducidos(previo);
+        assert!(!animando);
+    }
 
     struct Bomba;
     impl Widget for Bomba {
@@ -942,5 +1155,39 @@ mod tests {
             !panel.refrescar(),
             "no hay datos nuevos ni animación perpetua"
         );
+    }
+
+    #[test]
+    fn aplicar_tema_avisa_a_centro_y_derecha() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ConTema(Arc<AtomicUsize>);
+        impl Widget for ConTema {
+            fn nombre(&self) -> &'static str {
+                "con-tema"
+            }
+            fn refrescar(&mut self) -> bool {
+                false
+            }
+            fn aplicar_tema(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn ver(&self) -> PanelElement<'_> {
+                vacio()
+            }
+        }
+
+        let centro = Arc::new(AtomicUsize::new(0));
+        let derecha = Arc::new(AtomicUsize::new(0));
+        let mut panel = Panel::new(
+            Some(Box::new(ConTema(Arc::clone(&centro)))),
+            vec![Box::new(ConTema(Arc::clone(&derecha)))],
+        );
+        panel.aplicar_tema();
+        assert_eq!(centro.load(Ordering::Relaxed), 1);
+        assert_eq!(derecha.load(Ordering::Relaxed), 1);
     }
 }

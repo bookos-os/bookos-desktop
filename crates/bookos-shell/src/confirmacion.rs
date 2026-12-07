@@ -330,6 +330,14 @@ impl Confirmacion {
     // 0.1.0
     // modified 0.2.3 -- insignia semántica, pareja destructiva accesible y contraste HIG
     pub fn view(&self) -> PanelElement<'_> {
+        self.view_con_material(false)
+    }
+
+    pub(crate) fn view_del_escritorio(&self) -> PanelElement<'_> {
+        self.view_con_material(tema::cristal())
+    }
+
+    fn view_con_material(&self, cristal: bool) -> PanelElement<'_> {
         let (_, alto_total) = self.size();
         let ancho_boton = self.ancho_boton();
         let destructiva = self.accion.es_destructiva();
@@ -430,7 +438,9 @@ impl Confirmacion {
         }
 
         let mut contenido = column![
-            container(insignia).width(Length::Fill).center_x(Length::Fill),
+            container(insignia)
+                .width(Length::Fill)
+                .center_x(Length::Fill),
             Space::new().height(GAP_INSIGNIA_TITULO),
             container(
                 text(self.accion.titulo())
@@ -474,11 +484,7 @@ impl Confirmacion {
             boton(self.accion.etiqueta(), true, self.aceptar),
         ]);
 
-        let borde_tarjeta = if tema::alto_contraste() {
-            1.5
-        } else {
-            1.0
-        };
+        let borde_tarjeta = if tema::alto_contraste() { 1.5 } else { 1.0 };
 
         container(contenido)
             .padding(iced_core::Padding {
@@ -490,7 +496,14 @@ impl Confirmacion {
             .width(self.ancho)
             .height(alto_total)
             .style(move |_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(
+                    if cristal {
+                        tema::material_fondo(tema::card())
+                    } else {
+                        tema::card()
+                    }
+                    .into(),
+                ),
                 border: Border {
                     radius: R_DIALOGO_CIRCULAR.into(),
                     width: borde_tarjeta,

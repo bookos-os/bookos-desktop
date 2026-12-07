@@ -28,56 +28,63 @@ use crate::tema;
 use crate::view::{ACENTO, PanelElement, TEXT};
 
 pub const ICON: f32 = 50.0;
-/// Aire entre iconos. Subió de 14 a 18 a petición de Evelyn: con 14 los
-/// iconos de 50 se leían apiñados al lado de los de macOS.
+/// Aire entre iconos. Bajó de 18 a 12 con la maqueta del dock (iconos de 52
+/// en casillas de 62 con 2 de hueco): con 18 la fila se leía como iconos
+/// sueltos y no como una sola pieza, y la placa de señalado, que ahora
+/// desborda el icono [`MARGEN_REALCE`] por cada lado, aún deja 4 px entre dos.
 // modificado en la 0.2.3
-pub const GAP: f32 = 18.0;
+// modificado en la 0.2.4 -- 12, de la maqueta del dock
+pub const GAP: f32 = 12.0;
+/// Lo que la placa de señalado sobresale del icono por cada lado. Del mismo
+/// tamaño que el icono quedaba tapada por él (casi todos son baldosas opacas)
+/// y solo se veía en los huecos de los iconos con transparencia.
+// añadido en la 0.2.4
+pub const MARGEN_REALCE: f32 = 4.0;
 /// Padding horizontal: del borde del dock al primer y al último icono.
 ///
 /// Antes iba a 9 en las cuatro direcciones —lo que traía calibrado
 /// `DockMagnify.qml`—, y con la esquina de 22 px (`tema::R_TARJETA`) la curva
 /// se comía casi todo ese aire: el dock se leía más estrecho de lo que medía,
 /// con los iconos de los extremos tocando el borde redondeado.
-pub const PAD: f32 = 15.0;
+///
+/// 13 desde la maqueta del dock: relleno de 8 más los 5 de la casilla.
+// modificado en la 0.2.4 -- 13, de la maqueta
+pub const PAD: f32 = 13.0;
 /// Padding vertical. Va aparte del horizontal por la misma razón que subió
 /// `PAD`, pero no tiene por qué valer lo mismo: aquí no hay ningún icono en
 /// el extremo que se lea pegado a una esquina, solo al borde recto de arriba
 /// y de abajo.
-pub const PAD_V: f32 = 15.0;
+// modificado en la 0.2.4 -- 12, más recogido como en la maqueta
+pub const PAD_V: f32 = 12.0;
 /// Separación entre el dock y el borde inferior de la pantalla.
 pub const MARGIN: f32 = 12.0;
 
-/// El `card` del sistema de diseño, oscurecido en el tema oscuro y con una
-/// opacidad algo menor para que el dock siga flotando sobre el fondo.
-// 0.1.0
-fn fondo() -> Color {
-    Color {
-        a: 0.75,
-        ..if tema::es_claro() {
-            tema::card()
+/// El desenfoque ya distingue las zonas claras y oscuras del fondo.
+/// Una base más ligera deja que ese contraste se lea a lo largo del dock.
+pub fn fondo() -> Color {
+    if tema::cristal() {
+        return tema::tinte_cristal_barras(if tema::es_claro() {
+            tema::hexa(0xf7f6f2, tema::opacidad_material(tema::Grosor::Normal))
         } else {
-            tema::mezclar(tema::card(), Color::BLACK, 0.40)
-        }
+            tema::hexa(0x191b1a, tema::opacidad_material(tema::Grosor::Normal))
+        });
     }
-}
-
-/// El mismo fondo cuando el dock está pegado al borde. Más cuerpo que el
-/// flotante: apoyado en el borde deja de leerse como algo que va y viene y pasa
-/// a ser parte del marco de la pantalla.
-// 0.1.0
-fn fondo_pegado() -> Color {
-    Color {
-        a: 0.75,
-        ..if tema::es_claro() {
-            tema::card()
-        } else {
-            tema::mezclar(tema::card(), Color::BLACK, 0.40)
-        }
-    }
+    let base = if tema::es_claro() {
+        tema::card()
+    } else {
+        tema::mezclar(tema::card(), Color::BLACK, 0.40)
+    };
+    // En claro, el doble: el 7 % sobre blanco (#F4F7FF con azul) no se veía.
+    let tinte = if tema::es_claro() { 0.14 } else { 0.07 };
+    tema::mezclar(base, tema::acento(), tinte)
 }
 
 /// Alto de la banda del indicador de ventana abierta, bajo el icono.
-const PUNTO: f32 = 7.0;
+///
+/// 10 px deja 6 px de aire entre el borde inferior del icono (y de la placa de
+/// señalado de 4 px) y el indicador de 4 px apoyado al fondo de esta banda.
+// modificado en la 0.2.4 -- sube de 7 a 10 para separar punto y píldora del icono
+const PUNTO: f32 = 10.0;
 
 /// Padding de arriba y de abajo del icono, ya descontada la banda del
 /// indicador.
@@ -88,7 +95,7 @@ const PUNTO: f32 = 7.0;
 /// desplazado `PUNTO / 2` hacia arriba del centro real del dock. Pasar la
 /// mitad de esa banda del padding de abajo al de arriba lo baja al centro sin
 /// tocar el alto total (`PAD_V_ARRIBA + PAD_V_ABAJO` sigue siendo `PAD_V * 2`):
-/// 18,5 por encima del icono y 7 + 11,5 por debajo.
+/// 17 por encima del icono y 6 + 4 + 7 = 17 por debajo.
 ///
 /// Estuvo con el signo al revés —restando arriba y sumando abajo—, que
 /// duplicaba el desplazamiento en vez de quitarlo: medido en pantalla, 11,5
@@ -101,6 +108,9 @@ const PAD_V_ARRIBA: f32 = PAD_V + PUNTO / 2.0;
 const BOTE: f32 = 12.0;
 /// Un salto completo, subida y bajada. El de macOS ronda los 0,6 s.
 const PERIODO_BOTE: f32 = 0.6;
+/// Lo que sube el icono señalado. Cabe en el aire de [`BOTE`].
+// añadido en la 0.2.4
+const SUBIDA: f32 = 2.0;
 /// Si la ventana no aparece en este tiempo se deja de rebotar: una orden que
 /// falla, o un `app_id` que no casa con el lanzador, no puede dejar el icono
 /// saltando para siempre.
@@ -232,6 +242,19 @@ pub struct Dock {
     /// Apoyado en el borde inferior. Lo decide el compositor, que es quien sabe
     /// si el dock está fijo o esquivando ventanas.
     pegado: bool,
+    /// El `app_id` de la ventana con el foco, para marcar su icono con la
+    /// rayita en vez del punto.
+    // añadido en la 0.2.4
+    enfocada: Option<String>,
+}
+
+/// Lo que dice la marca bajo el icono.
+// añadido en la 0.2.4
+#[derive(Clone, Copy)]
+enum Marca {
+    Cerrada,
+    Abierta,
+    Delante,
 }
 
 impl Dock {
@@ -383,6 +406,7 @@ impl Dock {
             hover: tema::Realce::nuevo(),
             pegado: true,
             tamano: ICON,
+            enfocada: None,
         }
     }
 
@@ -483,6 +507,33 @@ impl Dock {
         cambio
     }
 
+    /// Qué aplicación tiene el foco. `true` si cambia el dibujo.
+    // añadido en la 0.2.4
+    pub fn set_enfocada(&mut self, app_id: Option<&str>) -> bool {
+        if self.enfocada.as_deref() == app_id {
+            return false;
+        }
+        let antes = self.items.iter().position(|i| self.es_delante(i));
+        self.enfocada = app_id.map(str::to_owned);
+        antes != self.items.iter().position(|i| self.es_delante(i))
+    }
+
+    // añadido en la 0.2.4
+    fn es_delante(&self, item: &DockItem) -> bool {
+        item.abierta && self.enfocada.as_deref().is_some_and(|id| item.es_suya(id))
+    }
+
+    // añadido en la 0.2.4
+    fn marca(&self, item: &DockItem) -> Marca {
+        if self.es_delante(item) {
+            Marca::Delante
+        } else if item.abierta {
+            Marca::Abierta
+        } else {
+            Marca::Cerrada
+        }
+    }
+
     // 0.1.0
     pub fn items(&self) -> &[DockItem] {
         &self.items
@@ -530,10 +581,13 @@ impl Dock {
                     PAD_V_ARRIBA,
                     self.tamano,
                     self.tamano + PUNTO,
+                    // Señalado sube 2 px, al ritmo de la placa: dice «esto
+                    // es lo que vas a pulsar» sin cambiar el tamaño del dock.
+                    // modificado en la 0.2.4 -- sube al señalarlo
                     if tema::efectos_reducidos() {
                         0.0
                     } else {
-                        item.salto()
+                        item.salto() + SUBIDA * self.hover.intensidad(i)
                     },
                 )
             })
@@ -561,7 +615,7 @@ impl Dock {
         } else {
             column![
                 contenido_icono(item, self.tamano),
-                punto(item.abierta, self.tamano)
+                punto(self.marca(item), self.tamano)
             ]
             .into()
         }
@@ -675,7 +729,7 @@ impl Dock {
                 column![
                     Space::new().height(Length::Fixed(BOTE)),
                     hueco,
-                    punto(item.abierta, self.tamano)
+                    punto(self.marca(item), self.tamano)
                 ]
                 .into()
             } else if solo_fondo {
@@ -684,7 +738,12 @@ impl Dock {
                     .height(Length::Fixed(BOTE + self.tamano + PUNTO))
                     .into()
             } else {
-                icon_view(item, self.hover.intensidad(i), self.tamano)
+                icon_view(
+                    item,
+                    self.marca(item),
+                    self.hover.intensidad(i),
+                    self.tamano,
+                )
             };
             fila = fila.push(vista);
         }
@@ -693,23 +752,22 @@ impl Dock {
         // contra el canto de la pantalla dejan dos triángulos de escritorio
         // asomando debajo, que es justo lo que delata que la barra no está
         // realmente apoyada.
-        let (fondo, radio) = if self.pegado {
-            (
-                fondo_pegado(),
-                iced_core::border::Radius::default()
-                    .top_left(tema::R_TARJETA)
-                    .top_right(tema::R_TARJETA),
-            )
+        let radio = if self.pegado {
+            iced_core::border::Radius::default()
+                .top_left(tema::R_TARJETA)
+                .top_right(tema::R_TARJETA)
         } else {
-            (fondo(), tema::R_TARJETA.into())
+            tema::R_TARJETA.into()
         };
-        container(fila)
-            .padding(iced_core::Padding {
-                top: PAD_V_ARRIBA - BOTE,
-                bottom: PAD_V_ABAJO,
-                left: PAD,
-                right: PAD,
-            })
+        let fondo = fondo();
+        let padding = iced_core::Padding {
+            top: PAD_V_ARRIBA - BOTE,
+            bottom: PAD_V_ABAJO,
+            left: PAD,
+            right: PAD,
+        };
+        container(crate::contorno::envolver(fila.into(), padding, radio, None))
+            .padding(padding)
             // El filo de 1 px del HIG para una superficie que flota: sin él, en
             // claro el dock era una mancha beis sin canto sobre el fondo.
             // modificado en la 0.2.3 -- con borde
@@ -718,7 +776,13 @@ impl Dock {
                 border: Border {
                     radius: radio,
                     width: 1.0,
-                    color: tema::borde(),
+                    // modificado en la 0.2.4 -- en cristal un filo translúcido limpio;
+                    // en opaco sale del propio relleno sin contorno de otro color.
+                    color: if tema::cristal() {
+                        crate::contorno::borde(tema::cristal_borde())
+                    } else {
+                        tema::mezclar(fondo, tema::tinta(), 0.09)
+                    },
                 },
                 ..Default::default()
             })
@@ -790,7 +854,7 @@ fn contenido_icono(item: &DockItem, tamano: f32) -> PanelElement<'_> {
 
 // 0.1.0
 // modified 0.1.1 -- el icono bota al lanzar la aplicación
-fn icon_view(item: &DockItem, señalado: f32, tamano: f32) -> PanelElement<'_> {
+fn icon_view(item: &DockItem, marca: Marca, señalado: f32, tamano: f32) -> PanelElement<'_> {
     let contenido = contenido_icono(item, tamano);
     // La placa se desvanece en vez de encenderse de golpe: el dock es lo que
     // más se recorre con el ratón y el parpadeo de seis placas al cruzarlo era
@@ -817,7 +881,7 @@ fn icon_view(item: &DockItem, señalado: f32, tamano: f32) -> PanelElement<'_> {
     column![
         Space::new().height(Length::Fixed(BOTE - salto)),
         icono,
-        punto(item.abierta, tamano),
+        punto(marca, tamano),
         Space::new().height(Length::Fixed(salto)),
     ]
     .into()
@@ -829,20 +893,22 @@ fn icon_view(item: &DockItem, señalado: f32, tamano: f32) -> PanelElement<'_> {
 /// desapareciera, el dock entero cambiaría de alto al abrir una ventana.
 // 0.1.0
 // modificado en la 0.2.3 -- más pequeño y en gris: era una bola negra bajo cada icono
-fn punto<'a>(encendida: bool, tamano: f32) -> PanelElement<'a> {
+fn punto<'a>(marca: Marca, tamano: f32) -> PanelElement<'a> {
     // Un indicador, no un adorno: a 5 px y al 85 % del texto pesaba casi como
     // los iconos, y con varias apps abiertas era una fila de bolas negras. El
     // de macOS es así de discreto; 4 px al 55 % sigue pasando el 3:1 que el
-    // HIG pide a un indicador sobre el fondo del dock.
-    let color = if encendida {
-        Color { a: 0.55, ..TEXT() }
-    } else {
-        Color::TRANSPARENT
+    // HIG pide a un indicador sobre el fondo del dock. La de delante se
+    // distingue por la forma —una rayita de 12—, no solo por el color.
+    // modificado en la 0.2.4 -- rayita para la app con el foco
+    let (color, ancho) = match marca {
+        Marca::Cerrada => (Color::TRANSPARENT, 4.0),
+        Marca::Abierta => (Color { a: 0.55, ..TEXT() }, 4.0),
+        Marca::Delante => (TEXT(), 12.0),
     };
     container(
         container(
             Space::new()
-                .width(Length::Fixed(4.0))
+                .width(Length::Fixed(ancho))
                 .height(Length::Fixed(4.0)),
         )
         .style(move |_theme| container::Style {
@@ -857,6 +923,7 @@ fn punto<'a>(encendida: bool, tamano: f32) -> PanelElement<'a> {
     .width(Length::Fixed(tamano))
     .height(Length::Fixed(PUNTO))
     .center_x(Length::Fixed(tamano))
+    .align_y(iced_core::alignment::Vertical::Bottom)
     .into()
 }
 
@@ -892,6 +959,7 @@ mod tests {
             tamano: ICON,
             hover: tema::Realce::nuevo(),
             pegado: true,
+            enfocada: None,
         }
     }
 
@@ -1037,6 +1105,20 @@ mod tests {
         assert!(d.set_abiertas(&["org.bookos.prog0".to_string()]));
         assert!(!d.set_abiertas(&["org.bookos.prog0".to_string()]));
         assert!(d.set_abiertas(&[]));
+    }
+
+    #[test]
+    fn la_rayita_sigue_al_foco_y_solo_repinta_si_cambia_de_icono() {
+        let mut d = dock(2);
+        d.set_abiertas(&["org.bookos.prog0".to_string()]);
+        assert!(d.set_enfocada(Some("org.bookos.prog0")));
+        assert!(!d.set_enfocada(Some("org.bookos.prog0")));
+        // Una ventana sin icono en el dock (el propio escritorio) apaga la
+        // rayita; pasar de ahí a nada no cambia el dibujo.
+        assert!(d.set_enfocada(Some("org.otra")));
+        assert!(!d.set_enfocada(None));
+        // Cerrada no lleva rayita aunque el foco diga su nombre.
+        assert!(!d.set_enfocada(Some("org.bookos.prog1")));
     }
 
     #[test]

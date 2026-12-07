@@ -96,6 +96,7 @@ impl CompositorHandler for BookosComp {
             {
                 tracing::warn!("no se pudo configurar un menú del cliente: {err:?}");
             }
+            self.emisiones.marcar_todas_ventanas_sucias();
             self.needs_redraw = true;
             return;
         }
@@ -149,18 +150,27 @@ impl CompositorHandler for BookosComp {
                 }
                 self.needs_redraw = true;
             }
+            if let Some(window) = self.emisiones.ventana_para_superficie(&root) {
+                if !is_sync_subsurface(surface) {
+                    window.on_commit();
+                }
+                self.emisiones.marcar_ventana_sucia(&root);
+                self.needs_redraw = true;
+            }
             return;
         };
 
         if !is_sync_subsurface(surface) {
             window.on_commit();
         }
+        self.emisiones.marcar_ventana_sucia(&root);
 
         // La primera configuración de un xdg_surface tiene que salir antes de
         // que el cliente pueda adjuntar buffer; si no, se queda esperando.
         self.send_initial_configure(&window, &root);
         self.colocar_si_es_nueva(&window);
         if crate::ventanas::tamano_nuevo(&window) {
+            self.alinear_maximizada(&window);
             self.recolocar_si_creció(&window);
             self.revisar_barras();
         }
@@ -359,27 +369,44 @@ impl BookosComp {
                 .unwrap_or(true)
         });
         if !pending {
-            // La ventana del kiosko (o si el usuario configuró apertura a
-            // pantalla completa o maximizada) nace ya con ese tamaño y estado
-            // en su primera configuración, antes de pintar su primer buffer.
-            // Los diálogos, con padre, siguen siendo ventanas flotantes.
-            if toplevel.parent().is_none() {
-                if self.modo.kiosko()
-                    || self.apertura_ventanas == bookos_shell::AperturaVentanas::PantallaCompleta
-                {
-                    let pantalla = self.pantalla();
-                    toplevel.with_pending_state(|state| {
+            let area = crate::decoracion::area_util(self, window);
+            let pantalla = self.pantalla();
+            let es_principal = toplevel.parent().is_none();
+            let quiere_completa = self.modo.kiosko()
+                || crate::ventanas::completa(window)
+                || (es_principal
+                    && self.apertura_ventanas == bookos_shell::AperturaVentanas::PantallaCompleta);
+            let quiere_maximizada = !quiere_completa
+                && (crate::ventanas::maximizada(window)
+                    || (es_principal
+                        && self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada));
+            let permite_completa =
+                self.modo.kiosko() || crate::ventanas::puede_maximizarse(window, pantalla.size);
+            let permite_max = crate::ventanas::puede_maximizarse(window, area.size);
+
+            toplevel.with_pending_state(|state| {
+                state.bounds = Some(area.size);
+                // La ventana del kiosko (o si el usuario configuró apertura a
+                // pantalla completa o maximizada) nace ya con ese tamaño y estado
+                // en su primera configuración, antes de pintar su primer buffer.
+                // Las ventanas de tamaño fijo/splash no se maximizan para que
+                // entren centradas con su tamaño natural.
+                if es_principal || crate::ventanas::completa(window) || crate::ventanas::maximizada(window) {
+                    if quiere_completa && permite_completa {
                         state.states.set(xdg_toplevel::State::Fullscreen);
                         state.size = Some(pantalla.size);
-                    });
-                } else if self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada {
-                    let area = self.work_area();
-                    toplevel.with_pending_state(|state| {
+                        state.bounds = Some(pantalla.size);
+                    } else if quiere_maximizada && permite_max {
                         state.states.set(xdg_toplevel::State::Maximized);
                         state.size = Some(area.size);
-                    });
+                        state.bounds = Some(area.size);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Maximized);
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                        state.size = None;
+                    }
                 }
-            }
+            });
             toplevel.send_configure();
         }
     }
@@ -530,6 +557,7 @@ impl XdgShellHandler for BookosComp {
         // Y si estaba apartada en otro escritorio, sacarla de allí: nadie la ha
         // desmapeado del `Space` porque no estaba en él.
         crate::escritorios::purgar(self);
+        crate::portal::purgar_emisiones_muertas(self);
         // El foco de teclado apuntaba a la ventana que acaba de morir: si no se
         // reasigna, las que siguen abiertas dejan de recibir teclas y el
         // escritorio parece congelado sin estarlo.
@@ -575,19 +603,56 @@ impl XdgShellHandler for BookosComp {
 
     // 0.1.0
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(window) = self.window_de_toplevel(&surface)
-            && !crate::ventanas::maximizada(&window)
-        {
+        let Some(window) = self.window_de_toplevel(&surface) else {
+            return;
+        };
+        let area = crate::decoracion::area_util(self, &window);
+        if !crate::ventanas::puede_maximizarse(&window, area.size) {
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        if !crate::ventanas::colocada(&window) {
+            self.preparar_maximizada_antes_de_mapear(&window);
+            return;
+        }
+        if crate::ventanas::maximizada(&window) {
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Maximized);
+                state.size = Some(area.size);
+                state.bounds = Some(area.size);
+            });
+            surface.send_configure();
+            self.alinear_maximizada(&window);
+        } else {
             self.alternar_maximizada(&window);
         }
     }
 
     // 0.1.0
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(window) = self.window_de_toplevel(&surface)
-            && crate::ventanas::maximizada(&window)
-        {
+        let Some(window) = self.window_de_toplevel(&surface) else {
+            return;
+        };
+        if !crate::ventanas::colocada(&window) {
+            crate::ventanas::soltar_encaje(&window);
+            surface.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.size = None;
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        if crate::ventanas::maximizada(&window) {
             self.alternar_maximizada(&window);
+        } else if surface.is_initial_configure_sent() {
+            surface.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+            });
+            surface.send_configure();
         }
     }
 
@@ -868,7 +933,16 @@ impl FractionalScaleHandler for BookosComp {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         // En cuanto un cliente pregunta, se le dice a qué escala va a dibujarse.
         // Si no, asume 1 y se ve borroso en un panel de 2880×1800.
-        let scale = self.output_scale();
+        let scale = self
+            .space
+            .outputs()
+            .find(|o| {
+                layer_map_for_output(o)
+                    .layer_for_surface(&surface, WindowSurfaceType::ALL)
+                    .is_some()
+            })
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or_else(|| self.output_scale());
         smithay::wayland::compositor::with_states(&surface, |states| {
             with_fractional_scale(states, |fractional| {
                 fractional.set_preferred_scale(scale);
@@ -1248,6 +1322,19 @@ impl WlrLayerShellHandler for BookosComp {
         let output = output
             .as_ref()
             .and_then(smithay::output::Output::from_resource)
+            .or_else(|| {
+                if namespace.starts_with("bookos-extras-") {
+                    crate::input::salida_tactil(self).cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .find(|o| o.current_location() == (0, 0).into())
+                    .cloned()
+            })
             .or_else(|| self.space.outputs().next().cloned());
         let Some(output) = output else {
             tracing::warn!("layer-shell recibido antes de tener una salida");

@@ -603,6 +603,8 @@ fn comprobar_compartir(state: &mut BookosComp) {
             )
             .expect("ruta D-Bus fija válida"),
             app: "Autotest".into(),
+            app_id: String::new(),
+            tipos: 1,
             respuesta,
             nodo,
         },
@@ -631,7 +633,12 @@ fn comprobar_compartir(state: &mut BookosComp) {
     // Ya está contestado: `responder` corre en este mismo hilo, así que el
     // buzón tiene el valor sin necesidad de esperar a nada.
     match futuro_ya_resuelto(espera) {
-        Some((ancho, alto)) => tracing::info!(ancho, alto, "permiso concedido"),
+        Some(r) => tracing::info!(
+            ancho = r.ancho,
+            alto = r.alto,
+            source_type = r.source_type,
+            "permiso concedido"
+        ),
         None => {
             tracing::error!("el permiso salió denegado");
             return;
@@ -2503,7 +2510,7 @@ fn paso_de_guion(state: &mut BookosComp, pasos: std::rc::Rc<Vec<String>>, i: usi
                 tracing::error!(linea, "falta cuánto desplazar");
                 return;
             };
-            if state.shell.as_mut().is_some_and(|s| s.desplazar(0.0, dy)) {
+            if state.shell.as_mut().is_some_and(|s| s.desplazar(0.0, dy, false)) {
                 state.needs_redraw = true;
             }
             despues(2)

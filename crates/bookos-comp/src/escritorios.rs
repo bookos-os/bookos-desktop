@@ -2114,6 +2114,9 @@ impl TransicionVista {
 
     // 0.1.0
     pub fn animando(&self) -> bool {
+        if bookos_shell::tema::efectos_reducidos() {
+            return false;
+        }
         match self {
             Self::Cerrada => false,
             Self::Abierta { desde, .. } | Self::Cerrando { desde, .. } => {
@@ -2140,15 +2143,21 @@ pub fn expuestas_ahora(
     use bookos_shell::tema;
 
     let ahora = std::time::Instant::now();
+    let vista_visible = state
+        .shell
+        .as_ref()
+        .is_some_and(|s| s.vista_escritorios_visible());
     let estado = std::mem::take(&mut state.transicion_vista);
     let (siguiente, rejilla, hacia_rejilla, desde) = match (estado, abierta) {
         (TransicionVista::Abierta { desde, .. }, true) => (true, exposicion(state), true, desde),
         (_, true) => (true, exposicion(state), true, ahora),
-        (TransicionVista::Abierta { rejilla, .. }, false) => (false, rejilla, false, ahora),
-        // El doble de plazo: soltar a medias devuelve la vista desde donde
-        // estaba y el muelle puede tardar más que una apertura entera.
+        (TransicionVista::Abierta { rejilla, .. }, false)
+            if !tema::efectos_reducidos() && vista_visible =>
+        {
+            (false, rejilla, false, ahora)
+        }
         (TransicionVista::Cerrando { desde, rejilla }, false)
-            if desde.elapsed() < TransicionVista::DURACION * 2 =>
+            if !tema::efectos_reducidos() && vista_visible =>
         {
             (false, rejilla, false, desde)
         }

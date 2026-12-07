@@ -37,14 +37,19 @@
 //! aplicaciones **de fuera** —GTK, Qt, Tauri— se enteran del tema, del acento y
 //! de los efectos reducidos de BookOS. Ver [`Ajustes`].
 //!
-//! ## Lo que todavía no hay
+//! ## Lo que ya hay y cómo funciona
 //!
-//! - **Solo pantallas enteras**, no ventanas sueltas: compartir una ventana
-//!   pide componerla en su propio buffer, con su propio seguimiento de daño.
-//!   Por eso `AvailableSourceTypes` anuncia solo `MONITOR`.
-//! - **El puntero siempre sale.** `escena()` lo pinta como un elemento más;
-//!   quitarlo obligaría a componer la salida dos veces. `AvailableCursorModes`
-//!   anuncia solo `EMBEDDED`, que es la verdad.
+//! - **Pantallas enteras (`MONITOR = 1`) y ventanas/aplicaciones (`WINDOW = 2`)**:
+//!   las ventanas individuales se componen en su propio buffer offscreen en
+//!   [`crate::backend::servir_capturas`], siguen vivas aunque estén tapadas,
+//!   minimizadas o en otro escritorio y renegocian tamaño en PipeWire al cambiar
+//!   de dimensiones.
+//! - **Audio por aplicación**: al compartir una ventana con audio activado,
+//!   [`crate::audio_compartir`] crea una fuente virtual dedicada en PipeWire,
+//!   enlaza los flujos `Stream/Output/Audio` de esa aplicación y redirige las
+//!   capturas de escritorio hacia ella.
+//! - **El puntero siempre sale** cuando pasa por encima de la salida o ventana
+//!   compartida (`AvailableCursorModes` anuncia `EMBEDDED = 2`).
 //! - La interacción de `ScreenCast.Start` publica un objeto `Request`: cerrar
 //!   la petición retira inmediatamente el diálogo y el nodo en preparación.
 
@@ -67,6 +72,19 @@ const RUTA: &str = "/org/freedesktop/portal/desktop";
 const CORRECTO: u32 = 0;
 const CANCELADO: u32 = 1;
 const FALLO: u32 = 2;
+
+const TIPO_MONITOR: u32 = 1;
+const TIPO_VENTANA: u32 = 2;
+const TIPOS_DISPONIBLES: u32 = TIPO_MONITOR | TIPO_VENTANA;
+
+/// Resolución, tipo de fuente y posición inicial negociados tras el consentimiento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RespuestaConsentir {
+    pub ancho: u32,
+    pub alto: u32,
+    pub source_type: u32,
+    pub posicion: Option<(i32, i32)>,
+}
 
 /// El buzón compartido entre quien espera y quien contesta.
 struct Buzon<T> {
@@ -157,9 +175,10 @@ pub enum Aviso {
         sesion: u32,
         ruta: OwnedObjectPath,
         app: String,
-        /// El tamaño en píxeles del buffer de la salida elegida. Soltarlo sin
-        /// contestar es la negativa.
-        respuesta: Emisario<(u32, u32)>,
+        app_id: String,
+        tipos: u32,
+        /// La fuente elegida (`RespuestaConsentir`). Soltarlo sin contestar es la negativa.
+        respuesta: Emisario<RespuestaConsentir>,
         /// Va tal cual al hilo de PipeWire, que contesta con el `node_id`.
         nodo: Emisario<u32>,
     },
@@ -205,6 +224,8 @@ struct Estado {
     /// PipeWire. Se comparte con las tarjetas de `Session`, que solo saben la
     /// suya.
     sesiones: Mutex<HashMap<OwnedObjectPath, u32>>,
+    /// Máscara de tipos (`MONITOR | WINDOW`) pedida por `SelectSources` para cada sesión.
+    tipos_sesion: Mutex<HashMap<u32, u32>>,
     /// Peticiones `AppChooser` vivas para resolver `UpdateChoices(handle, choices)`.
     elegir_apps: Mutex<HashMap<OwnedObjectPath, u32>>,
     siguiente: AtomicU32,
@@ -232,11 +253,12 @@ struct ScreenCast {
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.ScreenCast")]
 impl ScreenCast {
-    /// Solo pantallas enteras (`MONITOR`).
+    /// Pantallas enteras (`MONITOR = 1`) y ventanas concretas (`WINDOW = 2`).
     #[zbus(property)]
     // 0.1.0
+    // modified 0.2.4 -- añade soporte de ventanas concretas
     fn available_source_types(&self) -> u32 {
-        1
+        TIPOS_DISPONIBLES
     }
 
     /// Solo `EMBEDDED`: el cursor va pintado dentro del fotograma y no hay
@@ -291,16 +313,33 @@ impl ScreenCast {
         (CORRECTO, HashMap::new())
     }
 
-    /// No hay nada que elegir todavía: la pantalla se elige en el diálogo de
-    /// `Start`, que es donde el usuario está mirando. Se acepta y ya.
+    /// Guarda la máscara de fuentes solicitada (`MONITOR` / `WINDOW`) para
+    /// que `Start` enseñe las pestañas que correspondan.
     // 0.1.0
+    // modified 0.2.4 -- lee y almacena `types` por sesión
     fn select_sources(
         &self,
         _handle: ObjectPath<'_>,
-        _session_handle: ObjectPath<'_>,
+        session_handle: ObjectPath<'_>,
         _app_id: &str,
-        _options: HashMap<String, OwnedValue>,
+        mut options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        let ruta: OwnedObjectPath = session_handle.to_owned().into();
+        let sesion = self
+            .estado
+            .sesiones
+            .lock()
+            .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
+            .get(&ruta)
+            .copied();
+        if let Some(sesion) = sesion {
+            let tipos = parsear_tipos_fuente(&mut options);
+            self.estado
+                .tipos_sesion
+                .lock()
+                .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
+                .insert(sesion, tipos);
+        }
         (CORRECTO, HashMap::new())
     }
 
@@ -326,6 +365,14 @@ impl ScreenCast {
             tracing::warn!(%ruta, "Start sobre una sesión que no existe");
             return (FALLO, HashMap::new());
         };
+        let tipos = self
+            .estado
+            .tipos_sesion
+            .lock()
+            .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
+            .get(&sesion)
+            .copied()
+            .unwrap_or(TIPO_MONITOR);
 
         let ruta_solicitud: OwnedObjectPath = handle.to_owned().into();
         let cancelada = Arc::new(AtomicBool::new(false));
@@ -349,6 +396,8 @@ impl ScreenCast {
             sesion,
             ruta,
             app,
+            app_id: app_id.to_string(),
+            tipos,
             respuesta,
             nodo,
         }) {
@@ -361,10 +410,10 @@ impl ScreenCast {
         let respuesta_usuario = espera.await;
         let resultado = if cancelada.load(Ordering::Acquire) {
             (CANCELADO, HashMap::new())
-        } else if let Some((ancho, alto)) = respuesta_usuario {
+        } else if let Some(resp) = respuesta_usuario {
             match espera_nodo.await {
                 Some(node_id) if !cancelada.load(Ordering::Acquire) => {
-                    respuesta_start(sesion, node_id, ancho, alto)
+                    respuesta_start(sesion, node_id, resp)
                 }
                 Some(_) => {
                     self.estado.avisar(Aviso::Cerrar { sesion });
@@ -411,18 +460,36 @@ impl ScreenCast {
     }
 }
 
+fn parsear_tipos_fuente(options: &mut HashMap<String, OwnedValue>) -> u32 {
+    let pedido = options
+        .remove("types")
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(TIPO_MONITOR);
+    let filtrados = pedido & TIPOS_DISPONIBLES;
+    if filtrados == 0 {
+        TIPO_MONITOR
+    } else {
+        filtrados
+    }
+}
+
 // 0.1.0
 fn respuesta_start(
     sesion: u32,
     node_id: u32,
-    ancho: u32,
-    alto: u32,
+    resp: RespuestaConsentir,
 ) -> (u32, HashMap<String, OwnedValue>) {
     // `streams` es `a(ua{sv})`: una tupla por flujo con su nodo y sus
-    // propiedades. `source_type = 1` es MONITOR.
+    // propiedades. `source_type = 1` es MONITOR, `2` es WINDOW.
     let mut props: HashMap<String, Value<'_>> = HashMap::new();
-    props.insert("size".into(), Value::from((ancho as i32, alto as i32)));
-    props.insert("source_type".into(), Value::from(1u32));
+    props.insert(
+        "size".into(),
+        Value::from((resp.ancho as i32, resp.alto as i32)),
+    );
+    props.insert("source_type".into(), Value::from(resp.source_type));
+    if let Some((x, y)) = resp.posicion {
+        props.insert("position".into(), Value::from((x, y)));
+    }
     let flujos = vec![(node_id, props)];
     let mut resultados = HashMap::new();
     match OwnedValue::try_from(Value::from(flujos)) {
@@ -434,7 +501,14 @@ fn respuesta_start(
             return (FALLO, HashMap::new());
         }
     }
-    tracing::info!(sesion, node_id, ancho, alto, "compartiendo pantalla");
+    tracing::info!(
+        sesion,
+        node_id,
+        ancho = resp.ancho,
+        alto = resp.alto,
+        source_type = resp.source_type,
+        "compartiendo flujo de pantalla/ventana"
+    );
     (CORRECTO, resultados)
 }
 
@@ -518,6 +592,11 @@ impl Sesion {
             .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
             .remove(&self.ruta);
         if let Some(sesion) = sesion {
+            self.estado
+                .tipos_sesion
+                .lock()
+                .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
+                .remove(&sesion);
             tracing::info!(sesion, "la aplicación cerró la sesión de captura");
             // modified 0.2.0 -- `Cancelar` y no `Cerrar`: si la tarjeta de
             // permiso de esta sesión sigue abierta, hay que retirarla. Vesktop
@@ -1648,6 +1727,7 @@ pub fn arrancar(
     let estado = Arc::new(Estado {
         canal,
         sesiones: Mutex::new(HashMap::new()),
+        tipos_sesion: Mutex::new(HashMap::new()),
         elegir_apps: Mutex::new(HashMap::new()),
         siguiente: AtomicU32::new(1),
     });
@@ -1719,10 +1799,12 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             sesion,
             ruta,
             app,
+            app_id,
+            tipos,
             respuesta,
             nodo,
         } => {
-            consentir(state, sesion, ruta, app, respuesta, nodo);
+            consentir(state, sesion, ruta, app, app_id, tipos, respuesta, nodo);
         }
         Aviso::Cerrar { sesion } => {
             state.emisiones.quitar(sesion);
@@ -1911,13 +1993,68 @@ fn cancelar(state: &mut crate::state::BookosComp, sesion: u32) {
     crate::backend::actualizar_privacidad(state);
 }
 
+fn salida_de_ventana(
+    state: &crate::state::BookosComp,
+    window: &smithay::desktop::Window,
+    principal: Option<&smithay::output::Output>,
+) -> Option<smithay::output::Output> {
+    let salidas = state.space.outputs_for_element(window);
+    salidas
+        .into_iter()
+        .next()
+        .or_else(|| principal.cloned())
+        .or_else(|| state.space.outputs().next().cloned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agregar_ventana_compartible(
+    state: &crate::state::BookosComp,
+    principal: Option<&smithay::output::Output>,
+    window: smithay::desktop::Window,
+    detalle: Option<String>,
+    ventanas: &mut Vec<smithay::desktop::Window>,
+    ventanas_ui: &mut Vec<bookos_shell::VentanaCompartible>,
+) {
+    use smithay::utils::IsAlive;
+    if !window.alive() || ventanas.iter().any(|v| *v == window) {
+        return;
+    }
+    let geo = window.geometry();
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return;
+    }
+    let scale = salida_de_ventana(state, &window, principal)
+        .map(|o| o.current_scale().fractional_scale())
+        .unwrap_or(1.0);
+    let ancho = ((geo.size.w as f64 * scale).round() as u32).max(2);
+    let alto = ((geo.size.h as f64 * scale).round() as u32).max(2);
+    let app_id = crate::handlers::app_id(&window).unwrap_or_default();
+    let app = (!app_id.is_empty())
+        .then(|| bookos_shell::nombre_de_app(&app_id))
+        .flatten()
+        .unwrap_or_else(|| nombre_legible(&app_id));
+    let titulo = crate::handlers::titulo(&window).unwrap_or_else(|| app.clone());
+    ventanas.push(window);
+    ventanas_ui.push(bookos_shell::VentanaCompartible {
+        titulo,
+        app,
+        app_id,
+        ancho,
+        alto,
+        detalle,
+    });
+}
+
 // 0.1.0
+#[allow(clippy::too_many_arguments)]
 fn consentir(
     state: &mut crate::state::BookosComp,
     sesion: u32,
     ruta: OwnedObjectPath,
     app: String,
-    respuesta: Emisario<(u32, u32)>,
+    app_id: String,
+    tipos: u32,
+    respuesta: Emisario<RespuestaConsentir>,
     nodo: Emisario<u32>,
 ) {
     // Un diálogo cada vez. Dos tarjetas de permiso superpuestas no se pueden
@@ -1929,6 +2066,12 @@ fn consentir(
     if salidas.is_empty() {
         return;
     }
+    let principal = salidas
+        .iter()
+        .find(|o| o.current_location() == (0, 0).into())
+        .cloned()
+        .or_else(|| salidas.first().cloned());
+
     let pantallas: Vec<bookos_shell::PantallaCompartible> = salidas
         .iter()
         .map(|output| {
@@ -1943,23 +2086,79 @@ fn consentir(
             }
         })
         .collect();
+
+    let permitir_pantallas = (tipos & TIPO_MONITOR) != 0 || (tipos & TIPOS_DISPONIBLES) == 0;
+    let permitir_ventanas = (tipos & TIPO_VENTANA) != 0;
+
+    let mut ventanas = Vec::new();
+    let mut ventanas_ui = Vec::new();
+    if permitir_ventanas {
+        let visibles: Vec<_> = state.space.elements().rev().cloned().collect();
+        for w in visibles {
+            agregar_ventana_compartible(
+                state,
+                principal.as_ref(),
+                w,
+                None,
+                &mut ventanas,
+                &mut ventanas_ui,
+            );
+        }
+        let minimizadas: Vec<_> = state.minimizadas.iter().map(|(w, _)| w.clone()).collect();
+        for w in minimizadas {
+            agregar_ventana_compartible(
+                state,
+                principal.as_ref(),
+                w,
+                Some(bookos_shell::t("Minimizada", "Minimized").into()),
+                &mut ventanas,
+                &mut ventanas_ui,
+            );
+        }
+        let apartadas: Vec<_> = state.escritorios.apartadas().cloned().collect();
+        for w in apartadas {
+            agregar_ventana_compartible(
+                state,
+                principal.as_ref(),
+                w,
+                Some(bookos_shell::t("Otro escritorio", "Other desktop").into()),
+                &mut ventanas,
+                &mut ventanas_ui,
+            );
+        }
+    }
+
     let Some(shell) = state.shell.as_mut() else {
         return;
     };
-    shell.abrir_compartir(sesion, app, pantallas);
+    shell.abrir_compartir(
+        sesion,
+        app.clone(),
+        pantallas,
+        ventanas_ui,
+        permitir_pantallas,
+        permitir_ventanas,
+    );
     state.consentimiento = Some(crate::state::Consentimiento {
         sesion,
         ruta,
         respuesta,
         nodo,
         salidas,
+        ventanas,
+        solicitante_app_id: app_id,
+        solicitante_app: app,
     });
     state.needs_redraw = true;
 }
 
 /// La respuesta del usuario a la tarjeta.
 // 0.1.0
-pub fn responder(state: &mut crate::state::BookosComp, sesion: u32, pantalla: Option<usize>) {
+pub fn responder(
+    state: &mut crate::state::BookosComp,
+    sesion: u32,
+    fuente: Option<bookos_shell::FuenteCompartir>,
+) {
     let Some(consentimiento) = state.consentimiento.take() else {
         return;
     };
@@ -1973,48 +2172,165 @@ pub fn responder(state: &mut crate::state::BookosComp, sesion: u32, pantalla: Op
     }
     state.needs_redraw = true;
 
-    let elegida = pantalla.and_then(|i| consentimiento.salidas.get(i).cloned());
-    let Some(output) = elegida else {
+    let Some(fuente) = fuente else {
         // Los dos emisarios se sueltan aquí sin contestar, que es la negativa.
         return;
     };
 
-    let tamano = crate::captura::tamano_de(&output);
-    let (ancho, alto) = (tamano.w.max(0) as u32, tamano.h.max(0) as u32);
-    // modified 0.2.0 -- techo subido de 60 a 120 para que el panel de 120 Hz
-    // salga entero. Es el tope que se anuncia: el consumidor puede pedir menos
-    // (Discord se queda en 60). El camino sigue pasando por la CPU, así que a
-    // 120 fps y 2880×1800 son ~2,4 GB/s de copia mientras haya movimiento.
-    // `refresh` viene en milihercios.
-    let fps = output
-        .current_mode()
-        .map(|modo| (modo.refresh as u32).div_ceil(1000))
-        .unwrap_or(60)
-        .clamp(1, 120);
-    let periodo = std::time::Duration::from_micros(1_000_000 / fps as u64);
+    match fuente {
+        bookos_shell::FuenteCompartir::Pantalla(i) => {
+            let Some(output) = consentimiento.salidas.get(i).cloned() else {
+                return;
+            };
+            let tamano = crate::captura::tamano_de(&output);
+            let (ancho, alto) = (tamano.w.max(0) as u32, tamano.h.max(0) as u32);
+            // modified 0.2.0 -- techo subido de 60 a 120 para que el panel de 120 Hz
+            // salga entero. Es el tope que se anuncia: el consumidor puede pedir menos
+            // (Discord se queda en 60).
+            let fps = output
+                .current_mode()
+                .map(|modo| (modo.refresh as u32).div_ceil(1000))
+                .unwrap_or(60)
+                .clamp(1, 120);
+            let periodo = std::time::Duration::from_micros(1_000_000 / fps as u64);
 
-    let Some(emisor) = state.emisiones.hilo() else {
+            let Some(emisor) = state.emisiones.hilo() else {
+                return;
+            };
+            emisor.enviar(crate::pw::Orden::Abrir {
+                sesion,
+                ancho,
+                alto,
+                fps,
+                descripcion: bookos_shell::t("Pantalla de BookOS", "BookOS screen").into(),
+                audio: None,
+                respuesta: consentimiento.nodo,
+            });
+            let loc = output.current_location();
+            state.emisiones.anadir(crate::emision::Emision {
+                sesion,
+                ruta: consentimiento.ruta,
+                app: consentimiento.solicitante_app,
+                app_id: consentimiento.solicitante_app_id,
+                objetivo: crate::emision::ObjetivoEmision::Pantalla(output),
+                tamano,
+                periodo,
+                // Atrasado un periodo para que el primer fotograma salga en el
+                // siguiente dibujo y no haya un hueco negro al empezar la llamada.
+                ultimo: std::time::Instant::now() - periodo,
+                sucia: true,
+                ultimo_cursor_rel: None,
+            });
+            crate::backend::actualizar_privacidad(state);
+            consentimiento.respuesta.entregar(RespuestaConsentir {
+                ancho,
+                alto,
+                source_type: TIPO_MONITOR,
+                posicion: Some((loc.x, loc.y)),
+            });
+        }
+        bookos_shell::FuenteCompartir::Ventana { indice, audio } => {
+            use smithay::utils::IsAlive;
+            let Some(window) = consentimiento.ventanas.get(indice).cloned() else {
+                return;
+            };
+            if !window.alive() {
+                return;
+            }
+            let principal = consentimiento
+                .salidas
+                .iter()
+                .find(|o| o.current_location() == (0, 0).into())
+                .cloned()
+                .or_else(|| consentimiento.salidas.first().cloned());
+            let Some(output) = salida_de_ventana(state, &window, principal.as_ref()) else {
+                return;
+            };
+            let geo = window.geometry();
+            if geo.size.w <= 0 || geo.size.h <= 0 {
+                return;
+            }
+            let scale = output.current_scale().fractional_scale();
+            let ancho = ((geo.size.w as f64 * scale).round() as u32).max(2);
+            let alto = ((geo.size.h as f64 * scale).round() as u32).max(2);
+            let fps = output
+                .current_mode()
+                .map(|modo| (modo.refresh as u32).div_ceil(1000))
+                .unwrap_or(60)
+                .clamp(1, 120);
+            let periodo = std::time::Duration::from_micros(1_000_000 / fps as u64);
+
+            let app_id = crate::handlers::app_id(&window).unwrap_or_default();
+            let app_nombre = (!app_id.is_empty())
+                .then(|| bookos_shell::nombre_de_app(&app_id))
+                .flatten()
+                .unwrap_or_else(|| nombre_legible(&app_id));
+            let titulo = crate::handlers::titulo(&window).unwrap_or_default();
+            let descripcion = if titulo.trim().is_empty() {
+                app_nombre.clone()
+            } else {
+                format!("{app_nombre}: {titulo}")
+            };
+
+            let objetivo_audio = if audio {
+                let pid = crate::ventanas::pid_de(state, &window);
+                Some(crate::audio_compartir::ObjetivoAudio {
+                    pid,
+                    cgroup: pid.and_then(crate::audio_compartir::cgroup_app_de_pid),
+                    binario: pid.and_then(crate::audio_compartir::binario_de_pid),
+                    app_id,
+                    app_nombre,
+                    solicitante_app_id: consentimiento.solicitante_app_id.clone(),
+                })
+            } else {
+                None
+            };
+
+            let Some(emisor) = state.emisiones.hilo() else {
+                return;
+            };
+            emisor.enviar(crate::pw::Orden::Abrir {
+                sesion,
+                ancho,
+                alto,
+                fps,
+                descripcion,
+                audio: objetivo_audio,
+                respuesta: consentimiento.nodo,
+            });
+            state.emisiones.anadir(crate::emision::Emision {
+                sesion,
+                ruta: consentimiento.ruta,
+                app: consentimiento.solicitante_app,
+                app_id: consentimiento.solicitante_app_id,
+                objetivo: crate::emision::ObjetivoEmision::Ventana { window, output },
+                tamano: (ancho as i32, alto as i32).into(),
+                periodo,
+                ultimo: std::time::Instant::now() - periodo,
+                sucia: true,
+                ultimo_cursor_rel: None,
+            });
+            crate::backend::actualizar_privacidad(state);
+            consentimiento.respuesta.entregar(RespuestaConsentir {
+                ancho,
+                alto,
+                source_type: TIPO_VENTANA,
+                posicion: None,
+            });
+        }
+    }
+}
+
+/// Cierra limpiamente cualquier emisión cuya ventana se haya cerrado.
+pub fn purgar_emisiones_muertas(state: &mut crate::state::BookosComp) {
+    let cerradas = state.emisiones.purgar_muertas();
+    if cerradas.is_empty() {
         return;
-    };
-    emisor.enviar(crate::pw::Orden::Abrir {
-        sesion,
-        ancho,
-        alto,
-        fps,
-        respuesta: consentimiento.nodo,
-    });
-    state.emisiones.anadir(crate::emision::Emision {
-        sesion,
-        ruta: consentimiento.ruta,
-        output,
-        tamano,
-        periodo,
-        // Atrasado un periodo para que el primer fotograma salga en el
-        // siguiente dibujo y no haya un hueco negro al empezar la llamada.
-        ultimo: std::time::Instant::now() - periodo,
-    });
+    }
+    for ruta in &cerradas {
+        sesion_cerrada(state.bus_portal.as_ref(), ruta);
+    }
     crate::backend::actualizar_privacidad(state);
-    consentimiento.respuesta.entregar((ancho, alto));
 }
 
 /// Avisa al portal cuando el compositor tiene que cortar una sesión por su
@@ -2369,10 +2685,68 @@ mod pruebas {
         let estado = Estado {
             canal: tx,
             sesiones: Mutex::new(HashMap::new()),
+            tipos_sesion: Mutex::new(HashMap::new()),
             elegir_apps: Mutex::new(HashMap::new()),
             siguiente: AtomicU32::new(u32::MAX),
         };
         assert_eq!(estado.siguiente_id(), u32::MAX);
         assert_eq!(estado.siguiente_id(), 1);
+    }
+
+    #[test]
+    fn select_sources_filtra_tipos_de_fuente_y_start_distingue_monitor_y_ventana() {
+        let mut vacio = HashMap::new();
+        assert_eq!(parsear_tipos_fuente(&mut vacio), TIPO_MONITOR);
+
+        let mut ventana_y_virtual = HashMap::from([(
+            "types".to_string(),
+            OwnedValue::try_from(Value::from(TIPO_VENTANA | 4u32)).expect("u32"),
+        )]);
+        assert_eq!(parsear_tipos_fuente(&mut ventana_y_virtual), TIPO_VENTANA);
+
+        let mut ambos = HashMap::from([(
+            "types".to_string(),
+            OwnedValue::try_from(Value::from(TIPOS_DISPONIBLES)).expect("u32"),
+        )]);
+        assert_eq!(parsear_tipos_fuente(&mut ambos), TIPOS_DISPONIBLES);
+
+        let (cod_mon, res_mon) = respuesta_start(
+            1,
+            42,
+            RespuestaConsentir {
+                ancho: 1920,
+                alto: 1080,
+                source_type: TIPO_MONITOR,
+                posicion: Some((0, 0)),
+            },
+        );
+        assert_eq!(cod_mon, CORRECTO);
+        let streams_mon: Vec<(u32, HashMap<String, OwnedValue>)> =
+            res_mon.get("streams").unwrap().clone().try_into().unwrap();
+        assert_eq!(streams_mon[0].0, 42);
+        assert_eq!(
+            u32::try_from(streams_mon[0].1.get("source_type").unwrap().clone()).unwrap(),
+            TIPO_MONITOR
+        );
+        assert!(streams_mon[0].1.contains_key("position"));
+
+        let (cod_win, res_win) = respuesta_start(
+            2,
+            43,
+            RespuestaConsentir {
+                ancho: 1280,
+                alto: 720,
+                source_type: TIPO_VENTANA,
+                posicion: None,
+            },
+        );
+        assert_eq!(cod_win, CORRECTO);
+        let streams_win: Vec<(u32, HashMap<String, OwnedValue>)> =
+            res_win.get("streams").unwrap().clone().try_into().unwrap();
+        assert_eq!(
+            u32::try_from(streams_win[0].1.get("source_type").unwrap().clone()).unwrap(),
+            TIPO_VENTANA
+        );
+        assert!(!streams_win[0].1.contains_key("position"));
     }
 }

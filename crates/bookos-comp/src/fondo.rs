@@ -68,7 +68,7 @@ pub const EXTENSIONES_VIDEO: [&str; 5] = ["mp4", "webm", "mkv", "mov", "m4v"];
 /// `oscuro` son la pareja —los fondos de BookOS vienen así, `blue.png` y
 /// `blue_dark.png`— y `ambos` es el de toda la vida, el mismo con los dos
 /// temas. Con las tres vacías se busca el que venga instalado.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Eleccion {
     /// `fondo`: el mismo con los dos temas.
     pub ambos: Option<String>,
@@ -110,7 +110,7 @@ pub struct Encuadre {
 
 impl Encuadre {
     // añadido en la 0.2.0
-    fn calcular(encaje: EncajeFondo, imagen: (i32, i32), pantalla: (i32, i32)) -> Self {
+    pub(crate) fn calcular(encaje: EncajeFondo, imagen: (i32, i32), pantalla: (i32, i32)) -> Self {
         let (iw, ih) = (imagen.0.max(1) as f64, imagen.1.max(1) as f64);
         let (pw, ph) = (pantalla.0.max(1) as f64, pantalla.1.max(1) as f64);
         let escala = match encaje {
@@ -252,7 +252,7 @@ pub struct Fondo {
     ruta: PathBuf,
     /// Va con la imagen y no se lee de la elección al dibujar: el fondo saliente
     /// de un fundido tiene que seguir cayendo como caía.
-    encaje: EncajeFondo,
+    pub(crate) encaje: EncajeFondo,
     buffer: MemoryRenderBuffer,
     /// Tamaño de la imagen en píxeles, para el recorte.
     pixeles: (i32, i32),
@@ -1076,6 +1076,12 @@ impl Fondo {
         (&self.rgba, self.pixeles)
     }
 
+    /// La miniatura reducida (640 px de ancho) y su tamaño en píxeles.
+    // añadido en la 0.2.4
+    pub fn mini_rgba(&self) -> (&[u8], (i32, i32)) {
+        (&self.mini_rgba, self.mini_pixeles)
+    }
+
     /// El fondo encajado en un rectángulo cualquiera.
     ///
     /// Lo normal es `(0, 0)` y el tamaño lógico de la pantalla. Con otro
@@ -1291,16 +1297,64 @@ fn decodificar_variante(
         .or_else(|| decodificar_estatico(ruta))
 }
 
-fn decodificar_estatico(ruta: &Path) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn decodificar_estatico(ruta: &Path) -> Option<(Vec<u8>, u32, u32)> {
     if ruta.extension().and_then(|e| e.to_str()) != Some("svg") {
         return bookos_shell::decodificar_rgba(ruta);
+    }
+    // Ambas colecciones incluyen sus exportaciones PNG. Reutilizarlas evita
+    // rasterizar y comprimir una copia antes de entregar el primer fondo.
+    if bookos_shell::fondos::es_de_coleccion(ruta) {
+        let exportado = ruta.with_extension("png");
+        let vigente = std::fs::metadata(ruta)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .zip(
+                std::fs::metadata(&exportado)
+                    .and_then(|meta| meta.modified())
+                    .ok(),
+            )
+            // El paquete copia ambos formatos en el mismo segundo, con
+            // nanosegundos distintos según el orden de instalación.
+            .is_some_and(|(svg, png)| {
+                let segundos = |fecha: std::time::SystemTime| {
+                    fecha
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs())
+                };
+                segundos(png)
+                    .zip(segundos(svg))
+                    .is_some_and(|(png, svg)| png >= svg)
+            });
+        if vigente && let Some(imagen) = bookos_shell::decodificar_rgba(&exportado) {
+            return Some(imagen);
+        }
+    }
+    // La clave incluye ruta, tamaño y fecha: reemplazar el SVG invalida su raster.
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(ruta).ok()?;
+    let mut huella = std::collections::hash_map::DefaultHasher::new();
+    ruta.hash(&mut huella);
+    meta.len().hash(&mut huella);
+    meta.modified().ok()?.hash(&mut huella);
+    let raiz_cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    let raster = raiz_cache.map(|raiz| {
+        raiz.join("bookos/fondos")
+            .join(format!("svg-{:x}.png", huella.finish()))
+    });
+    if let Some(imagen) = raster.as_deref().and_then(bookos_shell::decodificar_rgba) {
+        return Some(imagen);
     }
     let mut opciones = resvg::usvg::Options {
         resources_dir: ruta.parent().map(Path::to_path_buf),
         ..Default::default()
     };
-    opciones.fontdb_mut().load_system_fonts();
     let datos = std::fs::read(ruta).ok()?;
+    if datos.windows(4).any(|trozo| trozo == b"text") {
+        opciones.fontdb_mut().load_system_fonts();
+    }
     let arbol = resvg::usvg::Tree::from_data(&datos, &opciones).ok()?;
     let tamano = arbol.size().to_int_size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(tamano.width(), tamano.height())?;
@@ -1312,6 +1366,37 @@ fn decodificar_estatico(ruta: &Path) -> Option<(Vec<u8>, u32, u32)> {
         resvg::tiny_skia::Transform::identity(),
         &mut pixmap.as_mut(),
     );
+    if let Some(destino) = raster {
+        let resultado = (|| -> std::io::Result<()> {
+            let directorio = destino.parent().expect("la caché tiene directorio");
+            std::fs::create_dir_all(directorio)?;
+            let instante = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_nanos();
+            let temporal = destino.with_extension(format!("{}-{instante}.tmp", std::process::id()));
+            // La caché se escribe antes de entregar la imagen. La primera
+            // carga completa de los fondos 0.6 costaba 660–780 ms en release.
+            use image::ImageEncoder;
+            let archivo = std::io::BufWriter::new(std::fs::File::create(&temporal)?);
+            image::codecs::png::PngEncoder::new_with_quality(
+                archivo,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::Adaptive,
+            )
+            .write_image(
+                pixmap.data(),
+                tamano.width(),
+                tamano.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(std::io::Error::other)?;
+            std::fs::rename(temporal, destino)
+        })();
+        if let Err(err) = resultado {
+            tracing::warn!(%err, "no se pudo guardar el raster del fondo");
+        }
+    }
     Some((pixmap.take(), tamano.width(), tamano.height()))
 }
 
@@ -1383,12 +1468,13 @@ fn reducir(rgba: &[u8], (w, h): (i32, i32), ancho: i32) -> (Vec<u8>, (i32, i32))
 /// claro no quiere.
 /// La familia de fondos que se usa cuando nadie ha elegido ninguna.
 ///
-/// Los de BookOS vienen en cuatro familias —`blue`, `ember`, `pine`,
-/// `purple`— y cada una con su pareja: `blue.png` en `Light/` y
-/// `blue_dark.png` en `Dark/`. Aquí solo se nombra la familia; el sufijo y la
-/// carpeta los pone [`buscar`] según el tema que esté puesto, que es lo que
-/// permite que cambiar de tema se lleve el fondo con él.
-const FAMILIA: &str = "blue";
+/// Desde 0.7 (Albera) BookOS instala cinco familias —`albera`, `albera-cala`,
+/// `albera-duna`, `albera-ladera`, `golden_natural`— y ya no las de 0.6
+/// (`blue`, `ember`…): con `blue` aquí, un sistema nuevo arrancaba sin fondo.
+/// Cada familia va en pareja: `albera.png` en `Light/` y `albera_dark.png` en
+/// `Dark/`. Aquí solo se nombra la familia; el sufijo y la carpeta los pone
+/// [`buscar`] según el tema que esté puesto.
+const FAMILIA: &str = "albera";
 
 /// El fondo que le toca al tema de ahora.
 ///
@@ -1413,10 +1499,10 @@ pub fn ruta_para(eleccion: &Eleccion, claro: bool) -> Option<PathBuf> {
 
 // 0.1.1
 fn buscar_para(claro: bool) -> Option<PathBuf> {
-    let (carpeta, archivo) = if claro {
-        ("Light", format!("{FAMILIA}.png"))
+    let (carpeta, nombre) = if claro {
+        ("Light", FAMILIA.to_string())
     } else {
-        ("Dark", format!("{FAMILIA}_dark.png"))
+        ("Dark", format!("{FAMILIA}_dark"))
     };
     let mut candidatos: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -1425,19 +1511,27 @@ fn buscar_para(claro: bool) -> Option<PathBuf> {
         // Con la carpeta del tema primero: es como los deja el instalador. La
         // ruta plana se sigue mirando después para no romper una instalación
         // hecha con la versión anterior, que las volcaba todas juntas.
-        candidatos.push(base.join(carpeta).join(&archivo));
-        candidatos.push(base.join(&archivo));
+        candidatos.push(base.join(carpeta).join(&nombre));
+        candidatos.push(base.join(&nombre));
         // El repositorio de wallpapers, tal cual se clona para desarrollar.
         candidatos.push(
-            home.join("Descargas/BookOS/BookOS-Wallpapers/Wallpapers-0.6")
+            home.join("Descargas/BookOS/BookOS-Wallpapers/0.7/Wallpapers-0.7")
                 .join(carpeta)
-                .join(&archivo),
+                .join(&nombre),
         );
     }
     let sistema = PathBuf::from("/usr/share/wallpapers/BookOS");
-    candidatos.push(sistema.join(carpeta).join(&archivo));
-    candidatos.push(sistema.join(&archivo));
-    candidatos.into_iter().find(|p| p.is_file())
+    // La familia por defecto es de la 0.7, que bookos-branding instala en su
+    // carpeta de versión; sin esta ruta el escritorio nuevo no tenía fondo.
+    candidatos.push(sistema.join("0.7/Wallpapers-0.7").join(carpeta).join(&nombre));
+    candidatos.push(sistema.join(carpeta).join(&nombre));
+    candidatos.push(sistema.join(&nombre));
+    // En cada carpeta, el SVG antes que el PNG: es vectorial y se ve nítido de
+    // cerca; el PNG queda de respaldo para las familias que no lo traen.
+    candidatos
+        .into_iter()
+        .flat_map(|p| ["svg", "png"].map(|ext| p.with_extension(ext)))
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]
@@ -1451,6 +1545,21 @@ mod tests {
             std::thread::current().name().unwrap_or("prueba"),
             extension
         ))
+    }
+
+    #[test]
+    fn el_raster_cacheado_conserva_pixeles_y_se_invalida_al_cambiar_el_svg() {
+        let ruta = temporal("svg");
+        let rojo = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="#ff0000"/></svg>"##;
+        std::fs::write(&ruta, rojo).expect("SVG temporal");
+        let primero = decodificar_estatico(&ruta).expect("primer raster");
+        let segundo = decodificar_estatico(&ruta).expect("raster cacheado");
+        assert_eq!(primero, segundo);
+        let verde = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="green"/></svg>"##;
+        std::fs::write(&ruta, verde).expect("SVG actualizado");
+        let tercero = decodificar_estatico(&ruta).expect("raster actualizado");
+        assert_ne!(primero.0, tercero.0);
+        std::fs::remove_file(ruta).expect("retirar SVG temporal");
     }
 
     #[test]

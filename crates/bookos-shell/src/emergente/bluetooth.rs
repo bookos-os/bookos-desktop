@@ -216,7 +216,12 @@ impl Bluetooth {
         self.ajustar_escaneo();
         self.avanzar_pendiente();
         self.reconstruir();
-        if !self.encendido || self.señalada.actual().is_some_and(|i| i >= self.dispositivos.len()) {
+        if !self.encendido
+            || self
+                .señalada
+                .actual()
+                .is_some_and(|i| i >= self.dispositivos.len())
+        {
             self.señalada.señalar(None);
         }
         self.desplazamiento = self.desplazamiento.min(self.maximo());
@@ -861,7 +866,7 @@ impl Bluetooth {
         container(column![lista::fila(&self.entradas[i], 1.0), mando])
             .width(Length::Fixed(lista::BALDOSA))
             .style(|_| container::Style {
-                background: Some(tema::elevado().into()),
+                background: Some(control::fondo_bloque(tema::elevado()).into()),
                 border: Border {
                     radius: tema::R_CONTROL.into(),
                     ..Default::default()
@@ -927,7 +932,7 @@ impl Bluetooth {
         });
         container(capas.push(container(opciones).padding(RELLENO_PISTA)))
             .style(|_| container::Style {
-                background: Some(tema::superficie_en_tarjeta().into()),
+                background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
                 border: Border {
                     radius: (PISTA / 2.0).into(),
                     ..Default::default()

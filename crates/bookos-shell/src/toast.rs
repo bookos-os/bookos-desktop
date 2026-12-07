@@ -1119,11 +1119,11 @@ impl Toast {
             .height(Length::Fixed(alto))
             // modificado en la 0.2.2 -- teñido con el fondo de pantalla, radio 22 y filo de 1 px
             .style(|_theme: &iced_widget::Theme| container::Style {
-                background: Some(tema::aviso_fondo().into()),
+                background: Some(tema::material_relleno(tema::aviso_fondo())),
                 border: Border {
                     radius: tema::R_TARJETA.into(),
                     width: 1.0,
-                    color: tema::aviso_filo(),
+                    color: tema::material_borde(tema::aviso_filo()),
                 },
                 // En oscuro la sombra negra se lee como un borde. El fondo
                 // carbón ya separa el toast; en claro se conserva el nivel de
@@ -1232,11 +1232,11 @@ impl Toast {
             .height(Length::Fixed(self.alto()))
             .style(move |_| container::Style {
                 // modificado en la 0.2.2 -- `--tinte-atras` del diseño, igual en todos los niveles
-                background: Some(tema::aviso_fondo_atras().into()),
+                background: Some(tema::material_fondo(tema::aviso_fondo_atras()).into()),
                 border: Border {
                     radius: tema::R_TARJETA.into(),
                     width: 1.0,
-                    color: tema::aviso_filo(),
+                    color: tema::material_borde(tema::aviso_filo()),
                 },
                 ..Default::default()
             });
@@ -1659,6 +1659,9 @@ mod tests {
             t.tecla(T::Pegar("hola\n\x07mundo".into())),
             Some(TeclaAviso::Consumida)
         );
-        assert_eq!(t.tecla(T::Intro), Some(TeclaAviso::Enviar("hola mundo".into())));
+        assert_eq!(
+            t.tecla(T::Intro),
+            Some(TeclaAviso::Enviar("hola mundo".into()))
+        );
     }
 }

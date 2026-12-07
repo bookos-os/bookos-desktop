@@ -296,7 +296,7 @@ impl Acerca {
 
     /// Los colores, como una página de Ajustes: en claro el diálogo es el
     /// lienzo gris y las filas blancas; en oscuro el diálogo es la tarjeta y
-    /// las filas un escalón más claras. Todos opacos.
+    /// las filas un escalón más claras. Cristal aplica su translucidez común.
     // añadido en la 0.2.2
     fn paleta(&self) -> Paleta {
         let claro = tema::es_claro();
@@ -305,6 +305,7 @@ impl Acerca {
         } else {
             (tema::card(), tema::superficie_en_tarjeta())
         };
+        let fila = super::control::fondo_bloque(fila);
         let tx = tema::texto();
         Paleta {
             fondo,
@@ -392,6 +393,7 @@ impl Acerca {
     fn grupo<'a>(p: &Paleta, filas: Vec<(PanelElement<'a>, bool)>) -> PanelElement<'a> {
         let mut col = column![];
         let div = p.div;
+        let ultima = filas.len().saturating_sub(1);
         for (i, (contenido, realzada)) in filas.into_iter().enumerate() {
             if i > 0 {
                 col = col.push(
@@ -409,6 +411,14 @@ impl Acerca {
                 );
             }
             let fondo = realzada.then_some(p.realce);
+            // El clip de iced es rectangular: el realce de las filas extremas
+            // necesita los mismos arcos que el grupo para no tapar sus esquinas.
+            let radio = iced_core::border::Radius {
+                top_left: if i == 0 { GRUPO_RADIO } else { 0.0 },
+                top_right: if i == 0 { GRUPO_RADIO } else { 0.0 },
+                bottom_left: if i == ultima { GRUPO_RADIO } else { 0.0 },
+                bottom_right: if i == ultima { GRUPO_RADIO } else { 0.0 },
+            };
             col = col.push(
                 container(contenido)
                     .padding(Padding {
@@ -421,6 +431,10 @@ impl Acerca {
                     .align_y(Vertical::Center)
                     .style(move |_: &iced_widget::Theme| container::Style {
                         background: fondo.map(Into::into),
+                        border: Border {
+                            radius: radio,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     }),
             );
@@ -617,10 +631,11 @@ impl Acerca {
         .height(Length::Fixed(alto))
         .clip(true)
         .style(move |_theme: &iced_widget::Theme| container::Style {
-            background: Some(fondo.into()),
+            background: Some(tema::material_fondo(fondo).into()),
             border: Border {
                 radius: tema::R_DIALOGO.into(),
-                ..Default::default()
+                width: if tema::cristal() { 1.0 } else { 0.0 },
+                color: tema::material_borde(Color::TRANSPARENT),
             },
             ..Default::default()
         })

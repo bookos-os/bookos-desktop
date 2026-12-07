@@ -7,7 +7,7 @@
 //! Lo pendiente lo dice **solo la chapa**. Antes la campana además cambiaba de
 //! dibujo y se ponía en acento: tres señales para un solo dato, y el azul del
 //! sistema de diseño es «esto está activo», no «tienes avisos». Con «No
-//! molestar» puesto la campana pasa a la luna, en gris.
+//! molestar» puesto la campana se atenúa y la cruza un tachado que brota.
 
 use std::f32::consts::PI;
 use std::time::Instant;
@@ -15,10 +15,9 @@ use std::time::Instant;
 use iced_core::{Border, Length};
 use iced_widget::{container, stack, text};
 
-use crate::icono::{self, Icono};
 use crate::tema;
 use crate::view::{PanelElement, TEXT};
-use crate::widget::{Cruce, Widget};
+use crate::widget::{Capas, Entrada, TENUE, Widget};
 
 /// Diámetro de la chapa del contador. 14 px es lo que necesita un número de dos
 /// cifras a 9 px sin que el círculo se convierta en una cápsula.
@@ -50,9 +49,9 @@ pub struct Notificaciones {
     /// Cuántas hay sin leer, tal como las cuenta el compositor.
     pendientes: u32,
     silencio: bool,
-    icono: Option<Icono>,
-    icono_nombre: &'static str,
-    cruce: Cruce,
+    /// Campana y tachado de «No molestar».
+    // 0.2.4
+    capas: Option<Capas>,
     chapa: Option<(Chapa, Instant)>,
 }
 
@@ -68,32 +67,35 @@ impl Notificaciones {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             silencio: false,
-            icono: None,
-            icono_nombre: "",
-            cruce: Cruce::default(),
+            capas: Capas::nuevas(&[
+                ("panel/campana", Entrada::Funde),
+                ("panel/tachado", Entrada::Brota),
+            ]),
             chapa: None,
         };
-        n.actualizar_icono();
+        n.actualizar_capas(false);
         n
     }
 
     // 0.1.0
     fn color(&self) -> iced_core::Color {
-        if self.silencio { tema::texto2() } else { TEXT() }
+        if self.silencio {
+            tema::texto2()
+        } else {
+            TEXT()
+        }
     }
 
-    // 0.1.0
-    fn actualizar_icono(&mut self) {
-        let nombre = if self.silencio {
-            "noche"
+    // modified 0.2.4 -- campana tenue y tachada en vez de cambiar a la luna
+    fn actualizar_capas(&mut self, animar: bool) {
+        let destinos = if self.silencio {
+            [TENUE, 1.0]
         } else {
-            "notificaciones"
+            [1.0, 0.0]
         };
-        if nombre == self.icono_nombre {
-            return;
+        if let Some(c) = &mut self.capas {
+            c.ir_a(&destinos, animar);
         }
-        self.icono = icono::propio(nombre);
-        self.icono_nombre = nombre;
     }
 
     /// La chapa en curso y cuánto lleva de su animación, o `None` si está
@@ -121,11 +123,18 @@ impl Widget for Notificaciones {
     }
 
     fn accesible(&self) -> (&'static str, String) {
-        let mut valor = format!("{} {}", self.pendientes, crate::emergente::t("pendientes", "pending"));
+        let mut valor = format!(
+            "{} {}",
+            self.pendientes,
+            crate::emergente::t("pendientes", "pending")
+        );
         if self.silencio {
             valor.push_str(crate::emergente::t(", no molestar", ", do not disturb"));
         }
-        (crate::emergente::t("Notificaciones", "Notifications"), valor)
+        (
+            crate::emergente::t("Notificaciones", "Notifications"),
+            valor,
+        )
     }
 
     // 0.1.0
@@ -157,17 +166,14 @@ impl Widget for Notificaciones {
         if self.silencio == activo {
             return false;
         }
-        let color_previo = self.color();
-        let previo = self.icono.clone();
         self.silencio = activo;
-        self.actualizar_icono();
-        self.cruce.empezar(previo, color_previo);
+        self.actualizar_capas(true);
         true
     }
 
     // 0.1.0
     fn animando(&self) -> bool {
-        self.cruce.animando() || self.chapa_en_curso().is_some()
+        self.capas.as_ref().is_some_and(Capas::animando) || self.chapa_en_curso().is_some()
     }
 
     /// La chapa se sale por la derecha del icono, así que el widget ocupa un
@@ -177,7 +183,7 @@ impl Widget for Notificaciones {
     /// haya ido.
     // 0.1.0
     fn ancho(&self) -> f32 {
-        match (&self.icono, self.chapa_visible()) {
+        match (&self.capas, self.chapa_visible()) {
             (None, _) => 0.0,
             (Some(_), false) => tema::ICONO_PANEL,
             (Some(_), true) => tema::ICONO_PANEL + CHAPA / 2.0,
@@ -186,10 +192,10 @@ impl Widget for Notificaciones {
 
     // 0.1.0
     fn ver(&self) -> PanelElement<'_> {
-        let Some(ic) = &self.icono else {
+        let Some(capas) = &self.capas else {
             return crate::widget::vacio();
         };
-        let campana = self.cruce.ver(ic, self.color());
+        let campana = capas.ver(self.color());
         if !self.chapa_visible() {
             return campana;
         }
@@ -270,13 +276,13 @@ mod tests {
     }
 
     #[test]
-    fn no_molestar_cambia_la_campana_por_la_luna() {
+    fn no_molestar_tacha_la_campana() {
         let mut n = Notificaciones::new();
         assert!(n.no_molestar(true));
-        assert_eq!(n.icono_nombre, "noche");
+        assert_eq!(n.color(), tema::texto2());
         assert!(!n.no_molestar(true), "el mismo dato no repinta");
         assert!(n.no_molestar(false));
-        assert_eq!(n.icono_nombre, "notificaciones");
+        assert_eq!(n.color(), TEXT());
     }
 
     #[test]

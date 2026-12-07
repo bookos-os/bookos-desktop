@@ -20,7 +20,7 @@ use crate::Accion;
 use crate::tema::{self, Acento, ModoTema, Realce};
 use crate::view::PanelElement;
 
-use super::{Ancla, Tecla, t};
+use super::{Ancla, Tecla, control, t};
 
 // Medidas de la mesa «Apariencia» del lienzo: las piezas de las demás
 // tarjetas (Batería, Wi‑Fi): 336 de ancho, relleno 16, título 15/600,
@@ -94,7 +94,7 @@ pub struct Apariencia {
     hover_modo: Realce,
     hover_color: Realce,
     marca_color: Realce,
-    /// Las parejas de fondos instaladas, leídas al abrir y al cambiar de tema.
+    /// Las parejas de Albera disponibles, leídas al abrir y al cambiar de tema.
     fondos: Vec<crate::fondos::Familia>,
     /// Si `fondos` y sus miniaturas son de la variante clara. Con «Automático»
     /// la tarjeta no sabe qué toca sin la hora y la configuración; el
@@ -102,6 +102,9 @@ pub struct Apariencia {
     /// siguiente evento, que rehace las miniaturas de la otra variante.
     fondos_claro: bool,
     vistas: Vec<Option<iced_core::image::Handle>>,
+    /// Miniatura del fondo personalizado activo (si no pertenece a las familias
+    /// de la rejilla), que se muestra dentro de la casilla «+».
+    vista_personalizada: Option<iced_core::image::Handle>,
     hover_fondo: Realce,
     marca_fondo: Realce,
     /// La casilla del acento automático ya rasterizada, con la paleta de la
@@ -117,14 +120,18 @@ impl Apariencia {
     // 0.1.0
     // modified 0.2.2 -- selector de modo, aros opacos y teclado
     pub fn new(modo: ModoTema) -> Self {
+        Self::con_actual(modo, crate::fondos::actual().as_ref())
+    }
+
+    // añadido en la 0.2.4
+    fn con_actual(modo: ModoTema, actual: Option<&crate::fondos::VistaActual>) -> Self {
         let acento = tema::acento_actual();
         let mut marca_color = Realce::nuevo();
         marca_color.señalar(indice(acento));
         marca_color.terminar();
         let claro = tema::es_claro();
         refrescar_catalogo(claro);
-        precalentar_variante(!claro);
-        let (fondos, elegido) = Self::fondos_para(claro, acento);
+        let (fondos, elegido, vista_personalizada) = Self::fondos_para(claro, acento, actual);
         let mut marca_fondo = Realce::nuevo();
         marca_fondo.señalar(elegido);
         marca_fondo.terminar();
@@ -136,7 +143,8 @@ impl Apariencia {
             hover_modo: Realce::nuevo(),
             hover_color: Realce::nuevo(),
             marca_color,
-            vistas: vistas_de(&fondos),
+            vistas: vistas_de(&fondos, claro),
+            vista_personalizada,
             fondos,
             fondos_claro: claro,
             hover_fondo: Realce::nuevo(),
@@ -161,20 +169,39 @@ impl Apariencia {
         }
     }
 
-    /// Los fondos instalados para ese tema, ordenados por afinidad con el
+    /// Los fondos de Albera para ese tema, ordenados por afinidad con el
     /// acento, y el índice del que ya está puesto (por nombre de familia: con
     /// el tema oscuro el fichero cargado es el `_dark` de la pareja).
     // 0.1.0
     // modified 0.2.3 -- reutiliza el catálogo leído al abrir para no tocar disco al conmutar claro/oscuro
-    fn fondos_para(es_claro: bool, acento: Acento) -> (Vec<crate::fondos::Familia>, Option<usize>) {
+    // modified 0.2.4 -- resuelve también la vista personalizada para la casilla «+»
+    fn fondos_para(
+        es_claro: bool,
+        acento: Acento,
+        actual: Option<&crate::fondos::VistaActual>,
+    ) -> (
+        Vec<crate::fondos::Familia>,
+        Option<usize>,
+        Option<iced_core::image::Handle>,
+    ) {
         let mut entradas = catalogo_cacheado(es_claro);
         ordenar_catalogo_por_afinidad(&mut entradas, acento);
         let fondos: Vec<crate::fondos::Familia> = entradas.into_iter().map(|(f, _)| f).collect();
         let puesta = crate::fondos::elegida();
-        let elegido = puesta
-            .as_deref()
-            .and_then(|nombre| fondos.iter().position(|f| f.nombre == nombre));
-        (fondos, elegido)
+        let (elegido, vista_personalizada) = resolver_seleccion(&fondos, actual, puesta.as_deref());
+        (fondos, elegido, vista_personalizada)
+    }
+
+    /// Actualiza qué casilla está marcada y la miniatura del botón «+» cuando
+    /// el compositor termina de cargar otro fondo.
+    // añadido en la 0.2.4
+    pub(crate) fn refrescar_fondo_actual(&mut self) {
+        let actual = crate::fondos::actual();
+        let puesta = crate::fondos::elegida();
+        let (elegido, vista_personalizada) =
+            resolver_seleccion(&self.fondos, actual.as_ref(), puesta.as_deref());
+        self.vista_personalizada = vista_personalizada;
+        self.marca_fondo.señalar(elegido);
     }
 
     /// Rehace los fondos si el tema pintado ya no es el de sus miniaturas.
@@ -184,8 +211,11 @@ impl Apariencia {
         if claro == self.fondos_claro {
             return false;
         }
-        let (fondos, elegido) = Self::fondos_para(claro, self.acento);
-        self.vistas = vistas_de(&fondos);
+        let actual = crate::fondos::actual();
+        let (fondos, elegido, vista_personalizada) =
+            Self::fondos_para(claro, self.acento, actual.as_ref());
+        self.vistas = vistas_de(&fondos, claro);
+        self.vista_personalizada = vista_personalizada;
         self.fondos = fondos;
         self.fondos_claro = claro;
         self.marca_fondo.señalar(elegido);
@@ -335,8 +365,11 @@ impl Apariencia {
         if let ModoTema::Claro | ModoTema::Oscuro = self.modo {
             let claro = self.modo == ModoTema::Claro;
             if claro != self.fondos_claro {
-                let (fondos, elegido) = Self::fondos_para(claro, self.acento);
-                self.vistas = vistas_de(&fondos);
+                let actual = crate::fondos::actual();
+                let (fondos, elegido, vista_personalizada) =
+                    Self::fondos_para(claro, self.acento, actual.as_ref());
+                self.vistas = vistas_de(&fondos, claro);
+                self.vista_personalizada = vista_personalizada;
                 self.fondos = fondos;
                 self.fondos_claro = claro;
                 self.marca_fondo.señalar(elegido);
@@ -358,6 +391,7 @@ impl Apariencia {
         if i == self.fondos.len() {
             return Accion::Lanzar("bookos-settings --page fondos".into());
         }
+        self.vista_personalizada = None;
         self.marca_fondo.señalar(Some(i));
         let familia = &self.fondos[i];
         // El fondo va en su propia acción y no en `Apariencia`: son dos claves
@@ -437,7 +471,11 @@ impl Apariencia {
                 }
             }
             (tecla, Some(Foco::Fondo)) => {
-                let i = self.marca_fondo.actual().unwrap_or(0);
+                let i = self
+                    .marca_fondo
+                    .actual()
+                    .filter(|&idx| idx < self.fondos.len())
+                    .unwrap_or(0);
                 match mover(i, self.fondos.len(), FONDO_COLUMNAS, &tecla) {
                     Some(j) => Tecla::Hacer(self.elegir_fondo(j)),
                     None => Tecla::Ignorada,
@@ -449,20 +487,19 @@ impl Apariencia {
 
     // --- Dibujo ----------------------------------------------------------------
 
-    /// Los colores, todos opacos: la tarjeta, sus grupos un escalón por
-    /// encima, la tinta y la gris (#6C6C70 en claro, HIG §2), el separador.
+    /// Los grupos siguen el ajuste de translucidez únicamente en Cristal.
     // añadido en la 0.2.2
     fn paleta(&self) -> Paleta {
         let claro = tema::es_claro();
-        let card = tema::card();
+        let card = control::fondo_bloque(tema::relieve_interior(tema::card()));
         let tx = tema::texto();
-        let grupo = tema::superficie_en_tarjeta();
+        let grupo = control::fondo_bloque(tema::superficie_en_tarjeta());
         Paleta {
             card,
             grupo,
             realce: tema::mezclar(grupo, tx, 0.06),
             tx,
-            tx2: if claro {
+            tx2: if claro && !tema::cristal() {
                 Color::from_rgb8(0x6c, 0x6c, 0x70)
             } else {
                 tema::texto2()
@@ -481,21 +518,22 @@ impl Apariencia {
         let w = (ancho - 2.0 * SELECTOR_RELLENO) / MODOS.len() as f32;
         let alto = SELECTOR - 2.0 * SELECTOR_RELLENO;
         let foco = self.foco == Some(Foco::Modo);
-        let (tx, tx2, card) = (p.tx, p.tx2, p.card);
+        let (tx, tx2, grupo) = (p.tx, p.tx2, p.grupo);
+        let tinta_elegida = if tema::cristal() { tx } else { p.card };
         // Desde el borde de la cápsula: el rebote de M_SEGMENTADO entra en el
         // relleno en vez de cortarse en 0.
         let pulgar = row![
             Space::new().width(Length::Fixed(
                 (SELECTOR_RELLENO + w * self.pulgar.valor()).max(0.0)
             )),
-            caja(
-                Space::new().into(),
-                w,
-                alto,
-                tx,
-                alto / 2.0,
-                foco.then_some(tema::acento())
-            ),
+            container(Space::new())
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(alto))
+                .style(move |_| super::control::pulgar_segmentado(
+                    grupo,
+                    alto / 2.0,
+                    foco.then(tema::acento),
+                )),
         ]
         // A todo el ancho: la pila toma el tamaño de su primera capa, y con el
         // pulgar en la primera opción medía un tercio y recortaba las otras.
@@ -523,7 +561,11 @@ impl Apariencia {
                         } else {
                             iced_core::font::Weight::Medium
                         }))
-                        .color(tema::mezclar(tema::mezclar(tx2, tx, señalada), card, on))
+                        .color(tema::mezclar(
+                            tema::mezclar(tx2, tx, señalada),
+                            tinta_elegida,
+                            on,
+                        ))
                         .wrapping(iced_core::text::Wrapping::None),
                 )
                 .center_x(Length::Fixed(w))
@@ -679,35 +721,85 @@ impl Apariencia {
         for i in 0..self.celdas_fondo() {
             let señalada = self.hover_fondo.intensidad(i);
             let celda: PanelElement<'_> = if i == self.fondos.len() {
-                let mas = crate::icono::propio("vista-anadir")
-                    .map(|ic| {
-                        crate::icono::ver_teñido_propio(
-                            &ic,
-                            16.0,
-                            tema::mezclar(p.tx2, p.tx, señalada),
-                        )
-                    })
-                    .unwrap_or_else(|| text("+").size(18.0).color(p.tx2).into());
-                let anillo = if foco == Some(Foco::Mas) {
-                    tema::acento()
-                } else {
-                    p.card
-                };
-                caja(
-                    caja(
-                        mas,
-                        iw,
-                        ih,
-                        tema::mezclar(p.grupo, p.realce, señalada),
-                        FONDO_RADIO,
+                if let Some(vista) = &self.vista_personalizada {
+                    let imagen: PanelElement<'_> = iced_widget::image(vista.clone())
+                        .width(Length::Fixed(iw))
+                        .height(Length::Fixed(ih))
+                        .content_fit(iced_core::ContentFit::Fill)
+                        .into();
+                    let mas_icono = crate::icono::propio("vista-anadir")
+                        .map(|ic| crate::icono::ver_teñido_propio(&ic, 13.0, Color::WHITE))
+                        .unwrap_or_else(|| text("+").size(15.0).color(Color::WHITE).into());
+                    let insignia = caja(
+                        mas_icono,
+                        24.0,
+                        24.0,
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.48 + 0.16 * señalada),
+                        12.0,
                         None,
-                    ),
-                    w,
-                    h,
-                    anillo,
-                    FONDO_RADIO + ARO,
-                    None,
-                )
+                    );
+                    let contenido: PanelElement<'_> = stack![
+                        imagen,
+                        container(insignia)
+                            .center_x(Length::Fixed(iw))
+                            .center_y(Length::Fixed(ih)),
+                    ]
+                    .into();
+                    let marca = self.marca_fondo.intensidad(i);
+                    let mut anillo = tema::mezclar(
+                        tema::mezclar(p.card, p.realce, señalada),
+                        tema::acento(),
+                        marca,
+                    );
+                    if foco == Some(Foco::Mas) {
+                        anillo = if marca > 0.5 { p.tx } else { tema::acento() };
+                    }
+                    caja(
+                        caja(
+                            contenido,
+                            iw + 2.0,
+                            ih + 2.0,
+                            p.card,
+                            FONDO_RADIO + 1.0,
+                            None,
+                        ),
+                        w,
+                        h,
+                        anillo,
+                        FONDO_RADIO + ARO,
+                        None,
+                    )
+                } else {
+                    let mas = crate::icono::propio("vista-anadir")
+                        .map(|ic| {
+                            crate::icono::ver_teñido_propio(
+                                &ic,
+                                16.0,
+                                tema::mezclar(p.tx2, p.tx, señalada),
+                            )
+                        })
+                        .unwrap_or_else(|| text("+").size(18.0).color(p.tx2).into());
+                    let anillo = if foco == Some(Foco::Mas) {
+                        tema::acento()
+                    } else {
+                        p.card
+                    };
+                    caja(
+                        caja(
+                            mas,
+                            iw,
+                            ih,
+                            tema::mezclar(p.grupo, p.realce, señalada),
+                            FONDO_RADIO,
+                            None,
+                        ),
+                        w,
+                        h,
+                        anillo,
+                        FONDO_RADIO + ARO,
+                        None,
+                    )
+                }
             } else {
                 let marca = self.marca_fondo.intensidad(i);
                 let imagen: PanelElement<'_> = match &self.vistas[i] {
@@ -860,10 +952,8 @@ fn caja<'a>(
 
 /// Pone delante el fondo que acompaña al acento elegido.
 ///
-/// `fondos::instaladas` los devuelve por nombre —blue, ember, pine, purple— y
-/// alfabético no le dice nada al ojo: con el acento en verde, el fondo que le
-/// va queda el tercero de cuatro. Ordenando por cercanía de tono, la primera
-/// miniatura es siempre la pareja natural.
+/// El catálogo parte del orden por nombre. Si hay miniaturas SVG con tono,
+/// la primera se elige por cercanía al acento.
 ///
 /// **Ordena, no elige.** El fondo se sigue cambiando a mano y elegir un acento
 /// no lo toca: son dos acciones distintas a propósito, y mover el fondo por
@@ -875,19 +965,28 @@ fn caja<'a>(
 /// que van al final porque de ellas no se sabe el color sin decodificar el PNG.
 type EntradaCatalogo = (crate::fondos::Familia, Option<f32>);
 
-static CATALOGO: std::sync::OnceLock<
-    std::sync::Mutex<[Option<Vec<EntradaCatalogo>>; 2]>,
-> = std::sync::OnceLock::new();
+static CATALOGO: std::sync::OnceLock<std::sync::Mutex<[Option<Vec<EntradaCatalogo>>; 2]>> =
+    std::sync::OnceLock::new();
 
 type ClaveVista = (std::path::PathBuf, Option<std::time::SystemTime>, u32, u32);
+type ClaveVistaPersonalizada = (std::path::PathBuf, u64, u32, u32);
 
 static CACHE_VISTAS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<ClaveVista, iced_core::image::Handle>>,
 > = std::sync::OnceLock::new();
 
+static CACHE_VISTA_PERSONALIZADA: std::sync::OnceLock<
+    std::sync::Mutex<Option<(ClaveVistaPersonalizada, iced_core::image::Handle)>>,
+> = std::sync::OnceLock::new();
+
 // added 0.2.3
+// modified 0.2.4 -- muestra todas las familias de la colección 0.7 (Albera)
 fn leer_catalogo(es_claro: bool) -> Vec<EntradaCatalogo> {
-    crate::fondos::instaladas(es_claro)
+    let mut familias = crate::fondos::instaladas_albera(es_claro);
+    if familias.is_empty() {
+        familias = crate::fondos::instaladas(es_claro);
+    }
+    familias
         .into_iter()
         .map(|f| {
             let t = crate::fondos::tono(&f);
@@ -916,21 +1015,15 @@ fn catalogo_cacheado(es_claro: bool) -> Vec<EntradaCatalogo> {
     entradas
 }
 
-/// Precalienta en segundo plano las miniaturas SVG de la variante opuesta al
-/// abrir la tarjeta: cuando el usuario pulsa «Claro» u «Oscuro», `elegir_modo`
-/// ya las tiene en memoria y no bloquea el primer fotograma de la píldora.
-// added 0.2.3
-fn precalentar_variante(es_claro: bool) {
-    let _ = std::thread::Builder::new()
-        .name("apariencia-vistas".into())
-        .spawn(move || {
-            let entradas = leer_catalogo(es_claro);
-            let familias: Vec<crate::fondos::Familia> =
-                entradas.iter().map(|(f, _)| f.clone()).collect();
-            let _ = vistas_de(&familias);
-            let cache = CATALOGO.get_or_init(Default::default);
-            cache.lock().unwrap_or_else(|e| e.into_inner())[es_claro as usize] = Some(entradas);
-        });
+/// La primera apertura llegó a 230 ms en el escritorio anidado. Preparar
+/// ambas variantes en el hilo de arranque evita decodificar imágenes al pulsar.
+pub(crate) fn precalentar_fondos() {
+    let tema_claro = tema::es_claro();
+    for claro in [tema_claro, !tema_claro] {
+        let entradas = catalogo_cacheado(claro);
+        let familias: Vec<_> = entradas.into_iter().map(|(familia, _)| familia).collect();
+        let _ = vistas_de(&familias, claro);
+    }
 }
 
 // added 0.2.3
@@ -943,7 +1036,9 @@ fn ordenar_catalogo_por_afinidad(entradas: &mut [EntradaCatalogo], acento: Acent
             t.map(|tono| crate::fondos::distancia_de_tono(tono, objetivo))
                 .unwrap_or(f32::MAX)
         };
-        d(a.1).total_cmp(&d(b.1)).then_with(|| a.0.nombre.cmp(&b.0.nombre))
+        d(a.1)
+            .total_cmp(&d(b.1))
+            .then_with(|| a.0.nombre.cmp(&b.0.nombre))
     });
 }
 
@@ -996,25 +1091,144 @@ fn indice(acento: Acento) -> Option<usize> {
 /// Las miniaturas de las familias, rasterizadas **una vez** al abrir la
 /// tarjeta y con las esquinas ya recortadas.
 ///
-/// Se dibuja el **SVG** y no la foto: decodificar los cuatro PNG de 2880×1800
-/// cuesta 152 ms medidos, y los SVG de al lado son de cuatro kilobytes. Pero no
-/// se le pasan a iced como SVG: su renderizador de CPU no recorta las imágenes
-/// por el radio, y la miniatura salía con las esquinas en pico dentro del
-/// anillo redondeado. Tapar las esquinas con una capa encima tampoco sirvió:
-/// iced coloca un SVG y una imagen con un píxel de diferencia —medido: el SVG
-/// empezaba en (100, 320) y la capa en (101, 321)— y quedaba una raya.
+/// Se prefiere el SVG cuando existe: decodificar los cuatro PNG de 2880×1800
+/// cuesta 152 ms medidos, y los SVG de al lado son de cuatro kilobytes. En
+/// ambos formatos se recortan los píxeles porque iced no aplica el radio
+/// de la casilla al dibujar la imagen.
 // 0.1.0
-fn vistas_de(fondos: &[crate::fondos::Familia]) -> Vec<Option<iced_core::image::Handle>> {
+fn vistas_de(
+    fondos: &[crate::fondos::Familia],
+    claro: bool,
+) -> Vec<Option<iced_core::image::Handle>> {
     let (w, h) = celda_fondo();
     let (iw, ih) = (w - 2.0 * ARO, h - 2.0 * ARO);
     fondos
         .iter()
         .map(|f| {
-            f.vista
-                .as_deref()
-                .and_then(|ruta| vista_redondeada(ruta, iw, ih))
+            let original = if claro { &f.claro } else { &f.oscuro };
+            vista_redondeada(f.vista.as_deref().unwrap_or(original), iw, ih)
         })
         .collect()
+}
+
+// A 3× del tamaño lógico: cubre hasta escala 3 sin que la miniatura se
+// vea borrosa, y son imágenes de ~200×100.
+const RESOLUCION_VISTA: f32 = 3.0;
+
+// añadido en la 0.2.4
+fn tamano_vista_px(ancho: f32, alto: f32) -> (u32, u32) {
+    (
+        (ancho * RESOLUCION_VISTA).round() as u32,
+        (alto * RESOLUCION_VISTA).round() as u32,
+    )
+}
+
+// añadido en la 0.2.4
+fn handle_redondeado(mut rgba: Vec<u8>, pw: u32, ph: u32) -> iced_core::image::Handle {
+    crate::redondear_esquinas(
+        &mut rgba,
+        pw,
+        ph,
+        FONDO_RADIO * RESOLUCION_VISTA,
+        crate::Alfa::Recto,
+    );
+    iced_core::image::Handle::from_rgba(pw, ph, rgba)
+}
+
+// añadido en la 0.2.4
+fn rasterizar_ruta(ruta: &std::path::Path, pw: u32, ph: u32) -> Option<Vec<u8>> {
+    if ruta.extension().is_some_and(|ext| ext == "svg") {
+        use resvg::tiny_skia::{Color as Tinta, Pixmap, Transform};
+        let datos = std::fs::read(ruta).ok()?;
+        let arbol = resvg::usvg::Tree::from_data(&datos, &resvg::usvg::Options::default()).ok()?;
+        let t = arbol.size();
+        // Como `ContentFit::Cover`: llena el hueco y recorta lo que sobra.
+        let escala = (pw as f32 / t.width()).max(ph as f32 / t.height());
+        let dx = (pw as f32 - t.width() * escala) / 2.0;
+        let dy = (ph as f32 - t.height() * escala) / 2.0;
+        let mut pixmap = Pixmap::new(pw, ph)?;
+        // Así el alfa premultiplicado de tiny-skia y el recto que espera iced
+        // coinciden en todo menos en las esquinas.
+        pixmap.fill(Tinta::BLACK);
+        resvg::render(
+            &arbol,
+            Transform::from_row(escala, 0.0, 0.0, escala, dx, dy),
+            &mut pixmap.as_mut(),
+        );
+        Some(pixmap.take())
+    } else {
+        Some(
+            image::open(ruta)
+                .ok()?
+                .resize_to_fill(pw, ph, image::imageops::FilterType::Triangle)
+                .into_rgba8()
+                .into_raw(),
+        )
+    }
+}
+
+// añadido en la 0.2.4
+fn limpiar_cache_personalizada() {
+    if let Some(cache) = CACHE_VISTA_PERSONALIZADA.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
+    }
+}
+
+// añadido en la 0.2.4
+fn resolver_seleccion(
+    fondos: &[crate::fondos::Familia],
+    actual: Option<&crate::fondos::VistaActual>,
+    puesta: Option<&str>,
+) -> (Option<usize>, Option<iced_core::image::Handle>) {
+    let elegido_sistema = match actual {
+        Some(actual) => fondos
+            .iter()
+            .position(|f| crate::fondos::pertenece_a_familia(&actual.ruta, f)),
+        None => puesta.and_then(|nombre| fondos.iter().position(|f| f.nombre == nombre)),
+    };
+    if let Some(idx) = elegido_sistema {
+        limpiar_cache_personalizada();
+        return (Some(idx), None);
+    }
+    let Some(actual) = actual else {
+        return (None, None);
+    };
+    let (w, h) = celda_fondo();
+    let (iw, ih) = (w - 2.0 * ARO, h - 2.0 * ARO);
+    match vista_personalizada_de(actual, iw, ih) {
+        Some(handle) => (Some(fondos.len()), Some(handle)),
+        None => (None, None),
+    }
+}
+
+// añadido en la 0.2.4
+fn vista_personalizada_de(
+    actual: &crate::fondos::VistaActual,
+    ancho: f32,
+    alto: f32,
+) -> Option<iced_core::image::Handle> {
+    let (pw, ph) = tamano_vista_px(ancho, alto);
+    let clave = (actual.ruta.clone(), actual.revision, pw, ph);
+    let cache = CACHE_VISTA_PERSONALIZADA.get_or_init(Default::default);
+    if let Some((guardada_clave, handle)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *guardada_clave == clave
+    {
+        return Some(handle.clone());
+    }
+    let rgba = if let Some(mini) = actual.rgba.as_ref() {
+        let img = image::RgbaImage::from_raw(mini.ancho, mini.alto, mini.pixeles.to_vec())?;
+        image::DynamicImage::ImageRgba8(img)
+            .resize_to_fill(pw, ph, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+            .into_raw()
+    } else {
+        rasterizar_ruta(&actual.ruta, pw, ph)?
+    };
+    let handle = handle_redondeado(rgba, pw, ph);
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((clave, handle.clone()));
+    Some(handle)
 }
 
 // 0.1.0
@@ -1024,14 +1238,7 @@ fn vista_redondeada(
     ancho: f32,
     alto: f32,
 ) -> Option<iced_core::image::Handle> {
-    use resvg::tiny_skia::{Color as Tinta, Pixmap, Transform};
-    // A 3× del tamaño lógico: cubre hasta escala 3 sin que la miniatura se
-    // vea borrosa, y son cuatro imágenes de 200×100.
-    const RESOLUCION: f32 = 3.0;
-    let (pw, ph) = (
-        (ancho * RESOLUCION).round() as u32,
-        (alto * RESOLUCION).round() as u32,
-    );
+    let (pw, ph) = tamano_vista_px(ancho, alto);
     let modificado = std::fs::metadata(ruta).ok().and_then(|m| m.modified().ok());
     let clave = (ruta.to_path_buf(), modificado, pw, ph);
     let cache = CACHE_VISTAS.get_or_init(Default::default);
@@ -1043,31 +1250,8 @@ fn vista_redondeada(
     {
         return Some(guardada);
     }
-    let datos = std::fs::read(ruta).ok()?;
-    let arbol = resvg::usvg::Tree::from_data(&datos, &resvg::usvg::Options::default()).ok()?;
-    let t = arbol.size();
-    // Como `ContentFit::Cover`: llena el hueco y recorta lo que sobra.
-    let escala = (pw as f32 / t.width()).max(ph as f32 / t.height());
-    let dx = (pw as f32 - t.width() * escala) / 2.0;
-    let dy = (ph as f32 - t.height() * escala) / 2.0;
-    let mut pixmap = Pixmap::new(pw, ph)?;
-    // Opaco, como el fondo de verdad: así el alfa premultiplicado de tiny-skia
-    // y el recto que espera iced coinciden en todo menos en las esquinas.
-    pixmap.fill(Tinta::BLACK);
-    resvg::render(
-        &arbol,
-        Transform::from_row(escala, 0.0, 0.0, escala, dx, dy),
-        &mut pixmap.as_mut(),
-    );
-    let mut rgba = pixmap.take();
-    crate::redondear_esquinas(
-        &mut rgba,
-        pw,
-        ph,
-        FONDO_RADIO * RESOLUCION,
-        crate::Alfa::Recto,
-    );
-    let handle = iced_core::image::Handle::from_rgba(pw, ph, rgba);
+    let rgba = rasterizar_ruta(ruta, pw, ph)?;
+    let handle = handle_redondeado(rgba, pw, ph);
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1138,6 +1322,48 @@ mod tests {
         assert_eq!(a.marca_color.actual(), Some(2));
     }
 
+    #[test]
+    fn la_miniatura_png_sigue_el_tema_y_se_reutiliza() {
+        let base = std::env::temp_dir().join(format!("bookos-vistas-{}", std::process::id()));
+        let familia = crate::fondos::Familia {
+            nombre: "prueba".into(),
+            claro: base.with_extension("claro.png"),
+            oscuro: base.with_extension("oscuro.png"),
+            vista: None,
+        };
+        for (ruta, pixel) in [
+            (&familia.claro, [240, 210, 160, 255]),
+            (&familia.oscuro, [20, 40, 60, 255]),
+        ] {
+            image::RgbaImage::from_pixel(640, 400, image::Rgba(pixel))
+                .save(ruta)
+                .expect("la imagen de prueba se puede guardar");
+            let claro = ruta == &familia.claro;
+            let fondos = std::slice::from_ref(&familia);
+            let mut vistas = vistas_de(fondos, claro);
+            let Some(iced_core::image::Handle::Rgba {
+                id,
+                width,
+                height,
+                pixels,
+            }) = vistas.pop().flatten()
+            else {
+                panic!("el tema tiene una miniatura a partir de su PNG");
+            };
+            assert!(width < 640 && height < 400);
+            assert_eq!(
+                &pixels[4 * ((height / 2 * width + width / 2) as usize)..][..4],
+                &pixel
+            );
+            assert_eq!(pixels[3], 0, "la esquina de la miniatura es transparente");
+            assert_eq!(
+                vistas_de(fondos, claro)[0].as_ref().map(|v| v.id()),
+                Some(id)
+            );
+            std::fs::remove_file(ruta).expect("la imagen de prueba se puede retirar");
+        }
+    }
+
     /// El fondo que acompaña al acento sale el primero, y el gris no reordena.
     ///
     /// Se comprueba con los tonos, no con los nombres: si mañana entra un
@@ -1160,18 +1386,19 @@ mod tests {
             ordenar_por_afinidad(&mut orden, acento);
             let objetivo = tono_de_acento(acento).expect("estos cuatro tienen tono");
             let d = |f: &crate::fondos::Familia| {
-                crate::fondos::tono(f).map(|t| crate::fondos::distancia_de_tono(t, objetivo))
+                crate::fondos::tono(f)
+                    .map(|t| crate::fondos::distancia_de_tono(t, objetivo))
+                    .unwrap_or(f32::MAX)
             };
-            let primera = d(&orden[0]).expect("los fondos de BookOS traen SVG");
+            let primera = d(&orden[0]);
             for otra in &orden[1..] {
-                if let Some(x) = d(otra) {
-                    assert!(
-                        primera <= x,
-                        "con {acento:?} sale {} ({primera:.0}°) por delante de {} ({x:.0}°)",
-                        orden[0].nombre,
-                        otra.nombre
-                    );
-                }
+                let x = d(otra);
+                assert!(
+                    primera <= x,
+                    "con {acento:?} sale {} ({primera:.0}°) por delante de {} ({x:.0}°)",
+                    orden[0].nombre,
+                    otra.nombre
+                );
             }
         }
 
@@ -1187,6 +1414,19 @@ mod tests {
     #[test]
     fn la_rejilla_de_fondos_y_el_mas() {
         let mut a = Apariencia::new(ModoTema::Oscuro);
+        let mut disponibles = crate::fondos::instaladas_albera(a.fondos_claro);
+        if disponibles.is_empty() {
+            disponibles = crate::fondos::instaladas(a.fondos_claro);
+        }
+        let nombres: Vec<_> = disponibles.iter().map(|f| f.nombre.as_str()).collect();
+        let mut en_la_rejilla: Vec<_> = a.fondos.iter().map(|f| f.nombre.as_str()).collect();
+        en_la_rejilla.sort_unstable();
+        assert_eq!(en_la_rejilla, nombres);
+        assert_eq!(a.vistas.len(), a.fondos.len());
+        assert!(
+            a.vistas.iter().all(|v| v.is_some()),
+            "todas las miniaturas de la rejilla deberían haberse rasterizado"
+        );
         for i in 0..a.fondos.len() {
             let c = a.rect_fondo(i).center();
             let esperada = a.fondos[i].clone();
@@ -1291,6 +1531,123 @@ mod tests {
                 image::ExtendedColorType::Rgba8,
             )
             .expect("se escribe el PNG");
+        }
+    }
+
+    #[test]
+    fn el_boton_mas_muestra_personalizado_y_se_limpia_al_elegir_sistema() {
+        let mut pixeles = Vec::with_capacity(64 * 40 * 4);
+        for y in 0..40u32 {
+            for x in 0..64u32 {
+                pixeles.extend_from_slice(&[(180 + x / 2) as u8, (90 + y * 2) as u8, 40, 255]);
+            }
+        }
+        let actual = crate::fondos::VistaActual {
+            ruta: std::path::PathBuf::from("/tmp/mi-fondo-personalizado.png"),
+            revision: 99,
+            rgba: Some(crate::fondos::VistaRgba {
+                pixeles: std::sync::Arc::from(pixeles),
+                ancho: 64,
+                alto: 40,
+            }),
+        };
+        let mut a = Apariencia::con_actual(ModoTema::Oscuro, Some(&actual));
+        assert!(a.vista_personalizada.is_some());
+        assert_eq!(a.marca_fondo.actual(), Some(a.fondos.len()));
+
+        let mas = a.rect_fondo(a.fondos.len()).center();
+        assert_eq!(
+            a.pulsar(mas.x, mas.y),
+            Some(Accion::Lanzar("bookos-settings --page fondos".into()))
+        );
+        assert!(a.vista_personalizada.is_some());
+
+        if !a.fondos.is_empty() {
+            let sistema = a.rect_fondo(0).center();
+            assert!(matches!(
+                a.pulsar(sistema.x, sistema.y),
+                Some(Accion::Fondo { .. })
+            ));
+            assert!(a.vista_personalizada.is_none());
+            assert_eq!(a.marca_fondo.actual(), Some(0));
+        }
+    }
+
+    /// `BOOKOS_APARIENCIA_CUSTOM_PNG=/tmp/c.png` vuelca la tarjeta con fondo
+    /// personalizado en «+» y tras elegir uno del sistema.
+    #[test]
+    fn volcar_custom_png() {
+        let Ok(ruta) = std::env::var("BOOKOS_APARIENCIA_CUSTOM_PNG") else {
+            return;
+        };
+        let mut pixeles = Vec::with_capacity(160 * 100 * 4);
+        for y in 0..100u32 {
+            for x in 0..160u32 {
+                pixeles.extend_from_slice(&[
+                    (210 - y / 2) as u8,
+                    (95 + x / 2) as u8,
+                    (60 + y) as u8,
+                    255,
+                ]);
+            }
+        }
+        let actual = crate::fondos::VistaActual {
+            ruta: std::path::PathBuf::from("/tmp/mi-fondo-personalizado.png"),
+            revision: 101,
+            rgba: Some(crate::fondos::VistaRgba {
+                pixeles: std::sync::Arc::from(pixeles),
+                ancho: 160,
+                alto: 100,
+            }),
+        };
+        for (sufijo, tema_, modo) in [
+            ("oscuro", tema::Tema::Oscuro, ModoTema::Oscuro),
+            ("claro", tema::Tema::Claro, ModoTema::Claro),
+        ] {
+            tema::aplicar(tema_);
+            let mut shell = crate::Shell::con_config(
+                1646,
+                1.0,
+                crate::Config {
+                    tema: tema_,
+                    ..Default::default()
+                },
+            );
+            let tarjeta = Apariencia::con_actual(modo, Some(&actual));
+            let c0 = tarjeta.rect_fondo(0).center();
+            shell.abrir(super::super::Emergente::Apariencia(tarjeta));
+            let (w, h) = shell.emergente_buffer_size().expect("tiene superficie");
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            shell.draw_emergente(&mut buf);
+            for p in buf.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            image::save_buffer(
+                ruta.replace(".png", &format!("-{sufijo}-antes.png")),
+                &buf,
+                w,
+                h,
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("se escribe el PNG antes");
+
+            let mut tarjeta_despues = Apariencia::con_actual(modo, Some(&actual));
+            let _ = tarjeta_despues.pulsar(c0.x, c0.y);
+            tarjeta_despues.marca_fondo.terminar();
+            shell.abrir(super::super::Emergente::Apariencia(tarjeta_despues));
+            let mut despues = vec![0u8; (w * h * 4) as usize];
+            shell.draw_emergente(&mut despues);
+            for p in despues.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            image::save_buffer(
+                ruta.replace(".png", &format!("-{sufijo}-despues.png")),
+                &despues,
+                w,
+                h,
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("se escribe el PNG despues");
         }
     }
 }

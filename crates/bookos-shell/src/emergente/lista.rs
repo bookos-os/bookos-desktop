@@ -285,7 +285,7 @@ pub fn grupo<'a>(contenido: PanelElement<'a>) -> PanelElement<'a> {
         .width(Length::Fixed(ANCHO - MARGEN * 2.0))
         .padding(GRUPO)
         .style(|_| container::Style {
-            background: Some(tema::superficie_en_tarjeta().into()),
+            background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 ..Default::default()
@@ -338,9 +338,9 @@ pub fn fila<'a>(entrada: &'a Entrada, señalada: f32) -> PanelElement<'a> {
     } else {
         (tema::elevado(), tema::texto(), tema::texto2())
     };
-    // Opaco a propósito: un relleno translúcido en tiny-skia cuesta ~17× más
-    // y la fila se repinta en cada paso del hover.
-    let fondo = tema::mezclar(tema::superficie_en_tarjeta(), tema::elevado(), señalada);
+    let fondo = control::fondo_bloque(tema::mezclar(
+        tema::superficie_en_tarjeta(), tema::elevado(), señalada,
+    ));
     let mut textos = column![
         text(recortar(&entrada.nombre, ANCHO_NOMBRE, 14.0))
             .size(14.0)
@@ -530,5 +530,4 @@ mod tests {
             "lo que cabe no se toca"
         );
     }
-
 }

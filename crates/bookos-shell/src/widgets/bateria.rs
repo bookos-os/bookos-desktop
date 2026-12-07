@@ -655,7 +655,10 @@ impl Widget for Bateria {
     }
 
     fn accesible(&self) -> (&'static str, String) {
-        (crate::emergente::t("Batería", "Battery"), crate::widget::bateria_accesible(self.dato.as_ref()))
+        (
+            crate::emergente::t("Batería", "Battery"),
+            crate::widget::bateria_accesible(self.dato.as_ref()),
+        )
     }
 
     // 0.1.0
@@ -694,6 +697,10 @@ impl Widget for Bateria {
         self.revisar_ahorro_automatico(dato.as_ref());
         self.actualizar_icono();
         true
+    }
+
+    fn aplicar_tema(&mut self) {
+        self.actualizar_icono();
     }
 
     // 0.1.0
@@ -1032,6 +1039,20 @@ mod tests {
         assert_eq!(
             normalizar_perfil_adaptativo(Some("performance".into()), true).as_deref(),
             Some("performance")
+        );
+    }
+
+    #[test]
+    fn aplicar_tema_rehace_la_pildora_sin_refrescar() {
+        let mut w = Bateria::new();
+        let bat = bat(65, false, false);
+        w.dato = Some(bat);
+        w.icono_nombre = "65-#010203-#040506".into();
+        w.aplicar_tema();
+        assert!(w.icono.is_some());
+        assert_eq!(
+            w.icono_nombre,
+            format!("65-{}-{}", hex(w.relleno(&bat)), hex(TEXT()))
         );
     }
 }

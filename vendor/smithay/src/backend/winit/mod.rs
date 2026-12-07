@@ -496,6 +496,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
                     event: WinitMouseWheelEvent {
                         time: self.timestamp(),
                         delta,
+                        is_x11: self.inner.is_x11,
                     },
                 };
                 (self.callback)(WinitEvent::Input(event));

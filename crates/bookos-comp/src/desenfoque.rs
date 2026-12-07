@@ -1,30 +1,8 @@
 //! El fondo esmerilado que va detrás del panel, el dock y las emergentes.
 //!
-//! Es el primer efecto que se hace **en la GPU** y no rasterizando en CPU, y el
-//! motivo de que se haga aquí y no dentro del shell: para desenfocar hace falta
-//! lo que ya está pintado debajo, y eso solo existe en el framebuffer del
-//! compositor. El shell dibuja en su propio buffer y no ve el escritorio.
-//!
-//! ## Cómo se desenfoca sin una segunda pasada
-//!
-//! Lo caro de un desenfoque gaussiano son las muestras: un radio grande a
-//! resolución completa son cientos de lecturas por píxel. Aquí se usa el truco
-//! de siempre: se copia la franja del framebuffer a una textura, se generan sus
-//! **mipmaps** —que es un promediado por hardware, gratis—, se fija ese nivel
-//! como base de la textura y el shader toma nueve muestras sobre él. El
-//! resultado es un desenfoque amplio con el coste de nueve lecturas sobre una
-//! textura ocho veces más pequeña.
-//!
-//! El precio es que la copia obliga a repintar la franja siempre que cambie
-//! algo debajo, y eso lo sabe el llamante, no este módulo: aquí solo se dice
-//! que el elemento cambió cuando se le avisa.
-//!
-//! ## Por qué la textura vive en el compositor y no en el elemento
-//!
-//! Los elementos de render se construyen y se tiran en **cada frame**. Una
-//! textura de la anchura de la pantalla creada y destruida sesenta veces por
-//! segundo es una asignación de GPU por frame; guardándola fuera se crea una
-//! vez y se reutiliza mientras la franja no cambie de tamaño.
+//! La fuente es el wallpaper reducido en CPU, no una captura del framebuffer.
+//! Las texturas y el programa sobreviven a los elementos de cada fotograma:
+//! cambiar una ventana no obliga a preparar otra vez el esmerilado.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -41,7 +19,7 @@ use smithay::utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Transfo
 ///
 /// GLSL ES **1.00**, que es lo que compila Smithay: nada de `textureLod` ni de
 /// `textureSize`, que son de la 3.00. El nivel reducido no se pide desde aquí
-/// sino con `GL_TEXTURE_BASE_LEVEL` al preparar la textura; ver [`NIVEL`].
+/// sino subiendo una textura ya reducida; ver [`NIVEL`].
 ///
 /// La línea `//_DEFINES_` es obligatoria y va con el guion bajo del final:
 /// Smithay la sustituye por sus `#define` antes de compilar, y sin ella —o con
@@ -62,6 +40,11 @@ uniform vec2 paso;
 // fondo borroso: sin bajar el brillo, el texto blanco del panel no se lee
 // encima de una ventana clara.
 uniform float tinte;
+uniform float adaptacion;
+uniform float tema_claro;
+uniform float tonal;
+uniform float escala_contorno;
+uniform float intensidad_contorno;
 // Radio de las esquinas y tamaño de la zona, ambos en píxeles físicos. Sin
 // esto el cristal sale rectangular y asoma por las esquinas del dock, que son
 // redondeadas: se veía un rectángulo oscuro alrededor.
@@ -85,11 +68,14 @@ float dist_caja(vec2 p, vec2 medio, float r) {
 void main() {
     // Si hay redondeo, descartar las esquinas antes de muestrear la textura
     // ahorra lecturas y mezcla en los píxeles completamente transparentes.
-    // Sin redondeo (panel, launchpad), `dentro` es 1 exacto sin calcular SDF.
+    // Sin redondeo, `dentro` es 1: solo el prototipo de contorno necesita SDF.
     float dentro = 1.0;
+    vec2 p = (v_coords - uv0) / uv_tam * tamano - tamano * 0.5;
+    float d = 0.0;
+    if (radio > 0.0 || escala_contorno > 0.0) {
+        d = dist_caja(p, tamano * 0.5, radio);
+    }
     if (radio > 0.0) {
-        vec2 p = (v_coords - uv0) / uv_tam * tamano;
-        float d = dist_caja(p - tamano * 0.5, tamano * 0.5, radio);
         dentro = 1.0 - smoothstep(-1.0, 0.0, d);
         if (dentro <= 0.0) {
             discard;
@@ -106,7 +92,52 @@ void main() {
     c +=     texture2D(tex, v_coords + vec2(-medio.x, -medio.y));
     c *= 0.25;
 
-    gl_FragColor = vec4(c.rgb * tinte, 1.0) * alpha * dentro;
+    float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+    // Esta señal RGB sirve para graduar el acabado, no es luminancia WCAG.
+    // La compresión conserva su mezcla histórica en la zona [0,20; 0,80].
+    float extremo = 0.0;
+    // 1,5 y no 1,32: con 1,32 el fondo quedaba gris bajo el velo; el
+    // material de macOS satura bastante más lo de detrás.
+    float saturacion = 1.5;
+    if (tonal > 0.0) {
+        extremo = mix(smoothstep(0.80, 1.0, luma),
+                      1.0 - smoothstep(0.0, 0.20, luma), tema_claro);
+        float croma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        saturacion = mix(1.5, 1.0, smoothstep(0.65, 1.0, croma));
+    }
+    vec3 vivo = clamp(mix(vec3(luma), c.rgb, saturacion), 0.0, 1.0);
+    vec3 fondo = mix(vivo * tinte, vec3(tema_claro), adaptacion + 0.06 * extremo);
+
+    if (escala_contorno > 0.0) {
+        // La banda queda dentro del filo del shell (1 lógico), sin otro trazo
+        // sobre él ni píxeles fuera de la máscara. La normal analítica evita
+        // otras evaluaciones del SDF y no requiere derivadas de GLES.
+        vec2 q = abs(p) - tamano * 0.5 + radio;
+        vec2 exterior = max(q, 0.0);
+        vec2 normal;
+        if (length(exterior) > 0.0) {
+            normal = normalize(exterior) * sign(p);
+        } else {
+            normal = q.x > q.y ? vec2(sign(p.x), 0.0) : vec2(0.0, sign(p.y));
+        }
+        float profundidad = -d / escala_contorno;
+        float banda = smoothstep(1.0, 1.75, profundidad)
+                    * (1.0 - smoothstep(1.75, 4.0, profundidad));
+        float luz = dot(normal, vec2(-0.31622777, -0.94868330));
+        // En la esquina de referencia, 1× cambiaba 2 niveles RGB en oscuro
+        // y 1 en claro: el velo de las tarjetas atenúa aproximadamente un 76 %.
+        // Graduar solo la amplitud permite comparar sin ensanchar otro borde.
+        float realce = intensidad_contorno * mix(0.045, 0.035, tema_claro) * max(luz, 0.0) * banda;
+        float sombra = intensidad_contorno * mix(0.020, 0.030, tema_claro) * max(-luz, 0.0) * banda;
+        fondo = mix(fondo, vec3(1.0), realce) * (1.0 - sombra);
+    }
+    // Grano de ±½ nivel fijo a la pantalla: la textura a 1/16 hacía bandas en
+    // degradados lisos (cielos). Fijo y no por fotograma, para no obligar a
+    // repintar en reposo. Ruido de gradiente entrelazado: aguanta mediump,
+    // al contrario que el hash con sin().
+    float grano = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    fondo += (grano - 0.5) / 255.0;
+    gl_FragColor = vec4(fondo, 1.0) * alpha * dentro;
 }
 "#;
 
@@ -131,6 +162,12 @@ const NIVEL: i32 = 3;
 /// Separación de las muestras sobre ese nivel, en texels de ese nivel.
 const PASO: f32 = 1.5;
 
+/// Fuerza de desenfoque para superficies de cristal (panel, dock, tarjetas del
+/// sistema): por encima de 1,5 [`Cristal::textura_para`] selecciona `fondo_suave`
+/// (1/16 con dos pasadas gaussianas `[1, 2, 1] / 4`), más sedosa y con menos
+/// ancho de banda en GPU.
+pub const FUERZA_CRISTAL: f32 = 2.0;
+
 /// Multiplicador del color ya desenfocado.
 ///
 /// Por debajo de 1 oscurece. Hace falta algo, porque el texto blanco del panel
@@ -141,8 +178,17 @@ const TINTE: f32 = 0.85;
 
 /// El shader compilado y la textura donde se copia el fondo, que sobreviven
 /// entre frames.
+struct CristalSaliente {
+    textura: GlesTexture,
+    suave: Option<GlesTexture>,
+    tamano: (i32, i32),
+    encaje: bookos_shell::EncajeFondo,
+    inicio: std::time::Instant,
+}
+
 pub struct Cristal {
     programa: GlesTexProgram,
+    prototipos: Prototipos,
     /// El fondo del escritorio ya reducido a [`NIVEL`] (1/8 de lado), del que
     /// sale el desenfoque de dock y emergentes, junto al tamaño **original**
     /// del fondo: las cuentas de qué trozo queda detrás de cada zona se hacen
@@ -156,6 +202,84 @@ pub struct Cristal {
     /// pantalla completa como el launchpad (`fuerza > 1.5`): evita que separar
     /// las 4 muestras bilineales en el shader produzca doble imagen.
     fondo_suave: Option<GlesTexture>,
+    saliente: Option<CristalSaliente>,
+}
+
+/// Variantes internas leídas una vez: no hay sondeo ni cambios durante un gesto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Prototipos {
+    tonal: bool,
+    contorno: IntensidadContorno,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IntensidadContorno {
+    #[default]
+    Desactivado,
+    X1,
+    X2,
+    X3,
+    X4,
+}
+
+impl IntensidadContorno {
+    fn desde_valor(valor: Option<&str>) -> Self {
+        match valor {
+            Some("1") => Self::X1,
+            Some("2") => Self::X2,
+            Some("3") => Self::X3,
+            Some("4") => Self::X4,
+            _ => Self::Desactivado,
+        }
+    }
+
+    fn para_composicion(
+        modo: bookos_shell::tema::ComposicionCristal,
+        anterior: Option<&str>,
+    ) -> Self {
+        use bookos_shell::tema::ComposicionCristal;
+        match modo {
+            ComposicionCristal::A => Self::X3,
+            ComposicionCristal::B | ComposicionCristal::C => Self::Desactivado,
+            // Sin variable, el filo con luz a ×2: a ×1 cambiaba 1-2 niveles y
+            // no se distinguía; `BOOKOS_CRISTAL_CONTORNO=0` lo apaga.
+            ComposicionCristal::Original => Self::desde_valor(anterior.or(Some("2"))),
+        }
+    }
+
+    fn factor(self) -> f32 {
+        match self {
+            Self::Desactivado => 0.0,
+            Self::X1 => 1.0,
+            Self::X2 => 2.0,
+            Self::X3 => 3.0,
+            Self::X4 => 4.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PerfilCristal {
+    Superficie { escala: f32 },
+    Fondo,
+    Isla,
+}
+
+impl PerfilCristal {
+    fn parametros(self, prototipos: Prototipos, cristal: bool) -> (f32, f32) {
+        if !cristal || self == Self::Isla {
+            return (0.0, 0.0);
+        }
+        let escala = match self {
+            Self::Superficie { escala }
+                if prototipos.contorno != IntensidadContorno::Desactivado =>
+            {
+                escala
+            }
+            _ => 0.0,
+        };
+        (u8::from(prototipos.tonal) as f32, escala)
+    }
 }
 
 impl Cristal {
@@ -180,6 +304,26 @@ impl Cristal {
                     smithay::backend::renderer::gles::UniformType::_1f,
                 ),
                 smithay::backend::renderer::gles::UniformName::new(
+                    "adaptacion",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "tema_claro",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "tonal",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "escala_contorno",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
+                    "intensidad_contorno",
+                    smithay::backend::renderer::gles::UniformType::_1f,
+                ),
+                smithay::backend::renderer::gles::UniformName::new(
                     "radio",
                     smithay::backend::renderer::gles::UniformType::_1f,
                 ),
@@ -199,8 +343,18 @@ impl Cristal {
         ) {
             Ok(programa) => Some(Rc::new(RefCell::new(Self {
                 programa,
+                prototipos: Prototipos {
+                    // Por defecto: suaviza los extremos (blanco o negro puros
+                    // detrás). `BOOKOS_CRISTAL_TONAL=0` lo apaga para comparar.
+                    tonal: std::env::var("BOOKOS_CRISTAL_TONAL").as_deref() != Ok("0"),
+                    contorno: IntensidadContorno::para_composicion(
+                        bookos_shell::tema::composicion_cristal(),
+                        std::env::var("BOOKOS_CRISTAL_CONTORNO").ok().as_deref(),
+                    ),
+                },
                 fondo: None,
                 fondo_suave: None,
+                saliente: None,
             }))),
             Err(err) => {
                 tracing::warn!("sin desenfoque, el driver no compiló el shader: {err}");
@@ -209,8 +363,8 @@ impl Cristal {
         }
     }
 
-    /// Sube el fondo del escritorio con mipmaps. Se llama al cargarlo y cuando
-    /// cambia el fotograma de una animación.
+    /// Sube el fondo reducido, sin mipmaps, al cargarlo y cuando cambia
+    /// el fotograma de una animación.
     // 0.1.0
     // modified 0.1.1 -- reutiliza la textura si el tamaño no cambia y rechaza un fondo con menos píxeles de los que dice
     // modified 0.2.0 -- reduce el fondo en CPU antes de subirlo: −27 MB de GTT
@@ -252,6 +406,34 @@ impl Cristal {
         }
         self.fondo = crear_textura(renderer, reducido, tam_reducido).map(|t| (t, tam));
         self.fondo_suave = crear_textura(renderer, &suave, tam_suave);
+    }
+
+    pub fn iniciar_fundido(
+        &mut self,
+        encaje: bookos_shell::EncajeFondo,
+        inicio: std::time::Instant,
+    ) {
+        if let Some((textura, tamano)) = self.fondo.take() {
+            self.saliente = Some(CristalSaliente {
+                textura,
+                tamano,
+                encaje,
+                inicio,
+                suave: self.fondo_suave.take(),
+            });
+        }
+    }
+
+    pub fn actualizar_fundido(&mut self) -> bool {
+        let Some(saliente) = self.saliente.as_ref() else {
+            return false;
+        };
+        if saliente.inicio.elapsed() >= bookos_shell::tema::D_PAGINA
+            || bookos_shell::tema::efectos_reducidos()
+        {
+            self.saliente = None;
+        }
+        true
     }
 
     /// La textura del fondo adecuada para `fuerza` y el multiplicador efectivo
@@ -485,10 +667,11 @@ fn crear_textura(renderer: &mut GlesRenderer, rgba: &[u8], tam: (i32, i32)) -> O
 
 /// Un trozo de pantalla desenfocado, listo para meterse en la escena.
 ///
-/// Se coloca **justo debajo** del elemento que lo usa de fondo: se dibuja
-/// después de las ventanas —de ahí saca lo que desenfoca— y antes del panel.
+/// Se coloca justo debajo de su superficie y sustituye el contenido tapado
+/// por el wallpaper esmerilado, sin leer las ventanas.
 #[derive(Clone)]
 pub struct Desenfoque {
+    region_contextual: Option<Rectangle<i32, Physical>>,
     id: Id,
     commit: CommitCounter,
     /// La zona a esmerilar, en físicos y relativa a la salida.
@@ -507,17 +690,34 @@ pub struct Desenfoque {
     cristal: Rc<RefCell<Cristal>>,
     /// Multiplicador de [`PASO`] para esta zona.
     ///
-    /// El panel y el dock van a 1: son franjas estrechas sobre las que hay que
-    /// leer texto, y difuminar más los deja grises. El launchpad tapa la
-    /// pantalla entera y ahí el fondo tiene que desaparecer de verdad, no
-    /// quedarse a medio reconocer detrás de los iconos.
+    /// Es el paso efectivo devuelto por `textura_para`, no la fuerza solicitada:
+    /// las superficies y el launchpad comparten hoy la textura suave y paso 1.
     fuerza: f32,
     /// Opacidad del desenfoque (0..=1). 1,0 en reposo para aprovechar
     /// [`opaque_regions`]; menor durante el fundido del launchpad.
     alfa: f32,
+    anterior: Option<(GlesTexture, (i32, i32), crate::fondo::Encuadre)>,
+    avance: f32,
+    perfil: PerfilCristal,
 }
 
 impl Desenfoque {
+    pub(crate) fn usar_contextual(&mut self, textura: GlesTexture, region: Rectangle<i32, Physical>, commit: CommitCounter) {
+        self.region_contextual = Some(region);
+        self.textura = textura;
+        self.fondo_tam = (region.size.w, region.size.h);
+        self.fuerza = 1.0;
+        self.commit = commit;
+    }
+
+    pub(crate) fn admite_contextual(&self) -> bool {
+        self.anterior.is_none() && self.es_superficie()
+    }
+
+    pub(crate) fn es_superficie(&self) -> bool {
+        matches!(self.perfil, PerfilCristal::Superficie { .. })
+    }
+
     // Un argumento por campo: una estructura intermedia solo repetiría esta
     // misma lista.
     #[allow(clippy::too_many_arguments)]
@@ -535,8 +735,10 @@ impl Desenfoque {
         cristal: Rc<RefCell<Cristal>>,
         fuerza: f32,
         alfa: f32,
+        perfil: PerfilCristal,
     ) -> Self {
         Self {
+            region_contextual: None,
             id,
             commit,
             rect,
@@ -548,7 +750,37 @@ impl Desenfoque {
             cristal,
             fuerza,
             alfa,
+            anterior: None,
+            avance: 1.0,
+            perfil,
         }
+    }
+
+    pub fn con_fundido(mut self, fuerza: f32) -> Self {
+        {
+            let cristal = self.cristal.borrow();
+            if let Some(saliente) = cristal.saliente.as_ref() {
+                let textura = if fuerza > 1.5 {
+                    saliente.suave.as_ref().unwrap_or(&saliente.textura)
+                } else {
+                    &saliente.textura
+                };
+                self.anterior = Some((
+                    textura.clone(),
+                    saliente.tamano,
+                    crate::fondo::Encuadre::calcular(
+                        saliente.encaje,
+                        saliente.tamano,
+                        self.pantalla,
+                    ),
+                ));
+                self.avance = bookos_shell::tema::C_ENTRADA.eval(bookos_shell::tema::fraccion(
+                    saliente.inicio.elapsed(),
+                    bookos_shell::tema::D_PAGINA,
+                ));
+            }
+        }
+        self
     }
 }
 
@@ -571,6 +803,10 @@ impl Element for Desenfoque {
     // 0.1.0
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.rect
+    }
+
+    fn alpha(&self) -> f32 {
+        self.alfa
     }
 
     // 0.1.0
@@ -638,9 +874,26 @@ impl RenderElement<GlesRenderer> for Desenfoque {
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
+        if let Some((textura, tamano, encuadre)) = &self.anterior {
+            // Solo se duplican referencias a texturas durante los 280 ms del fundido.
+            let anterior = Self {
+                textura: textura.clone(),
+                fondo_tam: *tamano,
+                encuadre: *encuadre,
+                anterior: None,
+                avance: 1.0,
+                alfa: self.alfa * (1.0 - self.avance)
+                    / (1.0 - self.alfa * self.avance).max(f32::EPSILON),
+                ..self.clone()
+            };
+            anterior.draw(frame, _src, dst, damage, _opaque_regions)?;
+        }
         let cristal = self.cristal.clone();
         let cristal = cristal.borrow();
         let tam = (dst.size.w.max(1), dst.size.h.max(1));
+        let (tonal, escala_contorno) = self
+            .perfil
+            .parametros(cristal.prototipos, bookos_shell::tema::cristal());
 
         // El trozo del fondo que queda justo detrás de esta zona, según cómo
         // esté encajado en la pantalla.
@@ -652,10 +905,12 @@ impl RenderElement<GlesRenderer> for Desenfoque {
             w: tam.0 as f64 / ancho_pantalla,
             h: tam.1 as f64 / alto_pantalla,
         });
-        let src: Rectangle<f64, BufferCoords> = Rectangle::new(
+        let src: Rectangle<f64, BufferCoords> = if let Some(region) = self.region_contextual {
+            Rectangle::new(((self.rect.loc.x - region.loc.x) as f64, (self.rect.loc.y - region.loc.y) as f64).into(), (tam.0 as f64, tam.1 as f64).into())
+        } else { Rectangle::new(
             (detras.x * ancho_fondo, detras.y * alto_fondo).into(),
             (detras.w * ancho_fondo, detras.h * alto_fondo).into(),
-        );
+        ) };
 
         // La textura está reducida: `src` va en píxeles del fondo original y
         // Smithay lo quiere en los de la textura.
@@ -674,7 +929,7 @@ impl RenderElement<GlesRenderer> for Desenfoque {
             damage,
             &[],
             Transform::Normal,
-            self.alfa.clamp(0.0, 1.0),
+            (self.alfa * self.avance).clamp(0.0, 1.0),
             Some(cristal.programa()),
             &[
                 // De texels de la textura reducida (1/8 o 1/16) a coordenadas
@@ -686,8 +941,34 @@ impl RenderElement<GlesRenderer> for Desenfoque {
                         PASO * self.fuerza / reducida.h.max(1) as f32,
                     ),
                 ),
-                Uniform::new("tinte", TINTE),
+                Uniform::new(
+                    "tinte",
+                    if bookos_shell::tema::es_claro() {
+                        1.0
+                    } else {
+                        TINTE
+                    },
+                ),
+                Uniform::new(
+                    "tema_claro",
+                    if bookos_shell::tema::es_claro() {
+                        1.0f32
+                    } else {
+                        0.0
+                    },
+                ),
+                Uniform::new("tonal", tonal),
+                Uniform::new("escala_contorno", escala_contorno),
+                Uniform::new("intensidad_contorno", cristal.prototipos.contorno.factor()),
                 Uniform::new("radio", self.radio),
+                Uniform::new(
+                    "adaptacion",
+                    if bookos_shell::tema::cristal() {
+                        bookos_shell::tema::adaptacion_cristal()
+                    } else {
+                        0.0f32
+                    },
+                ),
                 Uniform::new("tamano", (tam.0 as f32, tam.1 as f32)),
                 Uniform::new(
                     "uv0",
@@ -711,6 +992,72 @@ impl RenderElement<GlesRenderer> for Desenfoque {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composicion_no_acumula_el_contorno_gpu_con_el_borde_integrado() {
+        use bookos_shell::tema::ComposicionCristal;
+        for modo in [ComposicionCristal::B, ComposicionCristal::C] {
+            assert_eq!(
+                IntensidadContorno::para_composicion(modo, Some("4")),
+                IntensidadContorno::Desactivado
+            );
+        }
+        assert_eq!(
+            IntensidadContorno::para_composicion(ComposicionCristal::A, Some("4")),
+            IntensidadContorno::X3
+        );
+        assert_eq!(
+            IntensidadContorno::para_composicion(ComposicionCristal::Original, Some("4")),
+            IntensidadContorno::X4
+        );
+    }
+
+    #[test]
+    fn contorno_admite_cuatro_intensidades_y_conserva_la_activacion_anterior() {
+        for (valor, factor) in [("0", 0.0), ("1", 1.0), ("2", 2.0), ("3", 3.0), ("4", 4.0)] {
+            assert_eq!(
+                IntensidadContorno::desde_valor(Some(valor)).factor(),
+                factor
+            );
+        }
+        for valor in [None, Some(""), Some("5"), Some("-1"), Some("2.5")] {
+            assert_eq!(
+                IntensidadContorno::desde_valor(valor),
+                IntensidadContorno::Desactivado
+            );
+        }
+    }
+
+    #[test]
+    fn prototipos_independientes_respetan_opaco_isla_y_fondo() {
+        for tonal in [false, true] {
+            for contorno in [
+                IntensidadContorno::Desactivado,
+                IntensidadContorno::X1,
+                IntensidadContorno::X2,
+                IntensidadContorno::X3,
+                IntensidadContorno::X4,
+            ] {
+                let prototipos = Prototipos { tonal, contorno };
+                let superficie = PerfilCristal::Superficie { escala: 1.75 };
+                let esperados = (
+                    u8::from(tonal) as f32,
+                    if contorno == IntensidadContorno::Desactivado {
+                        0.0
+                    } else {
+                        1.75
+                    },
+                );
+                assert_eq!(superficie.parametros(prototipos, true), esperados);
+                assert_eq!(superficie.parametros(prototipos, false), (0.0, 0.0));
+                assert_eq!(PerfilCristal::Isla.parametros(prototipos, true), (0.0, 0.0));
+                assert_eq!(
+                    PerfilCristal::Fondo.parametros(prototipos, true),
+                    (esperados.0, 0.0)
+                );
+            }
+        }
+    }
 
     // añadido en la 0.2.0
     #[test]

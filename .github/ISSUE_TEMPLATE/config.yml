@@ -1,0 +1,11 @@
+# Sin issues en blanco: las dos plantillas piden lo que hace falta para
+# reproducir un fallo, y un issue sin backend ni registro suele acabar en una
+# ronda de preguntas antes de poder mirarlo.
+blank_issues_enabled: false
+contact_links:
+  - name: Vulnerabilidad de seguridad
+    url: https://github.com/bookos-os/bookos-desktop/blob/master/SECURITY.md
+    about: Avísanos en privado. Un issue público queda a la vista antes de que exista el arreglo.
+  - name: Instalación, ISO o paquetes RPM
+    url: https://github.com/bookos-os/BookOS-ISO/issues
+    about: Las imágenes de instalación y los paquetes se mantienen en otro repositorio.

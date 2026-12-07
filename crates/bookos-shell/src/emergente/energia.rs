@@ -642,7 +642,7 @@ impl Energia {
                 .center_y(Length::Fixed(18.0))
                 .padding([0, 8])
                 .style(|_theme: &iced_widget::Theme| container::Style {
-                    background: Some(tema::superficie_en_tarjeta().into()),
+                    background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
                     border: Border {
                         radius: tema::R_CHIP.into(),
                         ..Default::default()
@@ -770,6 +770,7 @@ impl Energia {
         let ancho = (INTERIOR - PAD_CAPSULA * 2.0) / n as f32;
         let alto_pulgar = CAPSULA - PAD_CAPSULA * 2.0;
         let posicion = self.pulgar.valor();
+        let fondo_pista = control::fondo_bloque(tema::superficie_en_tarjeta());
         // Cuánto tapa la píldora a cada etiqueta: 1 debajo, 0 a un hueco.
         // Sin perfil activo no hay píldora, y `pulgar` vale 0 por defecto.
         let pesos: Vec<f32> = (0..n)
@@ -781,8 +782,8 @@ impl Energia {
         let pista = container(Space::new())
             .width(Length::Fixed(INTERIOR))
             .height(Length::Fixed(CAPSULA))
-            .style(|_| container::Style {
-                background: Some(tema::superficie_en_tarjeta().into()),
+            .style(move |_| container::Style {
+                background: Some(fondo_pista.into()),
                 border: Border {
                     radius: (CAPSULA / 2.0).into(),
                     ..Default::default()
@@ -794,14 +795,7 @@ impl Energia {
             let pulgar = container(Space::new())
                 .width(Length::Fixed(ancho))
                 .height(Length::Fixed(alto_pulgar))
-                .style(move |_| container::Style {
-                    background: Some(tema::texto().into()),
-                    border: Border {
-                        radius: (alto_pulgar / 2.0).into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
+                .style(move |_| control::pulgar_segmentado(fondo_pista, alto_pulgar / 2.0, None));
             capas = capas.push(
                 container(pulgar)
                     .padding(
@@ -813,7 +807,11 @@ impl Energia {
                     .height(Length::Fixed(CAPSULA)),
             );
         }
-        let tinta_elegido = tema::tinta_sobre(tema::texto());
+        let tinta_elegido = if tema::cristal() {
+            tema::texto()
+        } else {
+            tema::tinta_sobre(tema::texto())
+        };
         let mut etiquetas = row![];
         for (i, perfil) in self.perfiles.iter().enumerate() {
             let elegido = pesos[i];
@@ -854,7 +852,6 @@ impl Energia {
             capas,
             Space::new().height(Length::Fixed(SOBRE_DESCRIPCION)),
             container(text(detalle).size(12.0).color(tema::texto2()))
-                .padding([0, 4])
                 .height(Length::Fixed(DESCRIPCION))
                 .center_y(Length::Fixed(DESCRIPCION)),
         ]
@@ -875,7 +872,6 @@ impl Energia {
         .width(Length::Fixed(INTERIOR))
         .height(Length::Fixed(PIE))
         .center_y(Length::Fixed(PIE))
-        .padding([0, 4])
         .into()
     }
 
@@ -892,7 +888,6 @@ impl Energia {
                             .font(peso(Weight::Medium))
                             .color(tema::texto2()),
                     )
-                    .padding([0, 4])
                     .height(Length::Fixed(SECCION))
                     .center_y(Length::Fixed(SECCION)),
                 )

@@ -34,6 +34,7 @@ fi
 export XDG_CURRENT_DESKTOP=BookOS
 export XDG_SESSION_DESKTOP=BookOS
 export XDG_SESSION_TYPE=wayland
+unset PAM_KWALLET5_LOGIN PAM_KWALLET_LOGIN
 
 # Qt y GTK a Wayland nativo. Sin esto, las aplicaciones Qt entran por XWayland
 # aunque haya un compositor Wayland delante, y se ven borrosas a escala
@@ -139,9 +140,11 @@ lanzar_autostart() {
             case "$vistos" in *" $nombre "*) continue ;; esac
             vistos="$vistos$nombre "
             # BookOS integra su propio agente Polkit en bookos-comp; evitar que
-            # agentes externos (KDE/GNOME/LXQt/MATE/XFCE) compitan por la sesión.
+            # agentes externos (KDE/GNOME/LXQt/MATE/XFCE) compitan por la sesión,
+            # así como utilidades ajenas de KDE sin OnlyShowIn=KDE (conservando
+            # kdeconnectd porque BookOS Link lo usa vía org.kde.kdeconnect).
             case "$nombre" in
-                *polkit*agent*.desktop|*policykit*agent*.desktop|*polkit-gnome*.desktop|xfce-polkit.desktop)
+                *polkit*agent*.desktop|*policykit*agent*.desktop|*polkit-gnome*.desktop|xfce-polkit.desktop|pam_kwallet_init.desktop|*kwallet*.desktop|org.kde.xwaylandvideobridge.desktop|org.kde.kunifiedpush-distributor.desktop)
                     continue
                     ;;
             esac
@@ -185,6 +188,18 @@ lanzar_autostart() {
 # autoarranque cuando su socket ya existe: sin WAYLAND_DISPLAY apuntando a él,
 # lo que se lance no tiene a qué conectarse.
 sesion_tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/bookos-session.XXXXXXXX") || exit 1
+mkdir -p "$sesion_tmp/xdg"
+cat >"$sesion_tmp/xdg/kwalletrc" <<'EOF'
+[Wallet]
+Enabled=false
+
+[KSecretD]
+Enabled=false
+
+[org.freedesktop.secrets]
+apiEnabled=false
+EOF
+export XDG_CONFIG_DIRS="$sesion_tmp/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
 export BOOKOS_SESSION_SOCKET_FILE="$sesion_tmp/socket"
 export BOOKOS_SESSION_LOCK_FILE="$sesion_tmp/unlocked"
 comp=""
@@ -199,7 +214,7 @@ trap finalizar TERM INT HUP
 # cuelgan de `graphical-session.target`. Sin esto quedarían corriendo contra un
 # compositor que ya no está, y la siguiente sesión encontraría un portal con el
 # entorno de la anterior.
-trap 'systemctl --user stop bookos-session.target >/dev/null 2>&1 || true; rm -f "$BOOKOS_SESSION_SOCKET_FILE" "$BOOKOS_SESSION_LOCK_FILE"; rmdir "$sesion_tmp" 2>/dev/null || true; [ -w /dev/tty1 ] && printf '\''\033[?25l\033[30;40m\033[3J\033[2J\033[H'\'' > /dev/tty1 2>/dev/null || true' EXIT
+trap 'systemctl --user stop bookos-session.target >/dev/null 2>&1 || true; rm -rf "$sesion_tmp/xdg"; rm -f "$BOOKOS_SESSION_SOCKET_FILE" "$BOOKOS_SESSION_LOCK_FILE"; rmdir "$sesion_tmp" 2>/dev/null || true; [ -w /dev/tty1 ] && printf '\''\033[?25l\033[30;40m\033[3J\033[2J\033[H'\'' > /dev/tty1 2>/dev/null || true' EXIT
 while true; do
     # Un reinicio desde la recuperación ha sido solicitado explícitamente.
     printf unlocked >"$BOOKOS_SESSION_LOCK_FILE"
@@ -233,12 +248,12 @@ while true; do
         if command -v dbus-update-activation-environment >/dev/null 2>&1; then
             dbus-update-activation-environment --systemd \
                 WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP \
-                XDG_SESSION_TYPE QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT SAL_USE_VCLPLUGIN \
+                XDG_SESSION_TYPE XDG_CONFIG_DIRS QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT SAL_USE_VCLPLUGIN \
                 XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || true
         else
             systemctl --user import-environment \
                 WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP \
-                XDG_SESSION_TYPE QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT SAL_USE_VCLPLUGIN \
+                XDG_SESSION_TYPE XDG_CONFIG_DIRS QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT SAL_USE_VCLPLUGIN \
                 XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || true
         fi
         # Y ahora sí se declara la sesión gráfica, **después** de meter el

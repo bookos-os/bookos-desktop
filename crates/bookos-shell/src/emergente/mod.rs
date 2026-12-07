@@ -19,19 +19,23 @@
 //! lógicos. El compositor la traduce a la pantalla; el shell no sabe dónde
 //! empieza la pantalla ni cuánto mide, solo su relación con quien lo abrió.
 
-mod acerca;
 mod acceso;
+mod acerca;
 mod apagar;
 mod apariencia;
+pub(crate) use apariencia::precalentar_fondos;
 mod atajos;
 mod bluetooth;
 mod brillo;
 mod buds;
 mod buscador;
+mod memoria_buscador;
 mod calendario;
 mod centro;
+mod color_carpeta;
 mod compartir;
 pub(crate) mod control;
+pub mod dialogo;
 mod elegir_app;
 mod emojis;
 mod energia;
@@ -43,8 +47,8 @@ mod menu_dock;
 mod notificaciones;
 mod polkit;
 mod portapapeles;
-mod color_carpeta;
-pub mod dialogo;
+mod privacidad;
+pub use privacidad::UsoPrivacidad;
 mod proyeccion;
 mod red;
 mod respuesta;
@@ -109,14 +113,18 @@ pub enum Tecla {
 }
 
 pub use acceso::{OpcionAcceso, PeticionAcceso};
-pub use compartir::Pantalla as PantallaCompartible;
+pub use compartir::{
+    FuenteCompartir, Pantalla as PantallaCompartible, Ventana as VentanaCompartible,
+};
 pub use elegir_app::PeticionElegirApp;
+pub use escritorios::RADIO_MINIATURA as RADIO_MINIATURA_ESCRITORIO;
+pub use menu_dock::{
+    Entrada as EntradaMenu, Fila as FilaMenu, Marca as MarcaMenu, Rapida as RapidaMenu,
+};
 pub use polkit::{Identidad as IdentidadPolkit, Peticion as PeticionPolkit};
 pub use portapapeles::{
     ContenidoPortapapeles, ElementoPortapapeles, MiniaturaPortapapeles, miniatura_de_imagen,
 };
-pub use escritorios::RADIO_MINIATURA as RADIO_MINIATURA_ESCRITORIO;
-pub use menu_dock::{Entrada as EntradaMenu, Fila as FilaMenu, Marca as MarcaMenu, Rapida as RapidaMenu};
 pub use proyeccion::Modo as ModoProyeccion;
 
 /// Recorta un texto al ancho que hay, con puntos suspensivos.
@@ -186,6 +194,7 @@ pub enum Emergente {
     Acceso(acceso::Acceso),
     ElegirApp(elegir_app::ElegirApp),
     Usuarios(usuarios::Usuarios),
+    Privacidad(privacidad::Privacidad),
 }
 
 /// Un control de la tarjeta para el lector de pantalla, en coordenadas de la
@@ -238,6 +247,7 @@ impl Emergente {
             Self::Acceso(_) => t("Permiso", "Permission"),
             Self::ElegirApp(_) => t("Abrir con", "Open with"),
             Self::Usuarios(_) => t("Cambiar de usuario", "Fast User Switching"),
+            Self::Privacidad(_) => t("Privacidad", "Privacy"),
         }
     }
 
@@ -256,6 +266,8 @@ impl Emergente {
             Self::Acceso(a) => a.accesible(),
             Self::ElegirApp(e) => e.accesible(),
             Self::Usuarios(u) => u.accesible(),
+            Self::Compartir(c) => c.accesible(),
+            Self::Privacidad(p) => p.accesible(),
             _ => Vec::new(),
         }
     }
@@ -411,8 +423,22 @@ impl Emergente {
 
     /// El permiso de compartir pantalla que pide el portal de escritorio.
     // 0.1.0
-    pub fn compartir(sesion: u32, app: String, pantallas: Vec<compartir::Pantalla>) -> Self {
-        Self::Compartir(compartir::Compartir::new(sesion, app, pantallas))
+    pub fn compartir(
+        sesion: u32,
+        app: String,
+        pantallas: Vec<compartir::Pantalla>,
+        ventanas: Vec<compartir::Ventana>,
+        permitir_pantallas: bool,
+        permitir_ventanas: bool,
+    ) -> Self {
+        Self::Compartir(compartir::Compartir::new(
+            sesion,
+            app,
+            pantallas,
+            ventanas,
+            permitir_pantallas,
+            permitir_ventanas,
+        ))
     }
 
     /// El diálogo de autenticación de Polkit.
@@ -433,6 +459,11 @@ impl Emergente {
     /// Tarjeta de cambio rápido de usuario del panel.
     pub fn usuarios() -> Self {
         Self::Usuarios(usuarios::Usuarios::new())
+    }
+
+    /// Tarjeta de privacidad del panel.
+    pub fn privacidad() -> Self {
+        Self::Privacidad(privacidad::Privacidad::new())
     }
 
     /// Nombre para las trazas.
@@ -474,6 +505,7 @@ impl Emergente {
             Self::Acceso(_) => "acceso",
             Self::ElegirApp(_) => "elegir-app",
             Self::Usuarios(_) => "usuarios",
+            Self::Privacidad(_) => "privacidad",
         }
     }
 
@@ -510,6 +542,7 @@ impl Emergente {
             Self::Acceso(a) => a.size(),
             Self::ElegirApp(e) => e.size(),
             Self::Usuarios(u) => u.size(),
+            Self::Privacidad(p) => p.size(),
         }
     }
 
@@ -571,6 +604,7 @@ impl Emergente {
             Self::Acceso(a) => a.ancla(),
             Self::ElegirApp(e) => e.ancla(),
             Self::Usuarios(u) => u.ancla(),
+            Self::Privacidad(p) => p.ancla(),
         }
     }
 
@@ -602,6 +636,8 @@ impl Emergente {
             Self::Polkit(p) => p.recargar_iconos(),
             Self::Acceso(a) => a.recargar_iconos(),
             Self::ElegirApp(e) => e.recargar_iconos(),
+            Self::Compartir(c) => c.recargar_iconos(),
+            Self::Privacidad(p) => p.recargar_iconos(),
             _ => {}
         }
     }
@@ -642,6 +678,7 @@ impl Emergente {
             Self::Acceso(a) => a.animando(),
             Self::ElegirApp(e) => e.animando(),
             Self::Usuarios(u) => u.animando(),
+            Self::Privacidad(p) => p.animando(),
             Self::Brillo(b) => b.animando(),
         }
     }
@@ -694,8 +731,7 @@ impl Emergente {
             // lo de debajo la convertiría en un diálogo.
             Self::Buscador(b) => Some(b.velo()),
             Self::Respuesta(r) => Some(r.velo()),
-            // Sin velo: el diálogo va sobre el escritorio con su sombra, y
-            // BookOS no usa superficies translúcidas.
+            // La ficha es informativa y no necesita oscurecer el escritorio.
             Self::Acerca(_) => None,
             Self::Atajos(a) => Some(a.velo()),
             // Es un diálogo: hay que contestarle antes de seguir, y el velo es
@@ -712,14 +748,45 @@ impl Emergente {
         }
     }
 
-    /// ¿Lleva cristal esmerilado debajo de su propia superficie?
-    ///
-    /// Ninguna tarjeta opaca lo necesita. Ponerlo bajo el buscador dejaba
-    /// asomar el color del fondo en el píxel antialiasado de sus esquinas, como
-    /// un segundo borde que cambiaba con el wallpaper.
-    // 0.1.0
     pub fn usa_cristal(&self) -> bool {
-        false
+        crate::tema::cristal() && self.formas_cristal()[0].is_some()
+    }
+
+    /// El compositor necesita el contorno de la tarjeta, sin la sombra ni
+    /// el espacio entre un menú y su submenú.
+    pub(crate) fn formas_cristal(&self) -> [Option<crate::tema::FormaCristal>; 2] {
+        use crate::tema::{FormaCristal, R_DIALOGO, R_POPOVER, R_TARJETA};
+        let (margen, radio) = match self {
+            Self::Launchpad(_) | Self::Escritorios(_) => return [None; 2],
+            Self::MenuDock(m) => return m.formas_cristal(),
+            Self::Apagar(_) => (0.0, apagar::R_DIALOGO_CIRCULAR),
+            Self::Atajos(_) => (0.0, R_TARJETA),
+            Self::Compartir(_) => (compartir::MARGEN_SOMBRA, R_TARJETA),
+            Self::Proyeccion(_) => (proyeccion::MARGEN_SOMBRA, R_TARJETA),
+            Self::ColorCarpeta(_)
+            | Self::Dialogo(_)
+            | Self::Polkit(_)
+            | Self::Acceso(_)
+            | Self::ElegirApp(_) => (color_carpeta::SOMBRA, R_DIALOGO),
+            Self::Acerca(_) | Self::Respuesta(_) | Self::Buscador(_) => (0.0, R_DIALOGO),
+            Self::Menu(_)
+            | Self::Apariencia(_)
+            | Self::Calendario(_)
+            | Self::Sonido(_)
+            | Self::Brillo(_)
+            | Self::Energia(_)
+            | Self::Centro(_)
+            | Self::Notificaciones(_)
+            | Self::Red(_)
+            | Self::Bluetooth(_)
+            | Self::Emojis(_)
+            | Self::Portapapeles(_)
+            | Self::Usuarios(_)
+            | Self::Privacidad(_) => (0.0, R_POPOVER),
+        };
+        let (ancho, alto) = self.size();
+        let alto = self.alto_visible().unwrap_or(alto);
+        [Some(FormaCristal::con_margen((ancho, alto), margen, radio)), None]
     }
 
     /// El realce de lo señalado: rectángulo **relativo a la emergente** y si
@@ -765,6 +832,7 @@ impl Emergente {
             Self::Acceso(a) => a.view(),
             Self::ElegirApp(e) => e.view(),
             Self::Usuarios(u) => u.view(),
+            Self::Privacidad(p) => p.view(),
         }
     }
 
@@ -812,6 +880,7 @@ impl Emergente {
             Self::Acceso(a) => a.puntero(punto),
             Self::ElegirApp(e) => e.puntero(punto),
             Self::Usuarios(u) => u.puntero(punto),
+            Self::Privacidad(p) => p.puntero(punto),
         }
     }
 
@@ -849,6 +918,7 @@ impl Emergente {
             Self::Acceso(a) => a.pulsar(x, y),
             Self::ElegirApp(e) => e.pulsar(x, y),
             Self::Usuarios(u) => u.pulsar(x, y),
+            Self::Privacidad(p) => p.pulsar(x, y),
         }
     }
 
@@ -857,8 +927,13 @@ impl Emergente {
     // 0.1.0
     // modified 0.1.1 -- selector de emojis
     pub fn desplazar(&mut self, dx: f32, dy: f32) -> bool {
+        self.desplazar_con_origen(dx, dy, false)
+    }
+
+    pub(crate) fn desplazar_con_origen(&mut self, dx: f32, dy: f32, dedos: bool) -> bool {
         match self {
-            Self::Launchpad(l) => l.desplazar(dx, dy),
+            Self::Launchpad(l) => l.desplazar_con_origen(dx, dy, dedos),
+            _ if dx == 0.0 && dy == 0.0 => false,
             Self::Emojis(e) => e.desplazar(dy),
             Self::Portapapeles(p) => p.desplazar(dy),
             Self::Sonido(s) => s.desplazar(dx, dy),
@@ -869,6 +944,8 @@ impl Emergente {
             Self::Notificaciones(n) => n.desplazar(dy),
             Self::ElegirApp(e) => e.desplazar(dy),
             Self::Usuarios(u) => u.desplazar(dy),
+            Self::Privacidad(p) => p.desplazar(dy),
+            Self::Compartir(c) => c.desplazar(dy),
             // El menú y el calendario caben enteros; no hay nada que desplazar.
             _ => false,
         }
@@ -963,6 +1040,7 @@ impl Emergente {
             Self::Acceso(a) => a.tecla(tecla),
             Self::ElegirApp(e) => e.tecla(tecla),
             Self::Usuarios(u) => u.tecla(tecla),
+            Self::Privacidad(p) => p.tecla(tecla),
         }
     }
 

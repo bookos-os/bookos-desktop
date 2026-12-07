@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use iced_core::alignment::{Horizontal, Vertical};
 use iced_core::font::Weight;
-use iced_core::{Border, Color, Length, Point, Rectangle, Shadow, Vector};
+use iced_core::{Border, Color, Length, Point, Rectangle};
 use iced_widget::{Space, column, container, row, text};
 
 use crate::Accion;
@@ -217,7 +217,7 @@ fn tinta_secundaria_sobre(tinta: Color, fondo: Color) -> Color {
 }
 
 fn placa() -> Color {
-    tema::superficie_en_tarjeta()
+    control::fondo_bloque(tema::superficie_en_tarjeta())
 }
 
 /// El disco apagado dentro de una píldora: un paso más claro que la placa.
@@ -564,8 +564,9 @@ impl Centro {
                     None => (None, None),
                 }
             };
-            changed |=
-                fuentes_cambiaron || self.sonando != sonando_nuevo || self.caratula != nueva_caratula;
+            changed |= fuentes_cambiaron
+                || self.sonando != sonando_nuevo
+                || self.caratula != nueva_caratula;
             self.fuente_bus = sonando_nuevo.as_ref().map(|s| s.bus.clone());
             self.sonando = sonando_nuevo;
             self.caratula = nueva_caratula;
@@ -1169,7 +1170,8 @@ impl Centro {
                     && let Some(destino) = s.posicion
                 {
                     let seg = destino_seg.unwrap_or(destino as f64);
-                    self.reloj_avance = Some((s.bus.clone(), s.titulo.clone(), seg, Instant::now()));
+                    self.reloj_avance =
+                        Some((s.bus.clone(), s.titulo.clone(), seg, Instant::now()));
                     // Al soltar y no en cada paso: el reproductor del móvil
                     // tarda en contestar y saltaría a saltos.
                     let leida = Sonando::leer()
@@ -1265,7 +1267,8 @@ impl Centro {
             return false;
         }
         let actual = self.indice_fuente();
-        let destino = (actual as isize + delta).clamp(0, (self.fuentes.len() - 1) as isize) as usize;
+        let destino =
+            (actual as isize + delta).clamp(0, (self.fuentes.len() - 1) as isize) as usize;
         if destino == actual {
             return false;
         }
@@ -1425,8 +1428,8 @@ impl Centro {
                 let total = n as f32 * paso;
                 let y0 = (g.alto - total) / 2.0;
                 if y >= y0 - 8.0 && y <= y0 + total + 8.0 {
-                    let destino = (((y - y0) / paso).floor() as isize).clamp(0, (n - 1) as isize)
-                        as usize;
+                    let destino =
+                        (((y - y0) / paso).floor() as isize).clamp(0, (n - 1) as isize) as usize;
                     let actual = self.indice_fuente();
                     if destino != actual {
                         let sentido = if destino > actual { 1.0 } else { -1.0 };
@@ -1631,8 +1634,12 @@ impl Centro {
             sonando.reproduciendo = !sonando.reproduciendo;
             self.alternado = Some((sonando.reproduciendo, std::time::Instant::now()));
             if let Some(pos) = pos_antes {
-                self.reloj_avance =
-                    Some((sonando.bus.clone(), sonando.titulo.clone(), pos, Instant::now()));
+                self.reloj_avance = Some((
+                    sonando.bus.clone(),
+                    sonando.titulo.clone(),
+                    pos,
+                    Instant::now(),
+                ));
             }
         }
     }
@@ -2043,7 +2050,7 @@ impl Centro {
     fn musica(&self) -> PanelElement<'_> {
         let r = rect_celda(Celda::Musica);
         let ancho = r.width - MUSICA_RELLENO * 2.0;
-        let fondo = fondo_musica(self.tinte);
+        let fondo = control::fondo_bloque(fondo_musica(self.tinte));
         let tinta = tema::tinta_sobre(fondo);
         let tinta2 = tinta_secundaria_sobre(tinta, fondo);
         let caratula: PanelElement<'_> = match &self.caratula {
@@ -2158,7 +2165,11 @@ impl Centro {
                 .center_y(Length::Fixed(DESL_FILA))
                 .into()
         };
-        let color = if apagado { tema::texto2() } else { tema::acento() };
+        let color = if apagado {
+            tema::texto2()
+        } else {
+            tema::acento()
+        };
         let pista = control::barra(
             r.width,
             grueso,
@@ -2206,11 +2217,9 @@ impl Centro {
         .into()
     }
 
-    /// Los colores de lo que suena en grande, todos opacos (BookOS no usa
-    /// superficies translúcidas, y en tiny-skia un relleno con alfa cuesta
-    /// ~17× uno opaco). El fondo es un degradado del color de la carátula
-    /// mezclado con casi negro o con blanco: mezclarlo con el gris de la
-    /// tarjeta daba marrones barro.
+    /// Los colores del reproductor salen de la carátula mezclada con casi
+    /// negro o blanco. El fondo recibe el material al pintarse, así los
+    /// controles conservan su contraste sobre el degradado.
     // añadido en la 0.2.2
     fn paleta_grande(&self) -> Paleta {
         let claro = tema::es_claro();
@@ -2257,7 +2266,11 @@ impl Centro {
             abajo,
             medio,
             tinta,
-            tinta2: tema::mezclar(tinta, medio, 0.4),
+            tinta2: if tema::cristal() {
+                tema::texto2()
+            } else {
+                tema::mezclar(tinta, medio, 0.4)
+            },
             realce,
             pista: tema::mezclar(medio, tinta, 0.18),
             placa: if claro {
@@ -2724,13 +2737,16 @@ impl Centro {
             .push(Space::new().height(Length::Fixed(g.mandos - ocupado)))
             .push(mandos);
 
-        // La tarjeta: degradado opaco de arriba abajo, con el borde de 1 px
-        // que el HIG pide a un popover. Sin él, en claro y sin carátula el
-        // degradado es blanco sobre blanco y no se veía dónde acababa.
-        // modificado en la 0.2.3 -- con borde
-        let degradado = iced_core::gradient::Linear::new(iced_core::Radians(std::f32::consts::PI))
-            .add_stop(0.0, p.arriba)
-            .add_stop(1.0, p.abajo);
+        // A escala 2, mezclar el degradado translúcido en CPU llevaba el
+        // repintado a 16,6 ms. El fondo sólido de color conserva el tinte.
+        let fondo = if tema::cristal() {
+            tema::material_fondo(p.medio).into()
+        } else {
+            iced_core::gradient::Linear::new(iced_core::Radians(std::f32::consts::PI))
+                .add_stop(0.0, p.arriba)
+                .add_stop(1.0, p.abajo)
+                .into()
+        };
         let tarjeta = container(cuerpo)
             .padding(MARGEN)
             .width(Length::Fixed(ANCHO))
@@ -2769,11 +2785,11 @@ impl Centro {
             .width(Length::Fixed(ANCHO))
             .height(Length::Fixed(g.alto))
             .style(move |_: &iced_widget::Theme| container::Style {
-                background: Some(degradado.into()),
+                background: Some(fondo),
                 border: Border {
                     radius: tema::R_POPOVER.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })
@@ -2832,12 +2848,13 @@ impl Centro {
             background: Some(menu.into()),
             border: Border {
                 radius: tema::R_POPOVER.into(),
-                ..Default::default()
+                width: if tema::cristal() { 1.0 } else { 0.0 },
+                color: tema::cristal_borde(),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 22.0,
+            shadow: if tema::cristal() {
+                Default::default()
+            } else {
+                tema::sombra_popover()
             },
             ..Default::default()
         });
@@ -3431,8 +3448,7 @@ mod tests {
         let entregar = |c: &mut Centro, suena: bool| {
             let mut s = sonando_flac();
             s.reproduciendo = suena;
-            *c.lectura.lock().expect("sin hilos en el test") =
-                Some(Lectura::nueva(vec![s], None));
+            *c.lectura.lock().expect("sin hilos en el test") = Some(Lectura::nueva(vec![s], None));
             c.refrescar();
             c.sonando.as_ref().expect("hay música").reproduciendo
         };
@@ -3782,7 +3798,10 @@ mod tests {
             Some(s2.bus.as_str())
         );
         // Y la flecha arriba vuelve a la primera fuente.
-        assert!(matches!(c.tecla(crate::TeclaPulsada::Arriba), Tecla::Consumida));
+        assert!(matches!(
+            c.tecla(crate::TeclaPulsada::Arriba),
+            Tecla::Consumida
+        ));
         assert_eq!(
             c.sonando.as_ref().map(|s| s.bus.as_str()),
             Some(s1.bus.as_str())
@@ -3823,7 +3842,10 @@ mod tests {
         let play_y = g.mandos + GRANDE_REPRODUCIR / 2.0;
         assert_eq!(c.zona_en(play_x, play_y), None);
         c.pulsar(play_x, play_y);
-        assert!(c.apretada.is_none(), "con menu_salida abierto no se hunde nada de debajo");
+        assert!(
+            c.apretada.is_none(),
+            "con menu_salida abierto no se hunde nada de debajo"
+        );
         assert!(!c.menu_salida, "pulsar fuera del menú de salidas lo cierra");
     }
 }

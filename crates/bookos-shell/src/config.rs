@@ -18,7 +18,7 @@
 //! bloqueo_energia = si
 //! bloqueo_reloj_y = 0.08
 //! bloqueo_acceso_y = 0.36
-//! bloqueo_medios_y = 0.68
+//! bloqueo_medios_y = 0.38
 //! bloqueo_reloj_tamano = 120
 //! bloqueo_avatar_tamano = 112
 //! bloqueo_reloj_fuente = moderna
@@ -99,6 +99,19 @@ pub enum Efectos {
     #[default]
     Completos,
     Reducidos,
+}
+
+/// De qué están hechos el panel superior y el dock: color opaco teñido del
+/// acento o cristal, el fondo de pantalla desenfocado bajo un velo sin teñir.
+/// El cristal no lleva acento porque ya lo colorea el fondo, y el acento
+/// automático sale de ese mismo fondo: sumados quedaba cargado.
+// añadido en la 0.2.4
+// modificado en la 0.2.4 -- cubre también el panel superior
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Superficies {
+    #[default]
+    Opaco,
+    Cristal,
 }
 
 /// Tamaño del panel de arriba. Tres y no un deslizador como el del dock: el
@@ -453,6 +466,11 @@ pub struct Config {
     /// El color de acento, de la tabla cerrada de [`crate::tema::Acento`].
     /// Efectos visuales: completos o reducidos. Ver [`Efectos`].
     pub efectos: Efectos,
+    /// Opaco o cristal. Ver [`Superficies`].
+    // añadido en la 0.2.4
+    pub superficies: Superficies,
+    /// Transparencia del cristal. 50 conserva el material de las configuraciones anteriores.
+    pub cristal_transparencia: u8,
     /// Paleta con bordes y separadores reforzados para mejorar la lectura.
     pub alto_contraste: bool,
     /// Si la píldora de la batería lleva el número dentro.
@@ -541,17 +559,56 @@ pub struct Bloqueo {
     pub nombre: bool,
     /// El botón de apagado de la esquina. Sin él, apagar pide desbloquear antes.
     pub energia: bool,
+    pub reloj_x: f32,
     pub reloj_y: f32,
     pub acceso_y: f32,
+    pub avatar_x: f32,
+    pub nombre_x: f32,
+    pub campo_x: f32,
+    pub medios_x: f32,
+    pub avatar_dy: f32,
+    pub nombre_dy: f32,
+    pub campo_dy: f32,
+
     pub medios_y: f32,
     pub reloj_tamano: f32,
     pub avatar_tamano: f32,
     /// La familia de la hora y de la fecha.
     pub reloj_fuente: FuenteReloj,
+    pub reloj_formato: FormatoReloj,
+    pub reloj_diseno: DisenoReloj,
     /// El grosor de la hora, de 100 a 900 en pasos de 100: los nueve que
     /// distingue iced (`Weight::Thin`…`Black`). La fecha no lo sigue: va en
     /// Medium, como en macOS, para que una hora Thin no la vuelva ilegible.
     pub reloj_grosor: u16,
+    // añadido en la 0.2.4
+    pub reloj_color: ColorReloj,
+}
+
+/// De qué color va la hora del bloqueo. La fecha sigue en blanco tenue: el
+/// tono es para la cifra grande, que es lo que se reconoce de lejos.
+// añadido en la 0.2.4
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorReloj {
+    #[default]
+    Blanco,
+    /// Un azul claro sacado del acento, el «contenedor del acento» del HIG.
+    Tono,
+}
+impl ColorReloj {
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Blanco => "blanco",
+            Self::Tono => "tono",
+        }
+    }
+    pub fn desde_nombre(nombre: &str) -> Option<Self> {
+        match nombre {
+            "blanco" => Some(Self::Blanco),
+            "tono" => Some(Self::Tono),
+            _ => None,
+        }
+    }
 }
 
 /// Los estilos de reloj que se ofrecen, como los de la pantalla de bloqueo de
@@ -636,8 +693,59 @@ impl EstiloSalvapantallas {
     }
 }
 
-/// `Family::Name` pide un `&'static str`. Todas son variables con eje `wght`
-/// completo, y cosmic-text aplica el grosor pedido a ese eje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormatoReloj {
+    #[default]
+    Horas24,
+    Horas12,
+}
+impl FormatoReloj {
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Horas24 => "24h",
+            Self::Horas12 => "12h",
+        }
+    }
+    pub fn desde_nombre(nombre: &str) -> Option<Self> {
+        match nombre {
+            "24h" => Some(Self::Horas24),
+            "12h" => Some(Self::Horas12),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisenoReloj {
+    #[default]
+    Linea,
+    Apilado,
+    Texto,
+    Digital,
+    Compacto,
+}
+impl DisenoReloj {
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Linea => "linea",
+            Self::Apilado => "apilado",
+            Self::Texto => "texto",
+            Self::Digital => "digital",
+            Self::Compacto => "compacto",
+        }
+    }
+    pub fn desde_nombre(nombre: &str) -> Option<Self> {
+        match nombre {
+            "linea" => Some(Self::Linea),
+            "apilado" => Some(Self::Apilado),
+            "texto" => Some(Self::Texto),
+            "digital" => Some(Self::Digital),
+            "compacto" => Some(Self::Compacto),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FuenteReloj {
     /// Noto Sans: la única que la ISO instala seguro (google-noto-sans-fonts),
@@ -649,16 +757,28 @@ pub enum FuenteReloj {
     Clasica,
     Display,
     Mono,
+    Elegante,
+    Geometrica,
+    Humanista,
+    Terminal,
+    Estrecha,
+    Tecnica,
 }
 
 impl FuenteReloj {
-    pub const TODAS: [Self; 6] = [
+    pub const TODAS: [Self; 12] = [
         Self::Moderna,
         Self::Neutra,
         Self::Redondeada,
         Self::Clasica,
         Self::Display,
         Self::Mono,
+        Self::Elegante,
+        Self::Geometrica,
+        Self::Humanista,
+        Self::Terminal,
+        Self::Estrecha,
+        Self::Tecnica,
     ];
 
     /// Cómo se escribe en `panel.conf` y en `GetConfig`.
@@ -671,6 +791,12 @@ impl FuenteReloj {
             Self::Clasica => "clasica",
             Self::Display => "display",
             Self::Mono => "mono",
+            Self::Elegante => "elegante",
+            Self::Geometrica => "geometrica",
+            Self::Humanista => "humanista",
+            Self::Terminal => "terminal",
+            Self::Estrecha => "estrecha",
+            Self::Tecnica => "tecnica",
         }
     }
 
@@ -691,6 +817,12 @@ impl FuenteReloj {
             Self::Clasica => "Noto Serif",
             Self::Display => "Red Hat Display",
             Self::Mono => "Noto Sans Mono",
+            Self::Elegante => "Bitstream Charter",
+            Self::Geometrica => "Comfortaa",
+            Self::Humanista => "Cantarell",
+            Self::Terminal => "Adwaita Mono",
+            Self::Estrecha => "Nimbus Sans Narrow",
+            Self::Tecnica => "Hack",
         }
     }
 }
@@ -704,15 +836,28 @@ impl Default for Bloqueo {
             medios: true,
             nombre: true,
             energia: true,
-            // La referencia: reloj en el primer tercio, identidad en el centro
-            // y la tarjeta de lo que suena por debajo del acceso.
+            // modificado en la 0.2.4 -- la referencia: lo que se lee (reloj,
+            // música, avisos) en una columna a la izquierda y lo que se hace
+            // (desbloquear) en el centro.
+            reloj_x: 0.05,
             reloj_y: 0.08,
-            acceso_y: 0.36,
-            medios_y: 0.68,
+            acceso_y: 0.70,
+            avatar_x: 0.5,
+            nombre_x: 0.5,
+            campo_x: 0.5,
+            medios_x: 0.05,
+            avatar_dy: 0.0,
+            nombre_dy: 0.0,
+            campo_dy: 0.0,
+
+            medios_y: 0.38,
             reloj_tamano: 144.0,
-            avatar_tamano: 132.0,
+            avatar_tamano: 64.0,
             reloj_fuente: FuenteReloj::Moderna,
+            reloj_formato: FormatoReloj::Horas24,
+            reloj_diseno: DisenoReloj::Linea,
             reloj_grosor: 400,
+            reloj_color: ColorReloj::Blanco,
         }
     }
 }
@@ -904,6 +1049,8 @@ impl Default for Config {
             tema_claro_desde: (7, 0),
             tema_oscuro_desde: (20, 0),
             efectos: Efectos::default(),
+            superficies: Superficies::default(),
+            cristal_transparencia: crate::tema::TRANSPARENCIA_CRISTAL_PREDETERMINADA,
             alto_contraste: false,
             bateria_porcentaje: true,
             bateria_tiempo: true,
@@ -1057,7 +1204,9 @@ impl Config {
                 }
                 "tamano_iconos_escritorio" => match crate::escritorio::Tamano::de_clave(valor) {
                     Some(t) => config.tamano_iconos = t,
-                    None => tracing::warn!(?ruta, linea = n + 1, valor, "tamaño de iconos no válido"),
+                    None => {
+                        tracing::warn!(?ruta, linea = n + 1, valor, "tamaño de iconos no válido")
+                    }
                 },
                 "temporizador_siempre_visible" => {
                     if let Some(v) = booleano(valor, ruta, n + 1) {
@@ -1084,10 +1233,36 @@ impl Config {
                         config.bloqueo.medios = v;
                     }
                 }
+                "bloqueo_reloj_x" => {
+                    if let Some(v) = decimal(valor, 0.0..=1.0, ruta, n + 1) {
+                        config.bloqueo.reloj_x = v as f32;
+                    }
+                }
                 "bloqueo_reloj_y" => {
                     if let Some(v) = decimal(valor, 0.02..=0.40, ruta, n + 1) {
                         config.bloqueo.reloj_y = v as f32;
                     }
+                }
+                "bloqueo_avatar_x" => {
+                    if let Some(v) = decimal(valor, 0.0..=1.0, ruta, n + 1) { config.bloqueo.avatar_x = v as f32; }
+                }
+                "bloqueo_nombre_x" => {
+                    if let Some(v) = decimal(valor, 0.0..=1.0, ruta, n + 1) { config.bloqueo.nombre_x = v as f32; }
+                }
+                "bloqueo_campo_x" => {
+                    if let Some(v) = decimal(valor, 0.0..=1.0, ruta, n + 1) { config.bloqueo.campo_x = v as f32; }
+                }
+                "bloqueo_medios_x" => {
+                    if let Some(v) = decimal(valor, 0.0..=1.0, ruta, n + 1) { config.bloqueo.medios_x = v as f32; }
+                }
+                "bloqueo_avatar_dy" => {
+                    if let Some(v) = decimal(valor, -0.8..=0.8, ruta, n + 1) { config.bloqueo.avatar_dy = v as f32; }
+                }
+                "bloqueo_nombre_dy" => {
+                    if let Some(v) = decimal(valor, -0.8..=0.8, ruta, n + 1) { config.bloqueo.nombre_dy = v as f32; }
+                }
+                "bloqueo_campo_dy" => {
+                    if let Some(v) = decimal(valor, -0.8..=0.8, ruta, n + 1) { config.bloqueo.campo_dy = v as f32; }
                 }
                 "bloqueo_acceso_y" => {
                     if let Some(v) = decimal(valor, 0.18..=0.72, ruta, n + 1) {
@@ -1095,7 +1270,7 @@ impl Config {
                     }
                 }
                 "bloqueo_medios_y" => {
-                    if let Some(v) = decimal(valor, 0.42..=0.88, ruta, n + 1) {
+                    if let Some(v) = decimal(valor, 0.10..=0.88, ruta, n + 1) {
                         config.bloqueo.medios_y = v as f32;
                     }
                 }
@@ -1115,6 +1290,18 @@ impl Config {
                         valor = valor.trim(),
                         "«salvapantallas_estilo» debe ser estela o rebote"
                     ),
+                },
+                "bloqueo_reloj_formato" => match FormatoReloj::desde_nombre(valor.trim()) {
+                    Some(v) => config.bloqueo.reloj_formato = v,
+                    None => tracing::warn!("«bloqueo_reloj_formato» debe ser 12h o 24h"),
+                },
+                "bloqueo_reloj_color" => match ColorReloj::desde_nombre(valor.trim()) {
+                    Some(v) => config.bloqueo.reloj_color = v,
+                    None => tracing::warn!("«bloqueo_reloj_color» debe ser blanco o tono"),
+                },
+                "bloqueo_reloj_diseno" => match DisenoReloj::desde_nombre(valor.trim()) {
+                    Some(v) => config.bloqueo.reloj_diseno = v,
+                    None => tracing::warn!("«bloqueo_reloj_diseno» debe ser linea, apilado, texto, digital o compacto"),
                 },
                 "bloqueo_reloj_fuente" => match FuenteReloj::desde_nombre(valor.trim()) {
                     Some(f) => config.bloqueo.reloj_fuente = f,
@@ -1227,7 +1414,10 @@ impl Config {
                     }
                 }
                 clave if clave.starts_with("concentracion_") => {
-                    let modo = clave.trim_start_matches("concentracion_").trim().to_lowercase();
+                    let modo = clave
+                        .trim_start_matches("concentracion_")
+                        .trim()
+                        .to_lowercase();
                     if !modo.is_empty() {
                         let apps: Vec<String> = valor
                             .split(',')
@@ -1242,6 +1432,15 @@ impl Config {
                     "completos" => config.efectos = Efectos::Completos,
                     "reducidos" => config.efectos = Efectos::Reducidos,
                     otro => tracing::warn!(otro, "«efectos» solo entiende completos o reducidos"),
+                },
+                "superficies" => match valor.trim().to_ascii_lowercase().as_str() {
+                    "opaco" | "opaque" => config.superficies = Superficies::Opaco,
+                    "cristal" | "frosted" => config.superficies = Superficies::Cristal,
+                    otro => tracing::warn!(otro, "«superficies» solo entiende opaco o cristal"),
+                },
+                "cristal_transparencia" => match valor.trim().parse::<u8>() {
+                    Ok(v @ 0..=100) => config.cristal_transparencia = v,
+                    _ => tracing::warn!("«cristal_transparencia» debe estar entre 0 y 100"),
                 },
                 "alto_contraste" => {
                     if let Some(v) = booleano(valor, ruta, n + 1) {
@@ -2200,6 +2399,13 @@ mod tests {
     /// Escribir la coma decimal es lo natural en castellano y no debería
     /// costar una velocidad ignorada; ya se aceptaba en `escala`.
     #[test]
+    fn las_piezas_del_bloqueo_guardan_posiciones_independientes() {
+        let c = parsear("bloqueo_avatar_x = 0.2\nbloqueo_nombre_x = 0.3\nbloqueo_campo_x = 0.7\nbloqueo_medios_x = 0.8\nbloqueo_avatar_dy = -0.1\nbloqueo_nombre_dy = 0.05\nbloqueo_campo_dy = 0.1");
+        assert_eq!((c.bloqueo.avatar_x, c.bloqueo.nombre_x, c.bloqueo.campo_x, c.bloqueo.medios_x), (0.2, 0.3, 0.7, 0.8));
+        assert_eq!((c.bloqueo.avatar_dy, c.bloqueo.nombre_dy, c.bloqueo.campo_dy), (-0.1, 0.05, 0.1));
+    }
+
+    #[test]
     fn la_coma_decimal_vale() {
         let c = parsear("velocidad_touchpad = 0,5");
         assert_eq!(c.entrada.velocidad_touchpad, 0.5);
@@ -2231,6 +2437,7 @@ mod tests {
             "bloqueo_animaciones = no\n\
              bloqueo_fecha = no\n\
              bloqueo_medios = sí\n\
+             bloqueo_reloj_x = 0.25\n\
              bloqueo_reloj_y = 0.12\n\
              bloqueo_acceso_y = 0.42\n\
              bloqueo_medios_y = 0.73\n\
@@ -2240,18 +2447,24 @@ mod tests {
         assert!(!c.bloqueo.animaciones);
         assert!(!c.bloqueo.fecha);
         assert!(c.bloqueo.medios);
+        assert_eq!(c.bloqueo.reloj_x, 0.25);
         assert_eq!(c.bloqueo.reloj_y, 0.12);
+        assert_eq!(parsear("bloqueo_reloj_x = 2").bloqueo.reloj_x, Bloqueo::default().reloj_x);
         assert_eq!(c.bloqueo.acceso_y, 0.42);
         assert_eq!(c.bloqueo.medios_y, 0.73);
         assert_eq!(c.bloqueo.reloj_tamano, 168.0);
         assert_eq!(c.bloqueo.avatar_tamano, 150.0);
 
         // Una posición fuera de pantalla no pisa el valor utilizable de serie.
-        assert_eq!(parsear("bloqueo_acceso_y = 4").bloqueo.acceso_y, 0.36);
+        assert_eq!(parsear("bloqueo_acceso_y = 4").bloqueo.acceso_y, Bloqueo::default().acceso_y);
     }
 
     #[test]
     fn el_estilo_del_reloj_solo_acepta_la_lista_y_grosores_de_cien_en_cien() {
+        let estilos = parsear("bloqueo_reloj_formato = 12h\nbloqueo_reloj_diseno = apilado\n");
+        assert_eq!(estilos.bloqueo.reloj_formato, FormatoReloj::Horas12);
+        assert_eq!(estilos.bloqueo.reloj_diseno, DisenoReloj::Apilado);
+        assert_eq!(parsear("bloqueo_reloj_diseno = otro").bloqueo.reloj_diseno, DisenoReloj::Linea);
         let c = parsear("bloqueo_reloj_fuente = clasica\nbloqueo_reloj_grosor = 700\n");
         assert_eq!(c.bloqueo.reloj_fuente, FuenteReloj::Clasica);
         assert_eq!(c.bloqueo.reloj_grosor, 700);
@@ -2460,5 +2673,45 @@ mod tests {
         let centro = parsear("centro = privacidad\nderecha = escritorios, reloj\n");
         assert_eq!(centro.centro.as_deref(), Some("privacidad"));
         assert_eq!(centro.derecha, ["escritorios", "reloj"]);
+    }
+
+    #[test]
+    fn transparencia_del_cristal_acepta_solo_porcentajes() {
+        assert_eq!(parsear("").cristal_transparencia, 50);
+        for valor in [0, 68, 100] {
+            assert_eq!(
+                parsear(&format!("cristal_transparencia = {valor}")).cristal_transparencia,
+                valor
+            );
+        }
+        for valor in ["-1", "101", "1.5"] {
+            assert_eq!(
+                parsear(&format!("cristal_transparencia = {valor}")).cristal_transparencia,
+                50
+            );
+        }
+    }
+
+    #[test]
+    fn superficies_acepta_cristal_frosted_y_opaco() {
+        assert_eq!(parsear("").superficies, Superficies::Opaco);
+        assert_eq!(parsear("superficies = opaco").superficies, Superficies::Opaco);
+        assert_eq!(parsear("superficies = opaque").superficies, Superficies::Opaco);
+        assert_eq!(
+            parsear("superficies = cristal").superficies,
+            Superficies::Cristal
+        );
+        assert_eq!(
+            parsear("superficies = frosted").superficies,
+            Superficies::Cristal
+        );
+        assert_eq!(
+            parsear("superficies = Cristal").superficies,
+            Superficies::Cristal
+        );
+        assert_eq!(
+            parsear("superficies = inventado").superficies,
+            Superficies::Opaco
+        );
     }
 }

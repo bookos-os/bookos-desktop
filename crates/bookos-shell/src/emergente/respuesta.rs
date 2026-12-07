@@ -153,11 +153,11 @@ impl Respuesta {
             .width(Length::Fixed(ANCHO))
             .height(Length::Fixed(CABECERA + CAMPO + PIE))
             .style(|_theme| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })

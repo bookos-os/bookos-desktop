@@ -742,11 +742,11 @@ impl ColorCarpeta {
             .width(ANCHO)
             .height(self.alto())
             .style(|_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             });

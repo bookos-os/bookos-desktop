@@ -39,16 +39,16 @@ def lectura(
 
 
 class TestControlTermico(unittest.TestCase):
-    def test_entra_en_quiet_con_ac_y_low_power_en_bateria(self):
+    def test_entra_en_low_power_con_balance_power_en_ac_y_power_en_bateria(self):
         ctrl = bt.ControlTermico()
         # No entra antes de cumplir ENTRAR_S (15 s)
         for t in (0.0, 3.0, 6.0, 9.0, 12.0):
             self.assertIsNone(ctrl.evaluar(lectura(ac=True), t))
             self.assertFalse(ctrl.sosteniendo)
 
-        # A los 15 s entra en quiet + balance_power con AC
+        # A los 15 s entra en low-power + balance_power con AC
         accion = ctrl.evaluar(lectura(ac=True), 15.0)
-        self.assertEqual(accion, bt.ActivarSilencio("quiet", "balance_power"))
+        self.assertEqual(accion, bt.ActivarSilencio("low-power", "balance_power"))
         self.assertTrue(ctrl.sosteniendo)
 
         # Desenchufar mientras sostiene cambia a low-power + power sin soltar hold
@@ -56,15 +56,15 @@ class TestControlTermico(unittest.TestCase):
         self.assertEqual(ajuste, bt.AjustarSilencio("low-power", "power"))
         self.assertTrue(ctrl.sosteniendo)
 
-        # Volver a enchufar restaura quiet + balance_power
+        # Volver a enchufar restaura low-power + balance_power
         ajuste_ac = ctrl.evaluar(lectura(ac=True, perfil_ppd="power-saver"), 21.0)
-        self.assertEqual(ajuste_ac, bt.AjustarSilencio("quiet", "balance_power"))
+        self.assertEqual(ajuste_ac, bt.AjustarSilencio("low-power", "balance_power"))
 
-    def test_en_bateria_o_sin_quiet_elige_low_power(self):
+    def test_sin_low_power_recurre_a_quiet(self):
         ctrl = bt.ControlTermico()
-        self.assertIsNone(ctrl.evaluar(lectura(ac=True, choices=("low-power", "balanced")), 0.0))
-        accion = ctrl.evaluar(lectura(ac=True, choices=("low-power", "balanced")), 15.0)
-        self.assertEqual(accion, bt.ActivarSilencio("low-power", "power"))
+        self.assertIsNone(ctrl.evaluar(lectura(ac=True, choices=("quiet", "balanced")), 0.0))
+        accion = ctrl.evaluar(lectura(ac=True, choices=("quiet", "balanced")), 15.0)
+        self.assertEqual(accion, bt.ActivarSilencio("quiet", "balance_power"))
 
     def test_ignora_picos_breves_debajo_de_salida(self):
         ctrl = bt.ControlTermico()

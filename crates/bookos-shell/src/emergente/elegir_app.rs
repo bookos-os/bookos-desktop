@@ -142,8 +142,7 @@ fn construir_recomendadas(opciones: &[String], ultima: Option<&str>) -> Vec<Entr
 
 impl ElegirApp {
     pub fn new(peticion: PeticionElegirApp) -> Self {
-        let recomendadas =
-            construir_recomendadas(&peticion.opciones, peticion.ultima.as_deref());
+        let recomendadas = construir_recomendadas(&peticion.opciones, peticion.ultima.as_deref());
         let catalogo = apps::catalogo_con_id()
             .into_iter()
             .map(|(desktop_id, app)| {
@@ -247,11 +246,7 @@ impl ElegirApp {
     }
 
     pub fn recargar_iconos(&mut self) {
-        for e in self
-            .recomendadas
-            .iter_mut()
-            .chain(self.catalogo.iter_mut())
-        {
+        for e in self.recomendadas.iter_mut().chain(self.catalogo.iter_mut()) {
             if !e.icono_nombre.is_empty() {
                 e.icono = icono::cargar(&e.icono_nombre);
             }
@@ -423,12 +418,7 @@ impl ElegirApp {
             rol: accesskit::Role::Button,
             nombre: t("Abrir", "Open").into(),
             valor: String::new(),
-            rect: (
-                SOMBRA + LATERAL + medio + HUECO_BOTON,
-                y_bot,
-                medio,
-                BOTON,
-            ),
+            rect: (SOMBRA + LATERAL + medio + HUECO_BOTON, y_bot, medio, BOTON),
             marcada: None,
             seleccionada: self.señalado == Some(Pieza::Abrir),
         });
@@ -466,10 +456,9 @@ impl ElegirApp {
                 let idx = self.primera + vis;
                 let id = self.filtradas().get(idx).map(|e| e.desktop_id.clone())?;
                 let ahora = Instant::now();
-                let doble = self
-                    .ultimo_clic
-                    .as_ref()
-                    .is_some_and(|(prev, t)| prev == &id && ahora.saturating_duration_since(*t) <= DOBLE_CLIC);
+                let doble = self.ultimo_clic.as_ref().is_some_and(|(prev, t)| {
+                    prev == &id && ahora.saturating_duration_since(*t) <= DOBLE_CLIC
+                });
                 self.elegida = Some(id.clone());
                 self.ultimo_clic = Some((id, ahora));
                 if doble { self.aceptar() } else { None }
@@ -869,11 +858,11 @@ impl ElegirApp {
             .width(ANCHO)
             .height(self.alto)
             .style(|_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             });
@@ -946,7 +935,10 @@ mod pruebas {
         let mut e = selector_prueba();
         let tam = e.size();
         for c in "gimp".chars() {
-            assert!(matches!(e.tecla(TeclaPulsada::Caracter(c)), Tecla::Consumida));
+            assert!(matches!(
+                e.tecla(TeclaPulsada::Caracter(c)),
+                Tecla::Consumida
+            ));
         }
         assert_eq!(e.size(), tam);
         assert_eq!(e.elegida.as_deref(), Some("org.gimp.GIMP"));

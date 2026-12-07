@@ -237,12 +237,153 @@ static ALTO_CONTRASTE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Devuelve si el valor **cambió**, que es lo que decide si hay que repintar.
 // 0.1.0
 pub fn aplicar_efectos_reducidos(reducidos: bool) -> bool {
-    REDUCIDOS.swap(reducidos, Ordering::Relaxed) != reducidos
+    #[cfg(test)]
+    return REDUCIDOS_PRUEBA.with(|r| r.replace(reducidos)) != reducidos;
+    #[cfg(not(test))]
+    return REDUCIDOS.swap(reducidos, Ordering::Relaxed) != reducidos;
 }
 
 // 0.1.0
 pub fn efectos_reducidos() -> bool {
-    REDUCIDOS.load(Ordering::Relaxed)
+    #[cfg(test)]
+    return REDUCIDOS_PRUEBA.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    return REDUCIDOS.load(Ordering::Relaxed);
+}
+
+// Los tests unitarios corren en paralelo y varios encienden y apagan esto: con
+// el global compartido, uno lo apagaba entre la línea que lo enciende y la que
+// lo comprueba en otro (fallaba `efectos_reducidos_apagan_ondas…` en cada
+// `cargo test`). Cada test corre en su hilo, así que por hilo basta.
+#[cfg(test)]
+thread_local! {
+    static REDUCIDOS_PRUEBA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static CRISTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComposicionCristal {
+    #[default]
+    Original,
+    A,
+    B,
+    C,
+}
+
+impl ComposicionCristal {
+    pub fn desde_valor(valor: Option<&str>) -> Self {
+        match valor {
+            Some("A") => Self::A,
+            Some("B") => Self::B,
+            Some("C") => Self::C,
+            _ => Self::Original,
+        }
+    }
+}
+
+pub fn composicion_cristal() -> ComposicionCristal {
+    static MODO: std::sync::OnceLock<ComposicionCristal> = std::sync::OnceLock::new();
+    *MODO.get_or_init(|| {
+        ComposicionCristal::desde_valor(std::env::var("BOOKOS_CRISTAL_COMPOSICION").ok().as_deref())
+    })
+}
+// El shell también se usa sin compositor (greeter y ejemplos). Solo el backend
+// GLES conoce la disponibilidad; no debe sobrescribir la elección persistida.
+static CRISTAL_DISPONIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn aplicar_disponibilidad_cristal(disponible: bool) -> bool {
+    CRISTAL_DISPONIBLE.swap(disponible, Ordering::Relaxed) != disponible
+}
+
+/// Elige el material del panel superior y del dock (`superficies` en
+/// `panel.conf`). Devuelve si cambió.
+// añadido en la 0.2.4
+// modificado en la 0.2.4 -- cubre también el panel superior
+pub fn aplicar_cristal(cristal: bool) -> bool {
+    CRISTAL.swap(cristal, Ordering::Relaxed) != cristal
+}
+
+pub const TRANSPARENCIA_CRISTAL_PREDETERMINADA: u8 = 50;
+static TRANSPARENCIA_CRISTAL: AtomicU8 = AtomicU8::new(TRANSPARENCIA_CRISTAL_PREDETERMINADA);
+
+pub fn aplicar_transparencia_cristal(valor: u8) -> bool {
+    let valor = valor.min(100);
+    TRANSPARENCIA_CRISTAL.swap(valor, Ordering::Relaxed) != valor
+}
+
+pub fn transparencia_cristal() -> u8 {
+    TRANSPARENCIA_CRISTAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn opacidad_cristal(normal: f32, minima: f32) -> f32 {
+    let transparencia = f32::from(transparencia_cristal()) / 50.0;
+    // Cada superficie tiene su propio límite de contraste. El punto medio
+    // mantiene el acabado que ya tenían las configuraciones existentes.
+    if transparencia <= 1.0 {
+        1.0 + (normal - 1.0) * transparencia
+    } else {
+        normal + (minima - normal) * (transparencia - 1.0)
+    }
+}
+
+/// Cuánto empuja el compositor el fondo desenfocado hacia el color del tema
+/// (negro en oscuro, blanco en claro) antes de poner el velo encima.
+///
+/// Hasta el 50 % se queda en 0,14, el acabado de siempre. Por encima crece
+/// (hasta 0,46 en claro y 0,34 en oscuro): es lo que deja adelgazar el velo al 100 % sin que el texto baje
+/// de 4,5:1, porque el contraste lo pone el material y no la app (HIG §6).
+/// Lo comparten el shader (`desenfoque.rs`) y `tests/cristal.rs`.
+pub fn adaptacion_cristal() -> f32 {
+    let t = f32::from(transparencia_cristal());
+    // En claro el peor fondo es negro y hay que empujar más para el mismo
+    // contraste: con 0,34 el velo claro no bajaba de 0,57 (calculado).
+    let maximo = if es_claro() { 0.46 } else { 0.34 };
+    0.14 + (maximo - 0.14) * ((t - 50.0) / 50.0).clamp(0.0, 1.0)
+}
+
+/// Opacidad del velo al 100 % de transparencia. Calculado con `texto2` a
+/// ≥ 4,6:1 sobre el peor fondo tras [`adaptacion_cristal`] (claro 0,46 → 0,46;
+/// oscuro 0,34 → 0,45), con un poco de margen. Antes eran 0,62-0,66.
+const MIN_FINO: f32 = 0.48;
+const MIN_NORMAL: f32 = 0.48;
+/// El grueso respalda texto largo sin bloque interior: algo más de velo.
+const MIN_GRUESO: f32 = 0.52;
+
+/// Los tres grosores del material cristal. Antes cada superficie llevaba su
+/// opacidad suelta (0,68, 0,72, 0,76, 0,78…) y el dock y las tarjetas se
+/// veían de materiales distintos sin motivo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grosor {
+    /// Panel superior: tira estrecha con poco texto, deja ver más fondo.
+    Fino,
+    /// Dock y superficies flotantes (conmutador, OSD, buscador).
+    Normal,
+    /// Menús y avisos, con texto largo sin bloque interior que lo respalde.
+    Grueso,
+}
+
+/// Opacidad del velo para un grosor, según la transparencia elegida. Los
+/// mínimos ([`MIN_FINO`]…) dependen de [`adaptacion_cristal`]: se mueven juntos.
+pub fn opacidad_material(grosor: Grosor) -> f32 {
+    let (normal, minima) = match grosor {
+        Grosor::Fino => (0.68, MIN_FINO),
+        Grosor::Normal => (0.72, MIN_NORMAL),
+        Grosor::Grueso => (0.80, MIN_GRUESO),
+    };
+    opacidad_cristal(normal, minima)
+}
+
+/// ¿Van el panel superior y el dock de cristal? Con efectos reducidos o alto
+/// contraste vuelve a opaco: sin desenfoque detrás, un velo translúcido dejaría
+/// leer las ventanas y perdería contraste.
+// añadido en la 0.2.4
+// modificado en la 0.2.4 -- también desactiva en alto contraste
+pub fn cristal() -> bool {
+    CRISTAL.load(Ordering::Relaxed)
+        && CRISTAL_DISPONIBLE.load(Ordering::Relaxed)
+        && !efectos_reducidos()
+        && !alto_contraste()
 }
 
 /// Activa la paleta de accesibilidad. Devuelve si el valor cambió para que el
@@ -324,7 +465,6 @@ fn token(nombre: &str, claro: Color, oscuro: Color) -> Color {
             }
         }
         "borde" => hexa(if es_claro() { 0x000000 } else { 0xffffff }, 0.55),
-        "panel" => hex(if es_claro() { 0xffffff } else { 0x000000 }),
         _ => normal,
     }
 }
@@ -788,6 +928,13 @@ pub const TEXTO2: Color = hex(0x8e8e93);
 // añadido en la 0.2.3
 pub fn texto2() -> Color {
     // `#8e8e93` sobre `#D8D8DD` da 2,6:1; la maqueta baja un paso, a `#545458`.
+    if cristal() {
+        return if es_claro() {
+            hex(0x424248)
+        } else {
+            hex(0xd5d5dd)
+        };
+    }
     if isla_clara() && !alto_contraste() {
         return hex(0x545458);
     }
@@ -887,9 +1034,8 @@ pub fn superficie() -> Color {
     alfa(texto(), if es_claro() { 0.06 } else { 0.08 })
 }
 
-/// [`superficie`] ya compuesta sobre [`card`]: el mismo color en pantalla,
-/// pero **opaco**. Para los fondos grandes dentro de una tarjeta, que siempre
-/// va sobre `card()`.
+/// Fondo opaco para los grupos dentro de una tarjeta. En cristal comparte
+/// el tinte de la tarjeta exterior para que el grupo conserve su relieve.
 ///
 /// Opaco porque tiny-skia copia un relleno opaco y mezcla uno translúcido
 /// píxel a píxel. Medido en release con 704×896 px, la tarjeta del centro de
@@ -899,7 +1045,16 @@ pub fn superficie() -> Color {
 // 0.1.0
 pub fn superficie_en_tarjeta() -> Color {
     let s = superficie();
-    mezclar(card(), Color { a: 1.0, ..s }, s.a)
+    let opaco = mezclar(card(), Color { a: 1.0, ..s }, s.a);
+    relieve_interior(opaco)
+}
+
+pub(crate) fn relieve_interior(opaco: Color) -> Color {
+    if cristal() {
+        alfa(tinte_cristal(opaco), 1.0)
+    } else {
+        opaco
+    }
 }
 
 /// El color dominante del fondo, avivado. La media de un fondo variado sale
@@ -912,8 +1067,8 @@ fn dominante_vivo() -> Color {
     Color::from_rgb(vivo(c.r), vivo(c.g), vivo(c.b))
 }
 
-/// El fondo de un aviso: la tarjeta teñida con el color del fondo de
-/// pantalla, opaca (ver «Sin translúcidos»). 22 % en oscuro y 28 % en claro:
+/// El color base de un aviso, teñido con el fondo de pantalla.
+/// 22 % en oscuro y 28 % en claro:
 /// con menos no se nota el matiz y con más el texto secundario pierde 4,5:1.
 // añadido en la 0.2.2
 pub fn aviso_fondo() -> Color {
@@ -964,6 +1119,13 @@ pub fn aviso_texto2() -> Color {
     if alto_contraste() {
         return texto();
     }
+    if cristal() {
+        return if es_claro() {
+            hex(0x36363b)
+        } else {
+            hex(0xe8e8ef)
+        };
+    }
     if es_claro() {
         hex(0x3d4652)
     } else {
@@ -975,7 +1137,11 @@ pub fn aviso_texto2() -> Color {
 // añadido en la 0.2.2
 pub fn aviso_relieve() -> Color {
     if alto_contraste() {
-        return if es_claro() { hex(0xd8d8d8) } else { hex(0x3a3a3a) };
+        return if es_claro() {
+            hex(0xd8d8d8)
+        } else {
+            hex(0x3a3a3a)
+        };
     }
     if es_claro() {
         mezclar(hex(0xffffff), dominante_vivo(), 0.40)
@@ -989,7 +1155,11 @@ pub fn aviso_relieve() -> Color {
 // añadido en la 0.2.2
 pub fn aviso_boton_hover() -> Color {
     if alto_contraste() {
-        return if es_claro() { hex(0xbcbcbc) } else { hex(0x5a5a5a) };
+        return if es_claro() {
+            hex(0xbcbcbc)
+        } else {
+            hex(0x5a5a5a)
+        };
     }
     if es_claro() {
         hex(0xebebeb)
@@ -1007,11 +1177,12 @@ pub fn aviso_boton_hover() -> Color {
 /// (8 % de tinta): al 16 % queda en `#3d3d3f`, casi el `#3a3a3c` de iOS.
 // 0.1.1
 pub fn elevado() -> Color {
-    if es_claro() {
+    let opaco = if es_claro() {
         card()
     } else {
         mezclar(card(), tinta(), 0.16)
-    }
+    };
+    relieve_interior(opaco)
 }
 
 /// El color de la tinta, para rellenos y bordes con muy poco alfa.
@@ -1127,10 +1298,151 @@ tokens! {
     control_apagado: claro hex(0xe0e0e0), oscuro hex(0x48484a);
     /// Borde de un popup.
     borde: claro hexa(0x000000, 0.10), oscuro hexa(0xffffff, 0.09);
+}
 
-    /// Fondo totalmente opaco del panel. En claro es blanco y en oscuro es
-    /// negro, para que los widgets no mezclen su fondo con el escritorio.
-    panel: claro hex(0xffffff), oscuro hex(0x000000);
+/// Fondo del panel superior. Opaco por defecto (blanco en claro, negro en
+/// oscuro) y con alto contraste o efectos reducidos; en modo cristal es un
+/// velo esmerilado sobre el desenfoque del compositor, con contraste ≥ 4,5:1
+/// en el peor caso (blanco o negro puros detrás).
+// modificado en la 0.2.4 -- material cristal en el panel superior
+pub fn panel() -> Color {
+    if cristal() {
+        return tinte_cristal_barras(if es_claro() {
+            hexa(0xf7f6f2, opacidad_material(Grosor::Fino))
+        } else {
+            hexa(0x181918, opacidad_material(Grosor::Fino))
+        });
+    }
+    if es_claro() {
+        hex(0xffffff)
+    } else {
+        hex(0x000000)
+    }
+}
+
+pub(crate) fn tinte_cristal_barras(base: Color) -> Color {
+    // La barra y el dock abarcan zonas amplias del escritorio. El fondo
+    // desenfocado aporta el matiz principal y el acento solo lo acompaña.
+    mezclar(base, tinte_cristal(base), 0.15)
+}
+
+/// Relleno base de las superficies flotantes de cristal (conmutadores, vista de
+/// escritorios, OSD, buscador, píldoras táctiles). En opaco devuelve [`card`].
+pub fn cristal_superficie() -> Color {
+    if !cristal() {
+        return card();
+    }
+    tinte_cristal(if es_claro() {
+        hexa(0xf7f8fc, opacidad_material(Grosor::Normal))
+    } else {
+        hexa(0x141519, opacidad_material(Grosor::Normal))
+    })
+}
+
+fn tinte_cristal(base: Color) -> Color {
+    let acento = acento_actual().color();
+    let neutro = 0.2126 * acento.r + 0.7152 * acento.g + 0.0722 * acento.b;
+    // Solo aporta el matiz del acento. Su brillo haría que el cristal oscuro
+    // perdiese contraste al elegir un amarillo o un verde claro.
+    let canal = |base: f32, acento: f32| (base + (acento - neutro) * 0.14).clamp(0.0, 1.0);
+    Color {
+        r: canal(base.r, acento.r),
+        g: canal(base.g, acento.g),
+        b: canal(base.b, acento.b),
+        ..base
+    }
+}
+
+/// Contorno fino de las superficies de cristal. En opaco devuelve [`borde`].
+pub fn cristal_borde() -> Color {
+    if !cristal() {
+        return borde();
+    }
+    if es_claro() {
+        hexa(0x273047, 0.14)
+    } else {
+        hexa(0xffffff, 0.23)
+    }
+}
+
+/// Conserva el color propio de cada superficie, incluido el tinte de los
+/// avisos. El fondo opaco también sirve para calcular el contraste del texto.
+pub fn material_fondo(opaco: Color) -> Color {
+    if !cristal() {
+        return opaco;
+    }
+    let base = cristal_superficie();
+    // El velo común respalda también los textos sin bloque interior (menús,
+    // avisos y cabeceras), conservando recorrido hasta el máximo del ajuste.
+    alfa(mezclar(base, opaco, 0.5), opacidad_material(Grosor::Grueso))
+}
+
+pub fn material_borde(opaco: Color) -> Color {
+    if cristal() {
+        cristal_borde()
+    } else {
+        opaco
+    }
+}
+
+pub(crate) fn relieve_cristal(fondo: Color) -> iced_core::Background {
+    if !cristal() {
+        return fondo.into();
+    }
+    let intensidad = if es_claro() { 0.42 } else { 0.045 };
+    let brillo = alfa(mezclar(fondo, Color::WHITE, intensidad), fondo.a);
+    // El reflejo comparte relleno con la tarjeta para no sumar otra capa
+    // durante su animación de entrada.
+    iced_core::gradient::Linear::new(iced_core::Radians(std::f32::consts::PI))
+        .add_stop(0.0, brillo)
+        .add_stop(0.48, fondo)
+        .add_stop(1.0, fondo)
+        .into()
+}
+
+pub(crate) fn material_relleno(opaco: Color) -> iced_core::Background {
+    relieve_cristal(material_fondo(opaco))
+}
+
+/// Contorno visible dentro de una textura del shell, en píxeles lógicos.
+#[derive(Clone, Copy, Debug)]
+pub struct FormaCristal {
+    pub rect: iced_core::Rectangle,
+    pub radio: f32,
+}
+
+impl FormaCristal {
+    pub fn nueva(x: f32, y: f32, ancho: f32, alto: f32, radio: f32) -> Self {
+        Self {
+            rect: iced_core::Rectangle::new(
+                iced_core::Point::new(x, y),
+                iced_core::Size::new(ancho, alto),
+            ),
+            radio,
+        }
+    }
+
+    pub fn con_margen((ancho, alto): (f32, f32), margen: f32, radio: f32) -> Self {
+        Self::nueva(
+            margen,
+            margen,
+            ancho - margen * 2.0,
+            alto - margen * 2.0,
+            radio,
+        )
+    }
+}
+
+/// Resalte al pasar el cursor sobre una superficie de cristal.
+pub fn cristal_hover() -> Color {
+    if !cristal() {
+        return hover();
+    }
+    if es_claro() {
+        hexa(0x000000, 0.09)
+    } else {
+        hexa(0xffffff, 0.14)
+    }
 }
 
 // --- Sombras ---------------------------------------------------------------
@@ -1461,9 +1773,14 @@ impl Muelle {
 
     // añadido en la 0.2.0
     pub fn ir_a(&mut self, destino: f32) {
+        self.ir_a_en(destino, std::time::Instant::now());
+    }
+
+    // añadido en la 0.2.4 -- permite arrancar muelles escalonados en el instante exacto de su disparo o del próximo vblank.
+    pub fn ir_a_en(&mut self, destino: f32, ahora: std::time::Instant) {
         // añadido en la 0.2.0 -- el tiempo en reposo no pertenece a la próxima animación.
         if self.quieto() {
-            self.ultimo = std::time::Instant::now();
+            self.ultimo = ahora;
         }
         // modificado en la 0.2.0 -- una orden posterior no hereda el rebote reservado al lanzamiento anterior.
         self.parametros.amortiguacion = 2.0 * self.parametros.rigidez.sqrt();

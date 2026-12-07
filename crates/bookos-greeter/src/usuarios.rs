@@ -295,5 +295,7 @@ pub fn cargar_fondo(
 pub fn fondo_por_defecto(tema: Tema) -> Option<PathBuf> {
     let claro = tema == Tema::Claro;
     let familia = bookos_shell::fondos::por_defecto(claro)?;
-    Some(if claro { familia.claro } else { familia.oscuro })
+    let ruta = if claro { familia.claro } else { familia.oscuro };
+    let raster = ruta.with_extension("png");
+    Some(if raster.is_file() { raster } else { ruta })
 }

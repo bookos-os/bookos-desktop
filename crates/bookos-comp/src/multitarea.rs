@@ -200,7 +200,8 @@ pub fn desaparcar(state: &mut BookosComp, window: &Window) -> bool {
     grupo.area = state.work_area();
     grupo.area_salida = grupo.area;
     state.multitarea.grupos.push(grupo);
-    recolocar(state, state.multitarea.grupos.len() - 1);
+    let animar = state.efecto_escala();
+    recolocar_interno(state, state.multitarea.grupos.len() - 1, animar);
     state.enfocar(&window);
     true
 }
@@ -385,6 +386,10 @@ fn reparto(
 
 // modified 0.1.1 -- barra del grupo solo con pestañas; lado a lado cada ventana lleva la suya
 fn recolocar(state: &mut BookosComp, i: usize) {
+    recolocar_interno(state, i, false);
+}
+
+fn recolocar_interno(state: &mut BookosComp, i: usize, animar: bool) {
     let pila: Vec<_> = state.space.elements().cloned().collect();
     let grupo = &state.multitarea.grupos[i];
     let destinos: Vec<_> = match grupo.disposicion {
@@ -410,6 +415,12 @@ fn recolocar(state: &mut BookosComp, i: usize) {
         if crate::decoracion::decorada(&w) {
             rect.loc.y += crate::decoracion::ALTO;
             rect.size.h = (rect.size.h - crate::decoracion::ALTO).max(1);
+        }
+        if animar
+            && let Some(actual) = state.space.element_location(&w)
+        {
+            let origen = Rectangle::new(actual, w.geometry().size);
+            ventanas::mover_desde_con(&w, origen, rect, bookos_shell::tema::M_RAPIDO);
         }
         aplicar(state, &w, rect);
         colocar_dialogos(state, &w, rect);

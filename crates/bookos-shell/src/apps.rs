@@ -616,10 +616,7 @@ mod tests {
         );
         assert_eq!(
             dividir_exec("\"/bin/sh\" -c \"echo \\\"ok\\\"\" %F"),
-            Some((
-                "/bin/sh".into(),
-                vec!["-c".into(), "echo \"ok\"".into()],
-            ))
+            Some(("/bin/sh".into(), vec!["-c".into(), "echo \"ok\"".into()],))
         );
         assert_eq!(dividir_exec("bookos-binario-inexistente-xyz %f"), None);
     }
@@ -637,25 +634,26 @@ pub fn mime_de(ruta: &std::path::Path) -> Option<String> {
     }
     let nombre = ruta.file_name()?.to_string_lossy().to_lowercase();
     let globs = GLOBS.get_or_init(|| {
-        let mut tabla: Vec<(u32, String, String)> = ["/usr/share/mime/globs2", "/usr/local/share/mime/globs2"]
-            .iter()
-            .filter_map(|r| std::fs::read_to_string(r).ok())
-            .flat_map(|texto| {
-                texto
-                    .lines()
-                    .filter(|l| !l.starts_with('#'))
-                    .filter_map(|l| {
-                        let mut partes = l.splitn(3, ':');
-                        let peso = partes.next()?.parse().ok()?;
-                        let mime = partes.next()?.to_string();
-                        // Solo los de sufijo: `*.pdf`. Los nombres exactos
-                        // (`Makefile`) no aparecen en un escritorio.
-                        let sufijo = partes.next()?.strip_prefix('*')?.to_lowercase();
-                        (!sufijo.contains(['*', '?', '['])).then_some((peso, mime, sufijo))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut tabla: Vec<(u32, String, String)> =
+            ["/usr/share/mime/globs2", "/usr/local/share/mime/globs2"]
+                .iter()
+                .filter_map(|r| std::fs::read_to_string(r).ok())
+                .flat_map(|texto| {
+                    texto
+                        .lines()
+                        .filter(|l| !l.starts_with('#'))
+                        .filter_map(|l| {
+                            let mut partes = l.splitn(3, ':');
+                            let peso = partes.next()?.parse().ok()?;
+                            let mime = partes.next()?.to_string();
+                            // Solo los de sufijo: `*.pdf`. Los nombres exactos
+                            // (`Makefile`) no aparecen en un escritorio.
+                            let sufijo = partes.next()?.strip_prefix('*')?.to_lowercase();
+                            (!sufijo.contains(['*', '?', '['])).then_some((peso, mime, sufijo))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
         // El sufijo más largo gana (`.tar.gz` antes que `.gz`), y a igual
         // largo, el de más peso.
         tabla.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then(b.0.cmp(&a.0)));
@@ -697,7 +695,10 @@ pub fn para_tipo(mime: &str, max: usize) -> Vec<App> {
             }
         }
     }
-    apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.normalizado.cmp(&b.1.normalizado)));
+    apps.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.normalizado.cmp(&b.1.normalizado))
+    });
     apps.into_iter().take(max).map(|(_, app)| app).collect()
 }
 
@@ -741,14 +742,19 @@ pub fn acciones(app_id: &str) -> Vec<(String, String)> {
     let es = es_espanol();
     let mut acciones = Vec::new();
     let (mut en_accion, mut nombre, mut nombre_es, mut exec) = (false, None, None, None);
-    let mut cerrar = |nombre: &mut Option<String>, nombre_es: &mut Option<String>, exec: &mut Option<String>| {
-        let elegido = if es { nombre_es.take().or(nombre.take()) } else { nombre.take() };
-        if let (Some(n), Some(e)) = (elegido, exec.take()) {
-            acciones.push((n, e));
-        }
-        *nombre = None;
-        *nombre_es = None;
-    };
+    let mut cerrar =
+        |nombre: &mut Option<String>, nombre_es: &mut Option<String>, exec: &mut Option<String>| {
+            let elegido = if es {
+                nombre_es.take().or(nombre.take())
+            } else {
+                nombre.take()
+            };
+            if let (Some(n), Some(e)) = (elegido, exec.take()) {
+                acciones.push((n, e));
+            }
+            *nombre = None;
+            *nombre_es = None;
+        };
     for linea in texto.lines().map(str::trim) {
         if linea.starts_with('[') {
             if en_accion {
@@ -932,11 +938,7 @@ pub fn visor_imagenes() -> Option<LanzadorMime> {
     }
     for app in para_tipo("image/png", 4) {
         if let Some((programa, argumentos)) = dividir_exec(&app.exec) {
-            let app_id = programa
-                .rsplit('/')
-                .next()
-                .unwrap_or(&programa)
-                .to_string();
+            let app_id = programa.rsplit('/').next().unwrap_or(&programa).to_string();
             return Some(LanzadorMime {
                 app_id,
                 wm_class: None,
@@ -1083,7 +1085,9 @@ fn dividir_exec(exec: &str) -> Option<(String, Vec<String>)> {
             }
             match it.next() {
                 Some('%') => out.push('%'),
-                Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm') => {}
+                Some(
+                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm',
+                ) => {}
                 Some(otro) => {
                     out.push('%');
                     out.push(otro);
@@ -1119,7 +1123,12 @@ pub fn poner_al_iniciar(app_id: &str, abrir: bool) -> std::io::Result<()> {
     let cola = app_id.rsplit('.').next().unwrap_or(app_id);
     let origen = directorios()
         .iter()
-        .flat_map(|d| [d.join(format!("{app_id}.desktop")), d.join(format!("{cola}.desktop"))])
+        .flat_map(|d| {
+            [
+                d.join(format!("{app_id}.desktop")),
+                d.join(format!("{cola}.desktop")),
+            ]
+        })
         .find(|r| r.exists())
         .ok_or_else(|| Error::new(ErrorKind::NotFound, "la app no tiene .desktop"))?;
     if let Some(dir) = destino.parent() {

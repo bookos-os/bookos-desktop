@@ -66,9 +66,30 @@ impl Battery {
     /// parte cara: exige `current_now`, y eso es una consulta al controlador
     /// embebido —0,53 ms medidos— frente a los 0,02 de `capacity`. Quien llama
     /// decide con qué cadencia la quiere; ver `widgets::bateria::CADA_MINUTOS`.
+    ///
+    /// Sirve lo último que leyó el hilo de [`lector`]: `capacity`, `status` y
+    /// la corriente pasan por el controlador embebido, y una de cada pocas
+    /// lecturas tarda 102 ms (medido) cuando caduca la caché de 1 s del driver
+    /// ACPI. Desde el hilo del compositor eso eran tirones del cursor.
+    /// Solo `online` del adaptador se lee aquí: 0,035 ms, y es lo que tiene
+    /// que estar al día en el mismo aviso de udev que trae el enchufe.
     // 0.1.0
     // modified 0.1.1 -- pública para otros crates
+    // modified 0.2.4 -- lee la caché del hilo lector, no sysfs
     pub fn read(con_minutos: bool) -> Option<Self> {
+        let l = (*lector().ultima.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let plugged = ac_online().unwrap_or(l.pide_enchufe);
+        Some(Self {
+            percent: l.percent,
+            charging: plugged && l.cargando,
+            plugged,
+            minutes: if con_minutos { l.minutes } else { None },
+        })
+    }
+
+    /// Lectura completa de sysfs; solo desde el hilo de [`lector`].
+    // 0.2.4
+    fn leer_sysfs() -> Option<Lectura> {
         let path = battery_path()?;
         let percent = read_num(path.join("capacity"))?.min(100) as u8;
         let status = fs::read_to_string(path.join("status")).ok()?;
@@ -84,23 +105,104 @@ impl Battery {
         // "Not charging" es lo que dice el driver cuando está enchufado pero
         // parado en el umbral de carga: no está cargando, pero tampoco
         // gastando batería.
-        let plugged = ac_online().unwrap_or(matches!(status, "Charging" | "Not charging" | "Full"));
+        let pide_enchufe = matches!(status, "Charging" | "Not charging" | "Full");
+        let plugged = ac_online().unwrap_or(pide_enchufe);
         // Sin corriente no se carga, diga lo que diga un `status` atrasado.
         let charging = plugged && status == "Charging";
-        Some(Self {
+        // Envenenado solo si otro hilo reventó a mitad de una suma: la media
+        // que dejó sigue siendo un número válido.
+        let mut media = FLUJO.lock().unwrap_or_else(|e| e.into_inner());
+        Some(Lectura {
             percent,
-            charging,
-            plugged,
-            minutes: con_minutos
-                .then(|| {
-                    // Envenenado solo si otro hilo reventó a mitad de una
-                    // suma: la media que dejó sigue siendo un número válido.
-                    let mut media = FLUJO.lock().unwrap_or_else(|e| e.into_inner());
-                    remaining_minutes(&path, charging, &mut media)
-                })
-                .flatten(),
+            cargando: status == "Charging",
+            pide_enchufe,
+            minutes: remaining_minutes(&path, charging, &mut media),
         })
     }
+}
+
+/// Lo que el hilo lector saca de sysfs. El enchufe no va aquí: se lee al
+/// pedirlo (ver [`Battery::read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lectura {
+    percent: u8,
+    /// `status` dice «Charging».
+    cargando: bool,
+    /// `status` implica enchufe; solo vale si no hay adaptador que leer.
+    pide_enchufe: bool,
+    minutes: Option<u32>,
+}
+
+struct Lector {
+    ultima: std::sync::Mutex<Option<Lectura>>,
+    despertar: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    aviso: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Cada cuánto relee el hilo aunque nadie lo despierte: el porcentaje cambia
+/// con aviso de udev, pero el tiempo restante no, y el panel lo pedía cada
+/// 30 s (`CADA_MINUTOS` del widget).
+const RELEER_BATERIA: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// El hilo que lee la batería. La primera lectura se hace en quien llama, para
+/// que el panel del arranque salga con su porcentaje.
+// 0.2.4
+fn lector() -> &'static Lector {
+    static LECTOR: std::sync::OnceLock<Lector> = std::sync::OnceLock::new();
+    LECTOR.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let primera = Battery::leer_sysfs();
+        let lanzado = std::thread::Builder::new()
+            .name("bookos-bateria".into())
+            .spawn(move || {
+                let mut previa = primera;
+                loop {
+                    match rx.recv_timeout(RELEER_BATERIA) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    // Varios avisos de udev seguidos (adaptador y batería por
+                    // separado) valen por una lectura.
+                    while rx.try_recv().is_ok() {}
+                    let nueva = Battery::leer_sysfs();
+                    let lector = lector();
+                    *lector.ultima.lock().unwrap_or_else(|e| e.into_inner()) = nueva;
+                    if nueva != previa
+                        && let Some(aviso) = lector.aviso.get()
+                    {
+                        aviso();
+                    }
+                    previa = nueva;
+                }
+            });
+        if let Err(err) = lanzado {
+            tracing::error!("no se pudo lanzar el lector de batería: {err}");
+        }
+        Lector {
+            ultima: std::sync::Mutex::new(primera),
+            despertar: std::sync::Mutex::new(tx),
+            aviso: std::sync::OnceLock::new(),
+        }
+    })
+}
+
+/// Pide al hilo lector que relea ya, sin esperar: para el aviso de udev de
+/// `power_supply`. Cuando termine y algo haya cambiado, llama al aviso de
+/// [`al_cambiar_bateria`].
+// 0.2.4
+pub fn releer_bateria() {
+    let _ = lector()
+        .despertar
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(());
+}
+
+/// Qué hacer cuando el hilo lector trae una lectura distinta. Corre en ese
+/// hilo: tiene que limitarse a despertar al bucle de quien lo pone.
+// 0.2.4
+pub fn al_cambiar_bateria(aviso: impl Fn() + Send + Sync + 'static) {
+    let _ = lector().aviso.set(Box::new(aviso));
 }
 
 /// Minutos restantes: lo que falta por gastar o por cargar, entre la
@@ -311,8 +413,7 @@ fn recordar(
 // Caché breve con invalidación si falla la lectura: evita `read_dir` y leer
 // `acpi_video0` en cada refresco, manteniendo la redetección tras suspender.
 // 0.1.0
-fn backlight_cache_slot()
--> &'static std::sync::Mutex<Option<(PathBuf, u32, std::time::Instant)>> {
+fn backlight_cache_slot() -> &'static std::sync::Mutex<Option<(PathBuf, u32, std::time::Instant)>> {
     static CACHE: std::sync::Mutex<Option<(PathBuf, u32, std::time::Instant)>> =
         std::sync::Mutex::new(None);
     &CACHE

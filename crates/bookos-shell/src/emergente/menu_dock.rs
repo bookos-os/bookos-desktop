@@ -443,6 +443,29 @@ impl MenuDock {
         self.tamaño
     }
 
+    pub(super) fn formas_cristal(&self) -> [Option<tema::FormaCristal>; 2] {
+        let (x, y) = self.origen;
+        [
+            Some(tema::FormaCristal::nueva(
+                x,
+                y,
+                self.ancho,
+                self.alto_principal(),
+                tema::R_POPOVER,
+            )),
+            self.abierto.map(|i| {
+                let (desplazamiento, alto) = self.caja_sub(i);
+                tema::FormaCristal::nueva(
+                    x + self.ancho + HUECO_SUBMENU,
+                    y + desplazamiento,
+                    self.ancho_sub,
+                    alto,
+                    tema::R_POPOVER,
+                )
+            }),
+        ]
+    }
+
     // 0.1.0
     pub fn ancla(&self) -> Ancla {
         self.anclaje
@@ -1092,6 +1115,19 @@ mod tests {
     }
 
     #[test]
+    fn el_cristal_del_menu_deja_transparente_el_hueco_del_submenu() {
+        let mut menu = con_crear();
+        assert!(menu.formas_cristal()[1].is_none());
+        menu.puntero(Some((20.0, BORDE + FILA / 2.0)));
+        let [principal, submenu] = menu.formas_cristal();
+        let principal = principal.expect("el menú siempre tiene su placa").rect;
+        let submenu = submenu.expect("el submenú abierto tiene su placa").rect;
+        assert_eq!(submenu.x - principal.x - principal.width, HUECO_SUBMENU);
+        assert_eq!(principal.height, menu.alto_principal());
+        assert_eq!(submenu.height, menu.caja_sub(0).1);
+    }
+
+    #[test]
     fn las_filas_del_submenu_hacen_lo_suyo() {
         let mut m = con_crear();
         m.puntero(Some((20.0, BORDE + FILA / 2.0)));
@@ -1226,7 +1262,12 @@ mod tests {
     #[test]
     fn el_menu_de_fondo_del_escritorio_tiene_cabecera_rapidas_y_ancho_rico() {
         for visible in [true, false] {
-            let esc = crate::escritorio::Escritorio::new(32.0, (1920.0, 1080.0), visible, crate::escritorio::Tamano::Mediano);
+            let esc = crate::escritorio::Escritorio::new(
+                32.0,
+                (1920.0, 1080.0),
+                visible,
+                crate::escritorio::Tamano::Mediano,
+            );
             let entradas = crate::menus::escritorio(&esc, false);
             assert!(matches!(entradas.first(), Some(Entrada::Cabecera { .. })));
             assert!(matches!(

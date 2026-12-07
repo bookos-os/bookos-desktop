@@ -232,11 +232,16 @@ pub struct ArrastreExposicion {
 pub struct Consentimiento {
     pub sesion: u32,
     pub ruta: zbus::zvariant::OwnedObjectPath,
-    pub respuesta: crate::portal::Emisario<(u32, u32)>,
+    pub respuesta: crate::portal::Emisario<crate::portal::RespuestaConsentir>,
     pub nodo: crate::portal::Emisario<u32>,
-    /// Las salidas que se le enseñaron, en el mismo orden que las celdas de la
-    /// tarjeta: la respuesta viene como índice de esta lista.
+    /// Las salidas que se le enseñaron, en el mismo orden que la pestaña Pantallas.
     pub salidas: Vec<smithay::output::Output>,
+    /// Las ventanas abiertas que se le enseñaron, en el mismo orden que Aplicaciones.
+    pub ventanas: Vec<smithay::desktop::Window>,
+    /// Identificador de la app que pidió compartir (p. ej. Discord / Vesktop).
+    pub solicitante_app_id: String,
+    /// Nombre legible de la app solicitante.
+    pub solicitante_app: String,
 }
 
 /// Un rectángulo de la pantalla que hay que fotografiar, en lógicos.
@@ -364,8 +369,8 @@ pub struct BookosComp {
     /// El contador de cambios del cristal. Sube en cada frame porque lo que
     /// desenfoca —el escritorio de debajo— puede haber cambiado.
     pub cristal_commit: smithay::backend::renderer::utils::CommitCounter,
-    /// Última opacidad pintada del cristal de pantalla completa para invalidar el damage solo al cambiar.
-    pub ultimo_cristal_alfa: f32,
+    /// Firma del estado del cristal para invalidar el damage solo al cambiar.
+    pub ultimo_cristal_firma: u64,
     /// Posición del cursor en coordenadas lógicas del compositor.
     pub pointer_location: smithay::utils::Point<f64, smithay::utils::Logical>,
     /// El shell in-process. `None` hasta que el backend sabe el tamaño de la
@@ -600,10 +605,9 @@ pub struct BookosComp {
     /// Último frame de cortesía (1 Hz) enviado a ventanas en App Nap.
     // añadido en la 0.2.4
     pub ultimo_app_nap: std::time::Instant,
-    /// Último estado de indicadores de privacidad enviado al panel.
-    // añadido en la 0.2.4
     pub privacidad: bookos_shell::Privacidad,
-    /// Monitor en segundo plano para cámara y micrófono.
+    pub privacidad_sensores: crate::backend::EstadoSensores,
+    pub privacidad_usos: Vec<bookos_shell::UsoPrivacidad>,
     pub privacidad_monitor: Option<crate::backend::MonitorPrivacidad>,
     /// Si estaba enchufado en el último aviso de `power_supply`, para sonar
     /// solo cuando cambia. Ver `multimedia::cargador`.
@@ -1345,10 +1349,8 @@ impl BookosComp {
         let (priv_tx, priv_rx) = smithay::reexports::calloop::channel::channel();
         loop_handle
             .insert_source(priv_rx, |evento, _, state| {
-                if let smithay::reexports::calloop::channel::Event::Msg((camara, microfono)) =
-                    evento
-                {
-                    crate::backend::aplicar_privacidad_sensores(state, camara, microfono);
+                if let smithay::reexports::calloop::channel::Event::Msg(sensores) = evento {
+                    crate::backend::aplicar_privacidad_sensores(state, sensores);
                 }
             })
             .map_err(|err| anyhow::anyhow!("insert_source(privacidad): {err}"))?;
@@ -1481,7 +1483,7 @@ impl BookosComp {
             fondo: None,
             cristal: None,
             cristal_commit: Default::default(),
-            ultimo_cristal_alfa: 1.0,
+            ultimo_cristal_firma: 0,
             pointer_location: (0.0, 0.0).into(),
             shell: None,
             gestos: crate::gestos::Gestos::default(),
@@ -1575,6 +1577,8 @@ impl BookosComp {
             concentracion_permitidas: config.concentracion_permitidas.clone(),
             ultimo_app_nap: std::time::Instant::now(),
             privacidad: bookos_shell::Privacidad::default(),
+            privacidad_sensores: crate::backend::EstadoSensores::default(),
+            privacidad_usos: Vec::new(),
             privacidad_monitor,
             // Leído al arrancar: entrar en la sesión con el cargador puesto no
             // es «conectarlo».

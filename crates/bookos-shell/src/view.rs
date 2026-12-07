@@ -9,7 +9,7 @@
 use iced_core::theme::Palette;
 use iced_core::{Element, Length, Theme};
 use iced_tiny_skia::Renderer;
-use iced_widget::{Space, container, row, stack};
+use iced_widget::{Space, column, container, row, stack};
 
 use crate::tema;
 use crate::widget::Panel;
@@ -98,16 +98,34 @@ pub fn panel(widgets: &Panel) -> PanelElement<'_> {
     // que la batería pasara de "85%" a "85% 2:15" para que la hora diese un
     // salto.
     let contenido: PanelElement<'_> = match widgets.centro() {
-        Some(centro) => stack![fila, centro].into(),
+        Some(centro) => stack![
+            fila,
+            container(centro)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        ]
+        .into(),
         None => fila.into(),
+    };
+
+    let contenido: PanelElement<'_> = if tema::cristal() {
+        let filo_inf = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(|_theme| container::Style {
+                background: Some(tema::alfa(tema::tinta(), 0.045).into()),
+                ..Default::default()
+            });
+        let acabado = column![Space::new().height(Length::Fill), filo_inf]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        stack![acabado, contenido].into()
+    } else {
+        contenido
     };
 
     container(contenido)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|_theme| container::Style {
-            background: Some(tema::panel().into()),
-            ..Default::default()
-        })
         .into()
 }

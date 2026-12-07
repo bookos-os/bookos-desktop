@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/smithay"]
+exclude = ["vendor/smithay", "vendor/cosmic-text"]
 
 [workspace.package]
 # añadido en la 0.2.0 -- versión del movimiento continuo
@@ -48,6 +48,11 @@ anyhow = "1"
 # borran `vendor/smithay`, este bloque y el `exclude` de arriba.
 [patch.crates-io]
 smithay = { path = "vendor/smithay" }
+# cosmic-text 0.15.0: `default_font_match_key` exigía `font_weight_diff == 0` y
+# descartaba la familia pedida (p. ej. Comfortaa en 900, Adwaita Sans variable
+# en grosores != 400 o Red Hat Display con OS/2 596/707/799/849), cayendo a
+# Noto Sans. Se mantiene la mejor cara que `db.query` ya colocó al principio.
+cosmic-text = { path = "vendor/cosmic-text" }
 
 # El perfil de release importa aquí: el compositor corre en el bucle de frames.
 # fat LTO + 1 unidad de codegen dan menos saltos indirectos y binario más

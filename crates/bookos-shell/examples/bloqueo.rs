@@ -23,6 +23,9 @@ fn main() {
             ("sin-musica", None),
             ("menu", None),
             ("musica", Some(cancion(None))),
+            // añadido en la 0.2.4 -- la isla plegada con avisos debajo, y desplegados.
+            ("avisos", Some(cancion(None))),
+            ("avisos-abiertos", Some(cancion(None))),
             ("caratula", caratula.as_deref().map(|c| cancion(Some(c)))),
             ("agarrada", caratula.as_deref().map(|c| cancion(Some(c)))),
         ] {
@@ -48,6 +51,31 @@ fn main() {
                 (None, None)
             };
             shell.bloqueo_medio(sonando, modos);
+            if variante.starts_with("avisos") {
+                let b = shell.bloqueo_mut().expect("bloqueo puesto");
+                let ahora = std::time::Instant::now();
+                b.poner_avisos(
+                    ["Mensajes", "Correo", "Calendario", "Firefox"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, app)| bookos_shell::bloqueo::AvisoBloqueo {
+                            app: (*app).into(),
+                            icono: bookos_shell::icono::propio("notificaciones"),
+                            llegada: ahora - std::time::Duration::from_secs(i as u64 * 700),
+                        })
+                        .collect(),
+                );
+                if variante == "avisos-abiertos" {
+                    let (x, y, _, _) = shell
+                        .bloqueo_capas()
+                        .into_iter()
+                        .find(|(c, _)| *c == bookos_shell::bloqueo::Capa::Medios)
+                        .expect("hay música")
+                        .1;
+                    // Bajo la isla plegada: 52 de alto y 16 de aire.
+                    shell.bloqueo_pulsado(x + 10.0, y + 52.0 + 16.0 + 10.0);
+                }
+            }
             // añadido en la 0.2.0 -- el menú de apagado desplegado, que es donde se ven sus iconos.
             if variante == "menu" {
                 let b = shell.bloqueo_mut().expect("bloqueo puesto");

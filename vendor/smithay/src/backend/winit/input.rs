@@ -120,6 +120,7 @@ impl AbsolutePositionEvent<WinitInput> for WinitMouseMovedEvent {
 pub struct WinitMouseWheelEvent {
     pub(crate) time: u64,
     pub(crate) delta: MouseScrollDelta,
+    pub(crate) is_x11: bool,
 }
 
 impl Event<WinitInput> for WinitMouseWheelEvent {
@@ -136,6 +137,8 @@ impl PointerAxisEvent<WinitInput> for WinitMouseWheelEvent {
     fn source(&self) -> AxisSource {
         match self.delta {
             MouseScrollDelta::LineDelta(_, _) => AxisSource::Wheel,
+            // Winit reenvía el axis_stop de Wayland como PixelDelta cero.
+            MouseScrollDelta::PixelDelta(_) if !self.is_x11 => AxisSource::Finger,
             MouseScrollDelta::PixelDelta(_) => AxisSource::Continuous,
         }
     }

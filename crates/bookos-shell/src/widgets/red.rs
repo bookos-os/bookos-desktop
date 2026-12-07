@@ -1,18 +1,19 @@
 //! Wi-Fi o cable, y si hay enlace.
 
-use crate::icono::{self, Icono};
 use crate::state::{Link, Network};
 use crate::tema;
 use crate::view::PanelElement;
-use crate::widget::{AvisoDesconexion, Cruce, Widget};
+use crate::widget::{AvisoDesconexion, Capas, Entrada, TENUE, Widget};
 
 pub struct Red {
     dato: Option<Network>,
     /// Intensidad de la red activa, de 0 a 100. Aparte de `Network` porque ese
     /// tipo también lo construye el greeter y no tiene por qué cargar con ella.
     senal: Option<u8>,
-    icono: Option<Icono>,
-    cruce: Cruce,
+    /// Si la radio Wi‑Fi está encendida. Apagada, el abanico sale tachado.
+    // 0.2.4
+    radio: bool,
+    capas: Option<Capas>,
     desconexion: AvisoDesconexion,
 }
 
@@ -23,12 +24,23 @@ impl Red {
         let s = &bookos_system::snapshot().network;
         let dato = estado_red(s);
         let senal = senal_activa(s);
-        let icono = icono::propio(nombre_icono(dato, senal));
+        let radio = s["enabled"] != false;
+        let mut capas = Capas::nuevas(&[
+            ("panel/wifi-punto", Entrada::Funde),
+            ("panel/wifi-arco-1", Entrada::Funde),
+            ("panel/wifi-arco-2", Entrada::Funde),
+            ("panel/wifi-arco-3", Entrada::Funde),
+            ("panel/tachado", Entrada::Brota),
+            ("panel/cable", Entrada::Funde),
+        ]);
+        if let Some(c) = &mut capas {
+            c.ir_a(&destinos(dato, senal, radio), false);
+        }
         Self {
             dato,
             senal,
-            icono,
-            cruce: Cruce::default(),
+            radio,
+            capas,
             desconexion: AvisoDesconexion::default(),
         }
     }
@@ -45,29 +57,47 @@ impl Red {
     }
 }
 
-/// El icono de BookOS que toca. Wi-Fi caído sale con el icono de
-/// desconectado en vez de con el de señal, que sería mentir.
+/// Opacidad de cada capa: punto, tres arcos, tachado y cable.
 ///
-/// Los arcos que sobran quedan atenuados en vez de desaparecer, así el icono
-/// no cambia de tamaño con la señal. Tercios: NetworkManager da 0–100 y no hay
-/// una escala mejor que repartirlo en tres. Sin dato de señal, completo.
-// modified 0.2.0 -- por intensidad
-fn nombre_icono(dato: Option<Network>, senal: Option<u8>) -> &'static str {
+/// Wi‑Fi caído no enseña señal, que sería mentir: el abanico entero tenue, y
+/// tachado si además la radio está apagada. Las barras van en cuartos de lo que
+/// da NetworkManager (0–100); sin dato de señal, completo. Con cable el abanico
+/// se apaga del todo y se enciende el conector: es otro icono, no otro nivel.
+// modified 0.2.4 -- capas en vez de un icono por estado; cuatro barras
+fn destinos(dato: Option<Network>, senal: Option<u8>, radio: bool) -> [f32; 6] {
+    let barra = |encendida: bool| if encendida { 1.0 } else { TENUE };
     match dato {
-        Some(Network {
-            kind: Link::Wifi,
-            up: true,
-        }) => match senal {
-            Some(0..=33) => "wifi-senal-1",
-            Some(34..=66) => "wifi-senal-2",
-            _ => "wifi",
-        },
         Some(Network {
             kind: Link::Cable,
             up: true,
-        }) => "cable",
-        Some(_) => "sin-red",
-        None => "sin-red",
+        }) => [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        Some(Network {
+            kind: Link::Wifi,
+            up: true,
+        }) => {
+            let nivel = match senal {
+                Some(0..=25) => 1,
+                Some(26..=50) => 2,
+                Some(51..=75) => 3,
+                _ => 4,
+            };
+            [
+                1.0,
+                barra(nivel >= 2),
+                barra(nivel >= 3),
+                barra(nivel >= 4),
+                0.0,
+                0.0,
+            ]
+        }
+        _ => [
+            TENUE,
+            TENUE,
+            TENUE,
+            TENUE,
+            if radio { 0.0 } else { 1.0 },
+            0.0,
+        ],
     }
 }
 
@@ -80,7 +110,9 @@ impl Widget for Red {
     fn accesible(&self) -> (&'static str, String) {
         use crate::state::Link;
         let valor = match self.dato {
-            Some(n) if n.up && n.kind == Link::Cable => crate::emergente::t("Cable conectado", "Wired, connected").to_string(),
+            Some(n) if n.up && n.kind == Link::Cable => {
+                crate::emergente::t("Cable conectado", "Wired, connected").to_string()
+            }
             Some(n) if n.up => match self.senal {
                 Some(s) => format!("{}, {s} %", crate::emergente::t("Conectado", "Connected")),
                 None => crate::emergente::t("Conectado", "Connected").into(),
@@ -93,7 +125,7 @@ impl Widget for Red {
     // 0.1.0
     // modified 0.1.1 -- suma el ancho de «Desconectado» mientras se ve
     fn ancho(&self) -> f32 {
-        if self.dato.is_some() && self.icono.is_some() {
+        if self.dato.is_some() && self.capas.is_some() {
             tema::ICONO_PANEL + self.desconexion.ancho()
         } else {
             0.0
@@ -107,12 +139,15 @@ impl Widget for Red {
 
     // 0.1.0
     // modified 0.1.1 -- al caerse el enlace saca «Desconectado» unos segundos
+    // modified 0.2.4 -- anima las capas en vez de cruzar iconos
     fn refrescar(&mut self) -> bool {
         let caducado = self.desconexion.caducar();
         let s = &bookos_system::snapshot().network;
         let fresco = estado_red(s);
         let senal = senal_activa(s);
-        if fresco == self.dato && nombre_icono(fresco, senal) == nombre_icono(self.dato, self.senal)
+        let radio = s["enabled"] != false;
+        if fresco == self.dato
+            && destinos(fresco, senal, radio) == destinos(self.dato, self.senal, self.radio)
         {
             self.senal = senal;
             return caducado;
@@ -121,21 +156,19 @@ impl Widget for Red {
         if estaba && !fresco.is_some_and(|red| red.up) {
             self.desconexion.empezar();
         }
-        let color_previo = self.color();
         self.dato = fresco;
         self.senal = senal;
-        let previo = std::mem::replace(
-            &mut self.icono,
-            icono::propio(nombre_icono(self.dato, self.senal)),
-        );
-        self.cruce.empezar(previo, color_previo);
+        self.radio = radio;
+        if let Some(c) = &mut self.capas {
+            c.ir_a(&destinos(fresco, senal, radio), true);
+        }
         true
     }
 
     // 0.1.0
     // modified 0.2.0 -- también mientras «Desconectado» entra o sale
     fn animando(&self) -> bool {
-        self.cruce.animando() || self.desconexion.animando()
+        self.capas.as_ref().is_some_and(Capas::animando) || self.desconexion.animando()
     }
 
     // 0.1.1
@@ -148,12 +181,13 @@ impl Widget for Red {
     /// «Desconectado», unos segundos al caerse: eso sí es noticia.
     // 0.1.0
     // modified 0.1.1 -- «Desconectado» al lado del icono al perder la red
+    // modified 0.2.4 -- dibujo por capas
     fn ver(&self) -> PanelElement<'_> {
         if self.dato.is_none() {
             return crate::widget::vacio();
         }
-        match &self.icono {
-            Some(ic) => self.desconexion.ver(self.cruce.ver(ic, self.color())),
+        match &self.capas {
+            Some(c) => self.desconexion.ver(c.ver(self.color())),
             None => crate::widget::vacio(),
         }
     }

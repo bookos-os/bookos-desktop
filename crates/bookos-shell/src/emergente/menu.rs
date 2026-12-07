@@ -410,11 +410,11 @@ pub(super) fn caja(contenido: PanelElement<'_>, ancho: f32) -> PanelElement<'_> 
     container(contenido)
         .width(Length::Fixed(ancho))
         .style(|_theme| container::Style {
-            background: Some(tema::card().into()),
+            background: Some(tema::material_fondo(tema::card()).into()),
             border: Border {
                 radius: tema::R_POPOVER.into(),
                 width: 1.0,
-                color: tema::borde(),
+                color: tema::material_borde(tema::borde()),
             },
             ..Default::default()
         })

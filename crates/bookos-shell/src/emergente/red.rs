@@ -646,7 +646,7 @@ impl Red {
         .center_y(Length::Fixed(lista::FILA))
         .padding([0, 12])
         .style(move |_: &iced_widget::Theme| container::Style {
-            background: Some(tema::elevado().into()),
+            background: Some(control::fondo_bloque(tema::elevado()).into()),
             border: Border {
                 radius: tema::R_CONTROL.into(),
                 width: 1.5,
@@ -662,8 +662,8 @@ impl Red {
     /// ventana no salen: pulsarlas en su centro no caería en ellas.
     // añadido en la 0.2.2
     pub fn accesible(&self) -> Vec<super::FilaAccesible> {
-        use accesskit::Role;
         use super::FilaAccesible as F;
+        use accesskit::Role;
         let mut v = vec![F {
             id: "interruptor".into(),
             rol: Role::Switch,
@@ -678,7 +678,11 @@ impl Red {
             marcada: Some(self.encendida),
             seleccionada: false,
         }];
-        let (x0, y0, alto) = (lista::MARGEN + control::GRUPO, self.y_lista(), self.alto_lista());
+        let (x0, y0, alto) = (
+            lista::MARGEN + control::GRUPO,
+            self.y_lista(),
+            self.alto_lista(),
+        );
         for c in self.colocar() {
             let y = y0 + c.y - self.desplazamiento;
             if y < y0 || y + c.alto > y0 + alto + 0.5 {
@@ -979,11 +983,10 @@ mod tests {
             red("Vecina", 50, false, false, "WPA2"),
         ]);
         r.señalada.señalar(Some(1));
-        assert!(r
-            .aplicar(
-                json!({"enabled": true, "networks": [red("Casa", 80, false, false, "WPA2")]}),
-                None,
-            ));
+        assert!(r.aplicar(
+            json!({"enabled": true, "networks": [red("Casa", 80, false, false, "WPA2")]}),
+            None,
+        ));
         assert_eq!(r.señalada.actual(), None);
 
         r.activar(0);

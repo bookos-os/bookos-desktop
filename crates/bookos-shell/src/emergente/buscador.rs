@@ -34,11 +34,12 @@
 //! fijas sería indirección sin nadie a quien servir. Cuando haya una cuarta que
 //! venga de fuera del binario, ese será el momento.
 //!
-//! ## Lo que no hace
+//! ## Lo que aprende
 //!
-//! No guarda historial ni aprende de lo que eliges. Ordenar por uso reciente
-//! obliga a escribir en disco en cada pulsación de Intro, y sin medir si
-//! molesta no se paga.
+//! Lo que eliges, cuándo y qué escribiste para llegar ahí: ver
+//! [`super::memoria_buscador`]. Con el campo vacío ofrece lo que sueles abrir
+//! a esta hora; con algo escrito, lo que ya elegiste con ese principio va
+//! delante.
 
 use iced_core::alignment::Vertical;
 use iced_core::{Border, Color, Length};
@@ -50,6 +51,7 @@ use crate::view::PanelElement;
 use crate::{Accion, PanelData, apps};
 
 use super::control::{self, ENTRE_BARRA, ICONO_BARRA};
+use super::memoria_buscador::{ELECCIONES_MINIMAS, Memoria};
 use super::{Ancla, FilaAccesible, Tecla, t};
 
 /// Ancho de referencia del diálogo. El valor real se adapta a la pantalla
@@ -122,7 +124,14 @@ impl Colores {
             .map(std::path::PathBuf::from)
             .and_then(|dir| std::fs::read_to_string(dir.join(".config/bookos/palette.json")).ok())
             .and_then(|json| Self::desde_json(&json, tema::es_claro()));
-        paleta.unwrap_or(respaldo)
+        let mut colores = paleta.unwrap_or(respaldo);
+        if tema::cristal() {
+            colores.tarjeta = tema::cristal_superficie();
+            colores.borde = tema::cristal_borde();
+            colores.divisor = tema::cristal_borde();
+            colores.hover = tema::cristal_hover();
+        }
+        colores
     }
 
     // 0.1.0
@@ -276,6 +285,19 @@ pub enum Resultado {
 }
 
 impl Resultado {
+    /// Con qué se recuerda haberlo elegido. Las apps usan su `exec`, la misma
+    /// clave que `usos.conf`. Lo que cambia cada vez (un cálculo, un nivel) no
+    /// se recuerda: adelantarlo no ayudaría.
+    // añadido en la 0.2.3
+    fn clave(&self) -> Option<String> {
+        match self {
+            Self::App { exec, .. } => Some(exec.clone()),
+            Self::Accion { nombre, .. } => Some(format!("accion:{nombre}")),
+            Self::Archivo { ruta, .. } => Some(format!("archivo:{}", ruta.to_string_lossy())),
+            _ => None,
+        }
+    }
+
     // 0.1.0
     fn nombre(&self) -> &str {
         match self {
@@ -351,7 +373,10 @@ impl Resultado {
                 que: Que::Brillo,
                 valor,
                 ..
-            } => format!("{} · {valor} %", t("Pantalla integrada", "Built-in display")),
+            } => format!(
+                "{} · {valor} %",
+                t("Pantalla integrada", "Built-in display")
+            ),
             Self::Nivel {
                 que: Que::Volumen,
                 valor,
@@ -466,6 +491,8 @@ pub struct Buscador {
     /// Lanzamientos por `exec`, los mismos que ordenan el launchpad: entre dos
     /// que encajan igual de bien va primero la que usas.
     usos: std::collections::HashMap<String, u32>,
+    // añadido en la 0.2.3
+    memoria: Memoria,
     /// `(exec, app_id)` de lo que tiene ventana, sacado del dock al abrir.
     abiertas: Vec<(String, String)>,
     resultados: Vec<Resultado>,
@@ -525,6 +552,7 @@ impl Buscador {
             en_curso: None,
             apps,
             usos: crate::config::cargar_usos(),
+            memoria: Memoria::cargar(),
             abiertas,
             resultados: Vec::new(),
             seleccion: 0,
@@ -635,7 +663,13 @@ impl Buscador {
         self.resultados = match self.ambito {
             _ if mencion.is_some() => mencion.unwrap_or_default(),
             Ambito::Todo => {
-                let mut lista = resultados(&self.apps, &self.usos, &self.abiertas, &self.consulta);
+                let mut lista = resultados(
+                    &self.apps,
+                    &self.usos,
+                    &self.memoria,
+                    &self.abiertas,
+                    &self.consulta,
+                );
                 lista.extend(puertas(&self.consulta, lista.len()));
                 if let Some(nivel) = self.nivel_para() {
                     // El atajo que abre la tarjeta del mismo nombre sobra: la
@@ -792,7 +826,10 @@ impl Buscador {
     // añadido en la 0.2.2
     fn surco(&self) -> (f32, f32) {
         let x0 = X_TEXTO + ICONO_BARRA + ENTRE_BARRA;
-        (x0, self.ancho - DERECHA_FILA - (ICONO_BARRA + ENTRE_BARRA) - x0)
+        (
+            x0,
+            self.ancho - DERECHA_FILA - (ICONO_BARRA + ENTRE_BARRA) - x0,
+        )
     }
 
     /// ¿Cae `(x, y)` en la barra de la fila elegida, con la holgura de un
@@ -843,6 +880,17 @@ impl Buscador {
         let (que, base) = (*que, self.nivel_visto(*que, *valor));
         let nuevo = (i16::from(base) + paso).clamp(i16::from(que.minimo()), 100) as u8;
         self.pendiente = Some((que, nuevo));
+    }
+
+    // añadido en la 0.2.3
+    fn aprender(&mut self, i: usize) {
+        let Some(clave) = self.resultados.get(i).and_then(Resultado::clave) else {
+            return;
+        };
+        self.memoria.apuntar(&clave, &self.consulta);
+        if let Err(err) = self.memoria.guardar() {
+            tracing::warn!("no se pudo guardar lo aprendido por el buscador: {err}");
+        }
     }
 
     fn iniciar_confirmacion(&mut self, titulo: String) {
@@ -931,6 +979,7 @@ impl Buscador {
             return None;
         }
         let accion = self.resultados.get(i)?.accion().map(aplicar)?;
+        self.aprender(i);
         if matches!(self.resultados.get(i), Some(Resultado::Dato { .. })) {
             self.elegir(i);
             self.iniciar_confirmacion(
@@ -1257,7 +1306,11 @@ impl Buscador {
                 .map(aplicar)
             {
                 Some(accion) => {
-                    if matches!(self.resultados.get(self.seleccion), Some(Resultado::Dato { .. })) {
+                    self.aprender(self.seleccion);
+                    if matches!(
+                        self.resultados.get(self.seleccion),
+                        Some(Resultado::Dato { .. })
+                    ) {
                         self.iniciar_confirmacion(
                             t("Copiado al portapapeles", "Copied to clipboard").to_string(),
                         );
@@ -1310,8 +1363,10 @@ impl Buscador {
                 _ => None,
             })
             .collect();
-        let rutas_nuevas: Vec<std::path::PathBuf> =
-            rutas.into_iter().filter(|r| vistas.insert(r.clone())).collect();
+        let rutas_nuevas: Vec<std::path::PathBuf> = rutas
+            .into_iter()
+            .filter(|r| vistas.insert(r.clone()))
+            .collect();
         let hay_alguna = !rutas_nuevas.is_empty()
             || self
                 .resultados
@@ -1389,7 +1444,10 @@ impl Buscador {
         let mide = |t: &str| crate::widget::ancho_de(t, TEXTO_CAMPO);
         let pos = self.cursor.min(self.consulta.len());
         if mide(&self.consulta) <= cabe {
-            return (self.consulta[..pos].to_string(), self.consulta[pos..].to_string());
+            return (
+                self.consulta[..pos].to_string(),
+                self.consulta[pos..].to_string(),
+            );
         }
         let bordes: Vec<usize> = self
             .consulta
@@ -1692,14 +1750,12 @@ impl Buscador {
         .max(120.0);
         let nombre = recortar_ancho(resultado.nombre(), ancho_texto, 15.0);
         let escrito = self.consulta.trim();
-        let marcadas = if self.ambito == Ambito::Todo
-            && !escrito.is_empty()
-            && !escrito.starts_with('@')
-        {
-            prefijo_coincidente(&nombre, escrito)
-        } else {
-            0
-        };
+        let marcadas =
+            if self.ambito == Ambito::Todo && !escrito.is_empty() && !escrito.starts_with('@') {
+                prefijo_coincidente(&nombre, escrito)
+            } else {
+                0
+            };
         let titulo: PanelElement<'a> = if marcadas == 0 {
             text(nombre).size(15.0).color(colores.texto).into()
         } else {
@@ -1732,6 +1788,9 @@ impl Buscador {
             )
             .center_x(Length::Fixed(24.0))
             .center_y(Length::Fixed(22.0))
+            // center_y centra la caja de línea, no la tinta: «↵» se dibuja a la
+            // altura de la x y quedaba ~2,5 pt por encima del centro.
+            .padding(iced_core::Padding::ZERO.top(3.0))
             .style(move |_theme| container::Style {
                 background: Some(tarjeta.into()),
                 border: Border {
@@ -1769,7 +1828,13 @@ impl Buscador {
             _ => linea.into(),
         };
         let mut cuerpo = column![linea];
-        if let (true, Resultado::Nivel { que, valor, glifo, .. }) = (i == self.seleccion, resultado) {
+        if let (
+            true,
+            Resultado::Nivel {
+                que, valor, glifo, ..
+            },
+        ) = (i == self.seleccion, resultado)
+        {
             cuerpo = cuerpo.push(self.barra(*que, self.nivel_visto(*que, *valor), glifo.as_ref()));
         }
         let fila = container(cuerpo)
@@ -1840,7 +1905,9 @@ impl Buscador {
                         .size(15.0)
                         .font(super::control::peso(iced_core::font::Weight::Semibold))
                         .color(colores.texto),
-                    text(t("Aplicado", "Applied")).size(12.0).color(colores.secundario),
+                    text(t("Aplicado", "Applied"))
+                        .size(12.0)
+                        .color(colores.secundario),
                 ],
             ]
             .align_y(Vertical::Center),
@@ -2222,6 +2289,19 @@ fn escapar_regex(texto: &str) -> String {
 }
 
 // añadido en la 0.2.2
+// añadido en la 0.2.3
+fn resultado_atajo(atajo: Atajo) -> Resultado {
+    Resultado::Accion {
+        nombre: atajo.nombre,
+        detalle: atajo.detalle.to_string(),
+        icono: match atajo.accion {
+            Accion::Apariencia { .. } => crate::icono::insignia_con(atajo.icono, COLOR_TEMAS),
+            _ => insignia(atajo.icono),
+        },
+        accion: atajo.accion,
+    }
+}
+
 fn resultado_archivo(ruta: std::path::PathBuf) -> Resultado {
     let icono = if ruta.is_dir() {
         icono::cargar("folder")
@@ -2251,6 +2331,7 @@ fn ancho_para(pantalla_logica: f32) -> f32 {
 fn resultados(
     apps: &[apps::App],
     usos: &std::collections::HashMap<String, u32>,
+    memoria: &Memoria,
     abiertas: &[(String, String)],
     consulta: &str,
 ) -> Vec<Resultado> {
@@ -2261,18 +2342,39 @@ fn resultados(
             .map(|(_, id)| id.clone())
     };
     let consulta = consulta.trim();
-    // Con el campo vacío, lo que más abres: es lo que se busca casi siempre, y
-    // así Meta+Espacio e Intro relanza tu aplicación de cada día.
+    // Lanzamientos de siempre (de cualquier sitio) más lo elegido aquí hace
+    // poco y a esta hora. Un lanzamiento vale como un cuarto de elección de
+    // hoy: si no, las cuentas de meses de `usos.conf` tapaban lo reciente.
+    let peso = |clave: &str| usos.get(clave).copied().unwrap_or(0) * 10 + memoria.puntos(clave);
+    // Con el campo vacío, lo que sueles abrir a esta hora: es lo que se busca
+    // casi siempre, y así Meta+Espacio e Intro relanza lo de cada momento.
     if consulta.is_empty() {
-        let mut usadas: Vec<(&apps::App, u32)> = apps
+        let mut sugeridas: Vec<(u32, Resultado)> = apps
             .iter()
-            .filter_map(|app| Some((app, *usos.get(&app.exec)?)))
+            .filter_map(|app| {
+                let p = peso(&app.exec);
+                (p > 0).then(|| (p, resultado_app(app, app_id(&app.exec))))
+            })
             .collect();
-        usadas.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.nombre.cmp(&b.0.nombre)));
-        return usadas
+        let atajos = atajos();
+        for (clave, p) in memoria.claves() {
+            if let Some(nombre) = clave.strip_prefix("accion:")
+                && let Some(atajo) = atajos.iter().find(|a| a.nombre == nombre)
+            {
+                sugeridas.push((p, resultado_atajo(atajo.clone())));
+            } else if let Some(ruta) = clave.strip_prefix("archivo:") {
+                // Un archivo borrado o movido no se ofrece: Intro no abriría nada.
+                let ruta = std::path::PathBuf::from(ruta);
+                if ruta.exists() {
+                    sugeridas.push((p, resultado_archivo(ruta)));
+                }
+            }
+        }
+        sugeridas.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.nombre().cmp(b.1.nombre())));
+        return sugeridas
             .into_iter()
             .take(SUGERENCIAS)
-            .map(|(app, _)| resultado_app(app, app_id(&app.exec)))
+            .map(|(_, r)| r)
             .collect();
     }
     // Con `>` delante no se busca nada: es una orden, tal cual, con sus
@@ -2313,13 +2415,29 @@ fn resultados(
     // dentro de eso lo que ya está abierto y luego lo más usado. Antes salía
     // una sola acción y siempre delante: «son» daba Sonido, pero «so» ya no
     // daba nada.
-    let mut encajan: Vec<(bool, bool, std::cmp::Reverse<u32>, u32, Resultado)> = apps
+    //
+    // Delante de todo, lo que ya elegiste escribiendo esto mismo: si «te» te
+    // llevó dos veces a Telegram, la tercera no se discute con Terminal.
+    let aprendida = |clave: &str| {
+        let n = memoria.elecciones(consulta, clave);
+        std::cmp::Reverse(if n >= ELECCIONES_MINIMAS { n } else { 0 })
+    };
+    #[allow(clippy::type_complexity)]
+    let mut encajan: Vec<(
+        std::cmp::Reverse<u32>,
+        bool,
+        bool,
+        std::cmp::Reverse<u32>,
+        u32,
+        Resultado,
+    )> = apps
         .iter()
         .filter_map(|app| {
             let p = apps::puntuar(app, consulta)?;
-            let n = usos.get(&app.exec).copied().unwrap_or(0);
+            let n = peso(&app.exec);
             let abierta = app_id(&app.exec);
             Some((
+                aprendida(&app.exec),
                 p > 3,
                 abierta.is_none(),
                 std::cmp::Reverse(n),
@@ -2330,32 +2448,24 @@ fn resultados(
         .collect();
     encajan.extend(atajos().into_iter().filter_map(|atajo| {
         let p = puntuar_atajo(&atajo, consulta)?;
+        let clave = format!("accion:{}", atajo.nombre);
         let n = match &atajo.accion {
-            Accion::Lanzar(exec) => usos.get(exec).copied().unwrap_or(0),
+            Accion::Lanzar(exec) => peso(exec),
             _ => 0,
-        };
+        } + memoria.puntos(&clave);
         Some((
+            aprendida(&clave),
             p > 3,
             true,
             std::cmp::Reverse(n),
             p,
-            Resultado::Accion {
-                nombre: atajo.nombre,
-                detalle: atajo.detalle.to_string(),
-                icono: match atajo.accion {
-                    Accion::Apariencia { .. } => {
-                        crate::icono::insignia_con(atajo.icono, COLOR_TEMAS)
-                    }
-                    _ => insignia(atajo.icono),
-                },
-                accion: atajo.accion,
-            },
+            resultado_atajo(atajo),
         ))
     }));
     encajan.sort_by(|a, b| {
-        (a.0, a.1, a.2, a.3)
-            .cmp(&(b.0, b.1, b.2, b.3))
-            .then_with(|| a.4.nombre().cmp(b.4.nombre()))
+        (a.0, a.1, a.2, a.3, a.4)
+            .cmp(&(b.0, b.1, b.2, b.3, b.4))
+            .then_with(|| a.5.nombre().cmp(b.5.nombre()))
     });
     lista.extend(encajan.into_iter().take(MAXIMO).map(|(.., r)| r));
 
@@ -2394,6 +2504,7 @@ fn resultado_app(app: &apps::App, abierta: Option<String>) -> Resultado {
 }
 
 /// Una acción del escritorio que se puede pedir por su nombre.
+#[derive(Clone)]
 struct Atajo {
     nombre: String,
     detalle: &'static str,
@@ -2487,7 +2598,13 @@ fn atajos() -> Vec<Atajo> {
                 )
             },
             "apariencia",
-            &["efectos", "animaciones", "desenfoque", "effects", "animations"],
+            &[
+                "efectos",
+                "animaciones",
+                "desenfoque",
+                "effects",
+                "animations",
+            ],
             Accion::AlternarEfectos,
         ),
         atajo(
@@ -2496,7 +2613,10 @@ fn atajos() -> Vec<Atajo> {
             } else {
                 t("Encender luz nocturna", "Turn on night light")
             },
-            t("Tono cálido en la pantalla", "Warm screen color temperature"),
+            t(
+                "Tono cálido en la pantalla",
+                "Warm screen color temperature",
+            ),
             "noche",
             &["luz nocturna", "night", "calido", "warm"],
             Accion::LuzNocturna(!nocturna),
@@ -2514,16 +2634,28 @@ fn atajos() -> Vec<Atajo> {
         ),
         atajo(
             t("Captura de pantalla", "Screenshot"),
-            t("Elegir zona, ventana o pantalla", "Select area, window or screen"),
+            t(
+                "Elegir zona, ventana o pantalla",
+                "Select area, window or screen",
+            ),
             "captura",
             &["screenshot", "capturar", "foto"],
             Accion::AbrirCaptura,
         ),
         atajo(
             t("Vista de escritorios", "Desktops overview"),
-            t("Todos los escritorios y sus ventanas", "All desktops and open windows"),
+            t(
+                "Todos los escritorios y sus ventanas",
+                "All desktops and open windows",
+            ),
             "control",
-            &["escritorios", "mission control", "ventanas", "desktops", "overview"],
+            &[
+                "escritorios",
+                "mission control",
+                "ventanas",
+                "desktops",
+                "overview",
+            ],
             Accion::VistaEscritorios,
         ),
         atajo(
@@ -2542,14 +2674,20 @@ fn atajos() -> Vec<Atajo> {
         ),
         atajo(
             t("Borrar notificaciones", "Clear notifications"),
-            t("Vaciar el centro de notificaciones", "Empty notification center"),
+            t(
+                "Vaciar el centro de notificaciones",
+                "Empty notification center",
+            ),
             "papelera",
             &["limpiar notificaciones", "clear notifications"],
             Accion::BorrarNotificaciones,
         ),
         atajo(
             t("Acerca de este equipo", "About this computer"),
-            t("Versión de BookOS y hardware", "BookOS version and hardware"),
+            t(
+                "Versión de BookOS y hardware",
+                "BookOS version and hardware",
+            ),
             "acerca",
             &["sistema", "version", "about"],
             Accion::Acerca,
@@ -2591,7 +2729,10 @@ fn atajos() -> Vec<Atajo> {
         ),
         tarjeta(
             t("Energía", "Power"),
-            t("Batería y perfil de rendimiento", "Battery and performance profile"),
+            t(
+                "Batería y perfil de rendimiento",
+                "Battery and performance profile",
+            ),
             "bateria-carga",
             &["energia", "bateria", "power", "battery", "rendimiento"],
             // El widget se llama «bateria»: con «energia», que era lo que
@@ -3245,7 +3386,12 @@ mod pruebas {
     fn la_arroba_lista_los_ambitos_y_intro_entra_en_uno() {
         let todos = buscador_con("@");
         assert_eq!(todos.resultados.len(), 2);
-        assert!(todos.resultados.iter().all(|r| matches!(r, Resultado::Mencion { .. })));
+        assert!(
+            todos
+                .resultados
+                .iter()
+                .all(|r| matches!(r, Resultado::Mencion { .. }))
+        );
         let mut b = buscador_con("@zen");
         assert_eq!(b.resultados.len(), 1);
         assert!(matches!(
@@ -3272,7 +3418,10 @@ mod pruebas {
         // La segunda fila empieza donde acaba la ampliada.
         let y1 = b.y_lista() + FILA + BARRA_EXTRA + 1.0;
         assert_eq!(b.fila_en(100.0, y1), Some(1));
-        assert!(matches!(b.tecla(crate::TeclaPulsada::Intro), Tecla::Consumida));
+        assert!(matches!(
+            b.tecla(crate::TeclaPulsada::Intro),
+            Tecla::Consumida
+        ));
         b.tecla(crate::TeclaPulsada::Izquierda);
         assert_eq!(b.pendiente, Some((que, valor.saturating_sub(5).max(5))));
         match b.tecla(crate::TeclaPulsada::Intro) {
@@ -3368,7 +3517,10 @@ mod pruebas {
 
     #[test]
     fn el_detalle_de_una_app_no_ensena_el_exec_crudo() {
-        let mut a = app("Navegador", "flatpak run --branch=stable org.mozilla.firefox");
+        let mut a = app(
+            "Navegador",
+            "flatpak run --branch=stable org.mozilla.firefox",
+        );
         let sin_desc = resultado_app(&a, None);
         assert!(!sin_desc.detalle().contains("flatpak run"));
         a.detalle = Some("Navega por la web".into());
@@ -3408,7 +3560,7 @@ mod pruebas {
     #[test]
     fn una_app_que_casa_gana_al_binario_del_path() {
         let apps = [app("Sh", "mi-sh")];
-        let lista = resultados(&apps, &Default::default(), &[], "sh");
+        let lista = resultados(&apps, &Default::default(), &Memoria::default(), &[], "sh");
         assert!(matches!(&lista[0], Resultado::App { nombre, .. } if nombre == "Sh"));
     }
 
@@ -3435,13 +3587,28 @@ mod pruebas {
 
     #[test]
     fn sin_consulta_no_hay_lista() {
-        assert!(resultados(&[app("Konsole", "konsole")], &Default::default(), &[], "").is_empty());
+        assert!(
+            resultados(
+                &[app("Konsole", "konsole")],
+                &Default::default(),
+                &Memoria::default(),
+                &[],
+                ""
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn el_prefijo_manda_ejecutar_sin_buscar_aplicaciones() {
         let apps = [app("Konsole", "konsole")];
-        let lista = resultados(&apps, &Default::default(), &[], "> ls -la");
+        let lista = resultados(
+            &apps,
+            &Default::default(),
+            &Memoria::default(),
+            &[],
+            "> ls -la",
+        );
         assert_eq!(lista.len(), 1, "con `>` solo hay orden");
         assert!(matches!(&lista[0], Resultado::Comando(o) if o == "ls -la"));
     }
@@ -3449,7 +3616,7 @@ mod pruebas {
     #[test]
     fn una_aplicacion_se_encuentra_por_su_nombre() {
         let apps = [app("Konsole", "konsole"), app("Kate", "kate")];
-        let lista = resultados(&apps, &Default::default(), &[], "kon");
+        let lista = resultados(&apps, &Default::default(), &Memoria::default(), &[], "kon");
         assert!(
             matches!(&lista[0], Resultado::App { nombre, .. } if nombre == "Konsole"),
             "la que empieza por lo escrito va primera"
@@ -3459,7 +3626,7 @@ mod pruebas {
     /// `sh` existe en cualquier Linux, así que esto no depende de la máquina.
     #[test]
     fn un_ejecutable_del_path_se_ofrece_como_comando() {
-        let lista = resultados(&[], &Default::default(), &[], "sh");
+        let lista = resultados(&[], &Default::default(), &Memoria::default(), &[], "sh");
         assert!(
             lista
                 .iter()
@@ -3478,7 +3645,13 @@ mod pruebas {
 
     #[test]
     fn los_comandos_del_escritorio_son_acciones_controladas() {
-        let lista = resultados(&[], &Default::default(), &[], t("bloquear", "lock"));
+        let lista = resultados(
+            &[],
+            &Default::default(),
+            &Memoria::default(),
+            &[],
+            t("bloquear", "lock"),
+        );
         assert!(matches!(
             lista.first(),
             Some(Resultado::Accion {
@@ -3493,7 +3666,7 @@ mod pruebas {
     #[test]
     fn los_efectos_se_encuentran_por_lo_que_quitan() {
         for consulta in ["efectos", "animaciones", "desenfoque"] {
-            let lista = resultados(&[], &Default::default(), &[], consulta);
+            let lista = resultados(&[], &Default::default(), &Memoria::default(), &[], consulta);
             assert!(
                 matches!(
                     lista.first(),
@@ -3516,7 +3689,7 @@ mod pruebas {
         ];
         let usos =
             std::collections::HashMap::from([("kate".to_string(), 2), ("konsole".to_string(), 9)]);
-        let nombres: Vec<_> = resultados(&apps, &usos, &[], "")
+        let nombres: Vec<_> = resultados(&apps, &usos, &Memoria::default(), &[], "")
             .iter()
             .map(|r| r.nombre().to_string())
             .collect();
@@ -3524,10 +3697,39 @@ mod pruebas {
     }
 
     #[test]
+    fn lo_elegido_con_el_mismo_principio_va_delante() {
+        let apps = [app("Telegram", "telegram"), app("Terminal", "terminal")];
+        let usos = std::collections::HashMap::from([("terminal".to_string(), 50)]);
+        let mut memoria = Memoria::default();
+        memoria.apuntar("telegram", "tele");
+        let lista = resultados(&apps, &usos, &memoria, &[], "te");
+        assert_eq!(lista[0].nombre(), "Terminal", "una sola vez no reordena");
+        memoria.apuntar("telegram", "te");
+        let lista = resultados(&apps, &usos, &memoria, &[], "te");
+        assert_eq!(lista[0].nombre(), "Telegram");
+    }
+
+    #[test]
+    fn el_campo_vacio_ofrece_tambien_acciones_aprendidas() {
+        let apps = [app("Kate", "kate")];
+        let usos = std::collections::HashMap::from([("kate".to_string(), 1)]);
+        let mut memoria = Memoria::default();
+        let nombre = t("Modo oscuro", "Dark mode");
+        for _ in 0..3 {
+            memoria.apuntar(&format!("accion:{nombre}"), "osc");
+        }
+        let nombres: Vec<_> = resultados(&apps, &usos, &memoria, &[], "")
+            .iter()
+            .map(|r| r.nombre().to_string())
+            .collect();
+        assert_eq!(nombres, [nombre, "Kate"]);
+    }
+
+    #[test]
     fn entre_dos_que_encajan_igual_va_la_mas_usada() {
         let apps = [app("Kate", "kate"), app("Konsole", "konsole")];
         let usos = std::collections::HashMap::from([("konsole".to_string(), 5)]);
-        let lista = resultados(&apps, &usos, &[], "k");
+        let lista = resultados(&apps, &usos, &Memoria::default(), &[], "k");
         assert_eq!(lista[0].nombre(), "Konsole");
     }
 
@@ -3546,7 +3748,7 @@ mod pruebas {
                 t("Captura de pantalla", "Screenshot"),
             ),
         ] {
-            let lista = resultados(&[], &Default::default(), &[], consulta);
+            let lista = resultados(&[], &Default::default(), &Memoria::default(), &[], consulta);
             assert!(
                 lista.iter().any(|r| r.nombre().contains(buscada)),
                 "«{consulta}» no encuentra «{buscada}»"
@@ -3556,7 +3758,13 @@ mod pruebas {
 
     #[test]
     fn energia_abre_la_tarjeta_de_la_bateria() {
-        let lista = resultados(&[], &Default::default(), &[], t("energía", "power"));
+        let lista = resultados(
+            &[],
+            &Default::default(),
+            &Memoria::default(),
+            &[],
+            t("energía", "power"),
+        );
         assert!(lista.iter().any(|r| matches!(
             r,
             Resultado::Accion {
@@ -3571,7 +3779,13 @@ mod pruebas {
     fn una_app_abierta_va_delante_y_se_muestra() {
         let apps = [app("Kate", "kate"), app("Konsole", "konsole")];
         let abiertas = [("konsole".to_string(), "org.kde.konsole".to_string())];
-        let lista = resultados(&apps, &Default::default(), &abiertas, "k");
+        let lista = resultados(
+            &apps,
+            &Default::default(),
+            &Memoria::default(),
+            &abiertas,
+            "k",
+        );
         assert_eq!(lista[0].nombre(), "Konsole");
         assert_eq!(
             lista[0].accion(),

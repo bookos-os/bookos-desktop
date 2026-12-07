@@ -1,6 +1,10 @@
 //! Los medidores de texto del panel: el monitor del sistema, el tráfico de red
 //! y el consumo de la batería.
 //!
+//! Cada uno lleva delante un icono que dice el nivel por su relleno, como la
+//! batería: el chip se llena con la CPU, el rayo con los vatios y las flechas
+//! del tráfico se encienden cuando hay datos en ese sentido.
+//!
 //! No hay tarjeta detrás: son para mirar, no para pulsar. Por eso comparten
 //! una sola estructura —lo único que cambia es qué leen y cómo lo escriben— en
 //! vez de un módulo por widget.
@@ -17,7 +21,18 @@ use iced_widget::text;
 
 use crate::tema;
 use crate::view::{PanelElement, TEXT};
-use crate::widget::{Widget, ancho_de};
+use crate::widget::{Capas, Entrada, TENUE, Widget, ancho_de};
+
+/// Entre el icono y la cifra: el mismo que separa la batería de su tiempo.
+const HUECO_ICONO: f32 = 5.0;
+
+/// Los vatios que llenan el rayo. Este equipo (Lunar Lake) pasa de 25 W solo
+/// a plena carga; con una escala mayor el rayo no se llenaría nunca.
+const VATIOS_LLENO: f64 = 28.0;
+
+/// Por debajo de esto una flecha del tráfico se queda tenue: un portátil
+/// ocioso siempre mueve algún byte (mDNS, NTP) y no es «hay tráfico».
+const TRAFICO_QUIETO: f64 = 2048.0;
 
 /// Cada cuánto vuelven a leer. Un intervalo menor hace bailar los dígitos sin
 /// aportar información, y uno mayor deja el porcentaje de CPU obsoleto.
@@ -38,6 +53,18 @@ pub struct Medidor {
     cpu: Option<(u64, u64)>,
     /// Bytes recibidos y enviados, y cuándo se leyeron, por la misma razón.
     red: Option<(u64, u64, Instant)>,
+    /// El icono: chip, rayo o flechas, según el tipo.
+    // 0.2.4
+    capas: Option<Capas>,
+    dibujado: bool,
+}
+
+/// Opacidades de un icono con relleno en cuartos: lo de debajo (patas o nada),
+/// el cuerpo tenue y los cuatro cuartos encendidos hasta `fraccion`.
+// 0.2.4
+fn cuartos(fraccion: f64) -> [f32; 4] {
+    let n = (fraccion.clamp(0.0, 1.0) * 4.0).ceil() as usize;
+    std::array::from_fn(|i| if i < n { 1.0 } else { 0.0 })
 }
 
 impl Medidor {
@@ -62,20 +89,50 @@ impl Medidor {
             texto: String::new(),
             cpu: None,
             red: None,
+            capas: match tipo {
+                Tipo::Monitor => Capas::nuevas(&[
+                    ("panel/chip-patas", Entrada::Funde),
+                    ("panel/chip", Entrada::Funde),
+                    ("panel/chip-1", Entrada::Funde),
+                    ("panel/chip-2", Entrada::Funde),
+                    ("panel/chip-3", Entrada::Funde),
+                    ("panel/chip-4", Entrada::Funde),
+                ]),
+                Tipo::Trafico => Capas::nuevas(&[
+                    ("panel/flecha-baja", Entrada::Funde),
+                    ("panel/flecha-sube", Entrada::Funde),
+                ]),
+                Tipo::Consumo => Capas::nuevas(&[
+                    ("panel/rayo", Entrada::Funde),
+                    ("panel/rayo-1", Entrada::Funde),
+                    ("panel/rayo-2", Entrada::Funde),
+                    ("panel/rayo-3", Entrada::Funde),
+                    ("panel/rayo-4", Entrada::Funde),
+                ]),
+            },
+            dibujado: false,
         };
         medidor.refrescar();
         medidor
     }
 
-    fn leer(&mut self) -> String {
+    /// El texto y la opacidad de cada capa del icono.
+    // modified 0.2.4 -- también el nivel del icono
+    fn leer(&mut self) -> (String, Vec<f32>) {
         match self.tipo {
             Tipo::Monitor => self.leer_monitor(),
             Tipo::Trafico => self.leer_trafico(),
-            Tipo::Consumo => leer_consumo().map_or_else(String::new, |w| format!("{} W", coma(w))),
+            Tipo::Consumo => {
+                let vatios = leer_consumo();
+                let mut capas = vec![TENUE];
+                capas.extend(cuartos(vatios.unwrap_or(0.0) / VATIOS_LLENO));
+                let texto = vatios.map_or_else(String::new, |w| format!("{} W", coma(w)));
+                (texto, capas)
+            }
         }
     }
 
-    fn leer_monitor(&mut self) -> String {
+    fn leer_monitor(&mut self) -> (String, Vec<f32>) {
         let ahora = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|t| parsear_cpu(&t));
@@ -96,30 +153,40 @@ impl Medidor {
         if let Some(grados) = temperatura() {
             partes.push(format!("{grados}°"));
         }
-        partes.join(" · ")
+        let mut capas = vec![1.0, TENUE];
+        capas.extend(cuartos(uso as f64 / 100.0));
+        (partes.join(" · "), capas)
     }
 
-    fn leer_trafico(&mut self) -> String {
+    // modified 0.2.4 -- las flechas pasan al icono
+    fn leer_trafico(&mut self) -> (String, Vec<f32>) {
         let Some((rx, tx)) = std::fs::read_to_string("/proc/net/dev")
             .ok()
             .and_then(|t| parsear_red(&t))
         else {
-            return String::new();
+            return (String::new(), vec![TENUE, TENUE]);
         };
         let ahora = Instant::now();
-        let texto = match self.red {
+        let (bajada, subida) = match self.red {
             Some((rx0, tx0, desde)) => {
                 let segundos = ahora.duration_since(desde).as_secs_f64().max(0.001);
                 // Un contador que baja —se reinició una interfaz— es 0, no un
                 // desbordamiento que dé exabytes por segundo.
-                let bajada = rx.saturating_sub(rx0) as f64 / segundos;
-                let subida = tx.saturating_sub(tx0) as f64 / segundos;
-                format!("↓ {}  ↑ {}", velocidad(bajada), velocidad(subida))
+                (
+                    rx.saturating_sub(rx0) as f64 / segundos,
+                    tx.saturating_sub(tx0) as f64 / segundos,
+                )
             }
-            None => format!("↓ {}  ↑ {}", velocidad(0.0), velocidad(0.0)),
+            None => (0.0, 0.0),
         };
         self.red = Some((rx, tx, ahora));
-        texto
+        let flecha = |b: f64| if b > TRAFICO_QUIETO { 1.0 } else { TENUE };
+        // Las flechas del icono van en el mismo orden que las cifras: bajada a
+        // la izquierda, subida a la derecha.
+        (
+            format!("{}  {}", velocidad(bajada), velocidad(subida)),
+            vec![flecha(bajada), flecha(subida)],
+        )
     }
 }
 
@@ -143,13 +210,25 @@ impl Widget for Medidor {
     }
 
     // añadido en la 0.2.0
+    // modified 0.2.4 -- también mueve el icono
     fn refrescar(&mut self) -> bool {
-        let texto = self.leer();
-        if texto == self.texto {
+        let (texto, destinos) = self.leer();
+        let animar = std::mem::replace(&mut self.dibujado, true);
+        let antes = self.capas.as_ref().is_some_and(Capas::animando);
+        if let Some(c) = &mut self.capas {
+            c.ir_a(&destinos, animar);
+        }
+        let mueve = !antes && self.capas.as_ref().is_some_and(Capas::animando);
+        if texto == self.texto && !mueve {
             return false;
         }
         self.texto = texto;
         true
+    }
+
+    // 0.2.4
+    fn animando(&self) -> bool {
+        self.capas.as_ref().is_some_and(Capas::animando)
     }
 
     // añadido en la 0.2.0
@@ -158,16 +237,25 @@ impl Widget for Medidor {
     }
 
     // añadido en la 0.2.0
+    // modified 0.2.4 -- con el icono delante
     fn ancho(&self) -> f32 {
-        ancho_de(&self.texto, tema::T_CUERPO)
+        if self.texto.is_empty() {
+            return 0.0;
+        }
+        tema::ICONO_PANEL + HUECO_ICONO + ancho_de(&self.texto, tema::T_CUERPO)
     }
 
     // añadido en la 0.2.0
+    // modified 0.2.4 -- con el icono delante
     fn ver(&self) -> PanelElement<'_> {
-        text(self.texto.clone())
-            .size(tema::T_CUERPO)
-            .color(TEXT())
-            .into()
+        let cifra = text(self.texto.clone()).size(tema::T_CUERPO).color(TEXT());
+        match &self.capas {
+            Some(c) if !self.texto.is_empty() => iced_widget::row![c.ver(TEXT()), cifra]
+                .spacing(HUECO_ICONO)
+                .align_y(iced_core::alignment::Vertical::Center)
+                .into(),
+            _ => cifra.into(),
+        }
     }
 }
 

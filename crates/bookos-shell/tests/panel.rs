@@ -112,6 +112,25 @@ fn dibuja_los_estados_en_su_sitio() {
     );
 }
 
+#[test]
+fn el_reloj_central_se_dibuja_y_recibe_el_clic_en_el_centro() {
+    let mut shell = Shell::con_config(
+        ANCHO,
+        1.0,
+        Config {
+            centro: Some("reloj".into()),
+            derecha: Vec::new(),
+            ..Config::default()
+        },
+    );
+    let (w, h) = shell.panel_buffer_size();
+    let mut buf = vec![0; (w * h * 4) as usize];
+    shell.draw_panel(&mut buf);
+    assert!(tinta(&buf, w, h, w / 2 - 75, w / 2 + 75) > 0);
+    shell.panel_pulsado(ANCHO as f32 / 2.0, 16.0);
+    assert_eq!(shell.emergente_nombre(), Some("calendario"));
+}
+
 /// El emergente de Sonido se abre desde el icono del volumen, se dibuja y su
 /// deslizador responde al arrastre.
 ///
@@ -2386,4 +2405,71 @@ fn no_molestar_cambia_sin_cerrar_el_centro() {
         clic(&mut shell),
         Some(bookos_shell::Accion::NoMolestar(false))
     );
+}
+
+#[test]
+fn el_indicador_del_dock_deja_aire_bajo_el_icono() {
+    let mut shell = shell(1.0);
+    assert!(shell.dock_ventanas(&["org.bookos.prueba-indicador".into()]));
+    assert!(shell.dock_enfocada(Some("org.bookos.prueba-indicador")));
+    let idx = shell.dock().items().len() - 1;
+    let (_, _, w, h, _) = shell.dock_capas()[idx];
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!((w, h), (50, 60));
+
+    let mut buf = vec![0u8; w * h * 4];
+    shell.draw_dock_icono(idx, &mut buf);
+
+    let alfa = |x: usize, y: usize| buf[(y * w + x) * 4 + 3];
+    for y in 50..=55 {
+        assert_eq!(
+            alfa(25, y),
+            0,
+            "debe haber aire transparente entre el icono y la píldora en y={y}"
+        );
+    }
+    assert!(
+        alfa(25, 57) > 200,
+        "la píldora debe quedar en el fondo de la banda (y=57)"
+    );
+}
+
+#[test]
+fn pulsar_privacidad_abre_y_cierra_la_tarjeta_con_sus_apps() {
+    let mut shell = shell(1.0);
+    assert!(shell.poner_privacidad(bookos_shell::Privacidad {
+        microfono: true,
+        camara: false,
+        pantalla: true,
+    }));
+    let inicio = std::time::Instant::now();
+    while shell.panel_animando() && inicio.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    shell.poner_privacidad_usos(vec![bookos_shell::UsoPrivacidad {
+        nombre: "Discord".into(),
+        app_id: "discord".into(),
+        microfono: true,
+        pantalla: true,
+        detalle_pantalla: Some("Compartiendo ventana".into()),
+        sesion_pantalla: Some(7),
+        ..Default::default()
+    }]);
+
+    let (_, x0, x1) = shell
+        .zonas_panel()
+        .into_iter()
+        .find(|(n, _, _)| *n == "privacidad")
+        .expect("el widget privacidad tiene zona cuando hay sensores activos");
+
+    shell.panel_pulsado((x0 + x1) / 2.0, 8.0);
+    assert_eq!(shell.emergente_nombre(), Some("privacidad"));
+
+    let (w, h) = shell.emergente_buffer_size().expect("superficie de privacidad");
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    shell.draw_emergente(&mut buf);
+    assert!(tinta(&buf, w, h, 0, w) > 0, "la tarjeta de privacidad salió vacía");
+
+    shell.panel_pulsado((x0 + x1) / 2.0, 8.0);
+    assert_eq!(shell.emergente_nombre(), None);
 }

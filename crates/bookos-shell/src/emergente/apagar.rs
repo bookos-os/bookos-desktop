@@ -38,7 +38,7 @@ const HUECO_SEP: f32 = 14.0;
 const SEP: f32 = 1.0;
 const HUECO_PIE: f32 = 10.0;
 const PIE_ALTO: f32 = 44.0;
-const R_DIALOGO_CIRCULAR: f32 = 34.0;
+pub(super) const R_DIALOGO_CIRCULAR: f32 = 34.0;
 
 /// Una opción del diálogo.
 struct Opcion {
@@ -346,7 +346,7 @@ impl Apagar {
     // modified 0.2.3 -- radio 26, título 17/700, discos opacos accesibles y pie Cancelar
     pub fn view(&self) -> PanelElement<'_> {
         if let Some(c) = &self.confirmar {
-            return c.view();
+            return c.view_del_escritorio();
         }
         let mut fila = row![];
         for (i, opcion) in self.opciones.iter().enumerate() {
@@ -449,11 +449,11 @@ impl Apagar {
             .width(Length::Fixed(ANCHO))
             .clip(true)
             .style(move |_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: R_DIALOGO_CIRCULAR.into(),
                     width: borde_tarjeta,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             })

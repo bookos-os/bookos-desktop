@@ -59,6 +59,17 @@ pub const MAXIMO: usize = 12;
 /// sistema, y con un filo de 1 px: la sombra no cabe, el búfer mide la tarjeta.
 // modificado en la 0.2.3
 fn estilo_tarjeta() -> container::Style {
+    if tema::cristal() {
+        return container::Style {
+            background: Some(tema::cristal_superficie().into()),
+            border: Border {
+                radius: tema::R_TARJETA.into(),
+                width: 1.0,
+                color: tema::cristal_borde(),
+            },
+            ..Default::default()
+        };
+    }
     let fondo = if tema::es_claro() {
         tema::bg()
     } else {
@@ -277,8 +288,9 @@ impl Conmutador {
                 .wrapping(iced_core::text::Wrapping::None),
         );
         // El título repetido no dice nada: una ventana sin título propio lo
-        // hereda de la aplicación.
-        if titulo != app {
+        // hereda de la aplicación. Se comparan sin recortar: recortados, un
+        // prefijo largo común los igualaba y el título desaparecía.
+        if elegida.is_some_and(|e| e.nombre != e.app) {
             textos = textos.push(
                 text(titulo)
                     .size(tema::T_CUERPO)
@@ -397,15 +409,28 @@ impl Conmutador {
         let nombre = self
             .entradas
             .get(self.elegida)
-            .map(|e| e.nombre.clone())
+            // Un renglón recortado: con una ventana la fila mide 84 px y el
+            // título partía en varias líneas que pisaban el borde.
+            .map(|e| {
+                crate::emergente::lista::recortar(
+                    &e.nombre,
+                    self.entradas.len().max(1) as f32 * CELDA,
+                    tema::T_CUERPO,
+                )
+            })
             .unwrap_or_default();
         let contenido = column![
             fila,
-            container(text(nombre).size(tema::T_CUERPO).color(tema::texto()))
-                .width(Length::Fill)
-                .height(Length::Fixed(NOMBRE))
-                .align_x(Horizontal::Center)
-                .center_y(Length::Fixed(NOMBRE)),
+            container(
+                text(nombre)
+                    .size(tema::T_CUERPO)
+                    .color(tema::texto())
+                    .wrapping(iced_core::text::Wrapping::None)
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(NOMBRE))
+            .align_x(Horizontal::Center)
+            .center_y(Length::Fixed(NOMBRE)),
         ]
         .align_x(Horizontal::Center);
 
@@ -462,7 +487,15 @@ impl Conmutador {
                                     // El marco de la elegida es más grueso: crece
                                     // con ella en vez de aparecer de golpe.
                                     width: 1.0 + 1.5 * elegida,
-                                    color: tema::mezclar(tema::borde(), tema::acento(), elegida),
+                                    color: tema::mezclar(
+                                        if tema::cristal() {
+                                            tema::cristal_borde()
+                                        } else {
+                                            tema::borde()
+                                        },
+                                        tema::acento(),
+                                        elegida,
+                                    ),
                                 },
                                 ..Default::default()
                             }),
@@ -495,8 +528,16 @@ impl Rejilla {
     // 0.1.0
     fn new(n: usize, pantalla: (f32, f32)) -> Self {
         let pantalla = (
-            if pantalla.0.is_finite() { pantalla.0 } else { 1280.0 },
-            if pantalla.1.is_finite() { pantalla.1 } else { 720.0 },
+            if pantalla.0.is_finite() {
+                pantalla.0
+            } else {
+                1280.0
+            },
+            if pantalla.1.is_finite() {
+                pantalla.1
+            } else {
+                720.0
+            },
         );
         let n = n.max(1);
         let ancho = (pantalla.0 - (PREVIA_MARGEN_PANTALLA + MARGEN) * 2.0).max(160.0);
@@ -549,13 +590,11 @@ impl Rejilla {
             if cabe_alto(pref) {
                 pref
             } else {
-                (pref..=n)
-                    .find(|&c| cabe_alto(c))
-                    .unwrap_or_else(|| {
-                        (1..=n)
-                            .max_by(|a, b| medidas(*a).0.total_cmp(&medidas(*b).0))
-                            .unwrap_or(1)
-                    })
+                (pref..=n).find(|&c| cabe_alto(c)).unwrap_or_else(|| {
+                    (1..=n)
+                        .max_by(|a, b| medidas(*a).0.total_cmp(&medidas(*b).0))
+                        .unwrap_or(1)
+                })
             }
         };
         let filas = n.div_ceil(columnas);
@@ -665,8 +704,20 @@ pub fn ancho_etiqueta_tactil(entradas: &[Entrada]) -> f32 {
 }
 
 pub(crate) fn etiqueta_tactil(entradas: &[Entrada], ancho: f32, foco: bool) -> PanelElement<'_> {
-    let fondo = tema::card();
+    let cristal = tema::cristal();
+    let fondo = if cristal {
+        tema::cristal_superficie()
+    } else {
+        tema::card()
+    };
     let tinta = tema::texto();
+    let (borde_ancho, borde_color) = if foco || tema::alto_contraste() {
+        (2.0, tinta)
+    } else if cristal {
+        (1.0, tema::cristal_borde())
+    } else {
+        (0.0, tinta)
+    };
     let mut contenido = Row::new()
         .spacing(SEP_TACTIL)
         .align_y(iced_core::Alignment::Center);
@@ -702,12 +753,8 @@ pub(crate) fn etiqueta_tactil(entradas: &[Entrada], ancho: f32, foco: bool) -> P
             background: Some(fondo.into()),
             border: Border {
                 radius: tema::R_POPOVER.into(),
-                width: if foco || tema::alto_contraste() {
-                    2.0
-                } else {
-                    0.0
-                },
-                color: tinta,
+                width: borde_ancho,
+                color: borde_color,
             },
             ..Default::default()
         })

@@ -302,7 +302,12 @@ impl Polkit {
                 rol: accesskit::Role::Button,
                 nombre: t("Cambiar usuario", "Switch user").into(),
                 valor: id.etiqueta.clone(),
-                rect: (SOMBRA + LATERAL, SOMBRA + self.y_identidad(), INTERIOR, FILA_IDENTIDAD),
+                rect: (
+                    SOMBRA + LATERAL,
+                    SOMBRA + self.y_identidad(),
+                    INTERIOR,
+                    FILA_IDENTIDAD,
+                ),
                 marcada: None,
                 seleccionada: self.señalado == Some(Pieza::Identidad),
             });
@@ -335,12 +340,7 @@ impl Polkit {
             rol: accesskit::Role::Button,
             nombre: t("Autenticar", "Authenticate").into(),
             valor: String::new(),
-            rect: (
-                SOMBRA + LATERAL + medio + HUECO_BOTON,
-                y_bot,
-                medio,
-                BOTON,
-            ),
+            rect: (SOMBRA + LATERAL + medio + HUECO_BOTON, y_bot, medio, BOTON),
             marcada: None,
             seleccionada: self.señalado == Some(Pieza::Autenticar),
         });
@@ -747,7 +747,11 @@ impl Polkit {
                 Some(ic) => icono::ver_teñido_propio(&ic, 16.0, color_ojo),
                 None => Space::new().into(),
             };
-            container(ic_el).width(OJO_W).height(CAMPO).center(CAMPO).into()
+            container(ic_el)
+                .width(OJO_W)
+                .height(CAMPO)
+                .center(CAMPO)
+                .into()
         } else {
             Space::new().width(12.0).into()
         };
@@ -886,11 +890,11 @@ impl Polkit {
             .width(ANCHO)
             .height(self.alto)
             .style(|_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             });
@@ -931,7 +935,8 @@ mod pruebas {
         }
         Peticion {
             id: 42,
-            mensaje: "Se requiere autenticación para ejecutar un programa como superusuario.".into(),
+            mensaje: "Se requiere autenticación para ejecutar un programa como superusuario."
+                .into(),
             icono: "dialog-password".into(),
             detalle: Some("/usr/bin/true".into()),
             identidades,
@@ -942,7 +947,10 @@ mod pruebas {
     fn escribir_editar_y_enviar_extrae_clave_limpia() {
         let mut p = Polkit::new(peticion_ejemplo(false));
         for c in "secreto".chars() {
-            assert!(matches!(p.tecla(TeclaPulsada::Caracter(c)), Tecla::Consumida));
+            assert!(matches!(
+                p.tecla(TeclaPulsada::Caracter(c)),
+                Tecla::Consumida
+            ));
         }
         p.tecla(TeclaPulsada::Izquierda);
         p.tecla(TeclaPulsada::Retroceso);

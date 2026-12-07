@@ -163,6 +163,7 @@ pub async fn state() -> Result<Value, String> {
         .as_array()
         .ok_or("Respuesta de audio inválida")?
         .iter()
+        .filter(|v| !es_lumina(&v["properties"]))
         .map(|v| {
             json!({"index":v["index"],
         "name":v["properties"]["application.name"],"volume":percent(v),"muted":v["mute"]})
@@ -173,6 +174,22 @@ pub async fn state() -> Result<Value, String> {
         "sinks":sinks,"sources":sources,"defaultSink":out,"defaultSource":input,"apps":apps,"cards":cards}),
     )
 }
+
+fn es_lumina(propiedades: &Value) -> bool {
+    [
+        "application.id",
+        "application.process.binary",
+        "application.name",
+    ]
+    .into_iter()
+    .filter_map(|clave| propiedades[clave].as_str())
+    .any(|nombre| {
+        ["com.bookos.lumina", "bookos-lumina"]
+            .iter()
+            .any(|id| nombre.eq_ignore_ascii_case(id))
+    })
+}
+
 // 0.1.0
 fn target(t: &str) -> Result<(&str, &str), String> {
     match t {
@@ -356,6 +373,20 @@ pub async fn perform(op: &Operation) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_oculta_la_salida_de_lumina_en_el_mezclador() {
+        for propiedades in [
+            json!({"application.name": "bookos-lumina"}),
+            json!({"application.process.binary": "bookos-lumina", "application.name": "WebKit"}),
+            json!({"application.id": "com.bookos.lumina"}),
+        ] {
+            assert!(es_lumina(&propiedades));
+        }
+        assert!(!es_lumina(&json!({"application.name": "BookOS Player"})));
+        assert!(!es_lumina(&json!({"application.name": "Lumina Studio"})));
+    }
+
     #[tokio::test]
     async fn exit_status_is_authoritative() {
         assert!(run("false", &[]).await.is_err());

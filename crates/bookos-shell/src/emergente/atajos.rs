@@ -230,11 +230,11 @@ impl Atajos {
         .width(Length::Fixed(ANCHO))
         .height(Length::Fixed(alto))
         .style(|_theme: &iced_widget::Theme| container::Style {
-            background: Some(tema::card().into()),
+            background: Some(tema::material_fondo(tema::card()).into()),
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 width: 1.0,
-                color: tema::borde(),
+                color: tema::material_borde(tema::borde()),
             },
             ..Default::default()
         })

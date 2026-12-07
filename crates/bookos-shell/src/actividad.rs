@@ -762,6 +762,19 @@ impl Actividad {
         }
     }
 
+    pub(crate) fn forma_cristal(&self) -> Option<tema::FormaCristal> {
+        let (ancho, alto) = self.tam_visible();
+        (!matches!(self.estado.clase, Clase::Asistente(_))).then(|| {
+            tema::FormaCristal::nueva(
+                MARGEN_SOMBRA,
+                MARGEN_SOMBRA,
+                ancho,
+                alto,
+                self.radio_visible(),
+            )
+        })
+    }
+
     /// Empieza a irse. `false` sin animaciones: entonces se quita ya.
     // añadido en la 0.2.0
     pub fn salir(&mut self) -> bool {
@@ -1228,7 +1241,12 @@ impl Actividad {
             SACUDIDA_PX * (1.0 - f) * (f * 2.5 * std::f32::consts::TAU).sin()
         });
         let (_, h) = self.size();
-        (alfa, zoom, dx, -(h / 2.0 - MARGEN_SOMBRA) * (1.0 - zoom) + dy_paso)
+        (
+            alfa,
+            zoom,
+            dx,
+            -(h / 2.0 - MARGEN_SOMBRA) * (1.0 - zoom) + dy_paso,
+        )
     }
 
     // 0.1.0
@@ -1686,19 +1704,31 @@ impl Actividad {
             }
         }
         SIN_FONDO.with(|c| c.set(false));
+        let asistente = matches!(self.estado.clase, Clase::Asistente(_));
+        let borde = if asistente {
+            Border::default()
+        } else {
+            borde_isla()
+        };
         let caja = container(capas)
             .width(Length::Fixed(cw))
             .height(Length::Fixed(ch))
             .style(move |_| container::Style {
-                background: Some(isla().into()),
+                background: Some(
+                    if asistente {
+                        isla()
+                    } else {
+                        tema::material_fondo(isla())
+                    }
+                    .into(),
+                ),
                 border: Border {
                     radius: radio.into(),
-                    ..Default::default()
+                    ..borde
                 },
                 // Sin sombra mientras se mueve: la de iced es un SDF por
                 // píxel y repintarla en cada fotograma llevaba el relevo
                 // abierto de 3–8 ms a ~55 ms (debug, example actividad).
-                // La tarjeta en reposo la vuelve a llevar.
                 ..Default::default()
             });
         // Encima de la caja y fuera del `Recorte`: dentro de su capa el
@@ -1761,12 +1791,12 @@ impl Actividad {
                 return container::Style::default();
             }
             container::Style {
-                background: Some(isla().into()),
+                background: Some(tema::material_fondo(isla()).into()),
                 border: Border {
                     radius: RADIO_ABIERTO_ISLA.into(),
-                    ..Default::default()
+                    ..borde_isla()
                 },
-                shadow: tema::sombra_popover(),
+                shadow: sombra_isla(),
                 ..Default::default()
             }
         })
@@ -2334,7 +2364,8 @@ impl Actividad {
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .style(move |_| container::Style {
-            background: mas_activo.then(|| Color::from_rgb8(0x1c, 0x1c, 0x1e).into()),
+            background: mas_activo
+                .then(|| tema::relieve_interior(Color::from_rgb8(0x1c, 0x1c, 0x1e)).into()),
             border: Border {
                 radius: (MAS_H / 2.0).into(),
                 ..Default::default()
@@ -3045,16 +3076,34 @@ fn tarjeta_v<'a>(
                 return container::Style::default();
             }
             container::Style {
-                background: Some(isla().into()),
+                background: Some(tema::material_fondo(isla()).into()),
                 border: Border {
                     radius: radio.into(),
-                    ..Default::default()
+                    ..borde_isla()
                 },
-                shadow: tema::sombra_popover(),
+                shadow: sombra_isla(),
                 ..Default::default()
             }
         })
         .into()
+}
+
+fn borde_isla() -> Border {
+    Border {
+        color: tema::cristal_borde(),
+        width: if tema::cristal() { 1.0 } else { 0.0 },
+        ..Default::default()
+    }
+}
+
+fn sombra_isla() -> Shadow {
+    // El reproductor abierto tardaba 32 ms por repintado a escala 2. El
+    // borde del cristal separa la isla del fondo sin evaluar la sombra por píxel.
+    if tema::cristal() {
+        Shadow::default()
+    } else {
+        tema::sombra_popover()
+    }
 }
 
 /// El filo conserva el tono del fondo; la sombra deja separar la isla de
@@ -3733,19 +3782,20 @@ const CALENDARIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 /// Un `Handle` por foto para todo el proceso: `from_bytes` le da un id nuevo
 /// en cada llamada, y crearlo en la vista volvía a decodificar el PNG en cada
 /// repintado.
-pub(crate) static FOTOS_BUDS: std::sync::LazyLock<[image::Handle; 5]> = std::sync::LazyLock::new(|| {
-    [
-        include_bytes!("../assets/buds/izquierdo.png").as_slice(),
-        include_bytes!("../assets/buds/derecho.png").as_slice(),
-        include_bytes!("../assets/buds/estuche.png").as_slice(),
-        // Los dos juntos, para la cabecera: 96 px, 32 puntos a escala 3.
-        include_bytes!("../assets/buds/pareja.png").as_slice(),
-        // Y otra vez a 54 px para la píldora y la burbuja: reducir la de 96 a
-        // 18 puntos sin filtro la dejaba en una mancha.
-        include_bytes!("../assets/buds/pareja-pequena.png").as_slice(),
-    ]
-    .map(image::Handle::from_bytes)
-});
+pub(crate) static FOTOS_BUDS: std::sync::LazyLock<[image::Handle; 5]> =
+    std::sync::LazyLock::new(|| {
+        [
+            include_bytes!("../assets/buds/izquierdo.png").as_slice(),
+            include_bytes!("../assets/buds/derecho.png").as_slice(),
+            include_bytes!("../assets/buds/estuche.png").as_slice(),
+            // Los dos juntos, para la cabecera: 96 px, 32 puntos a escala 3.
+            include_bytes!("../assets/buds/pareja.png").as_slice(),
+            // Y otra vez a 54 px para la píldora y la burbuja: reducir la de 96 a
+            // 18 puntos sin filtro la dejaba en una mancha.
+            include_bytes!("../assets/buds/pareja-pequena.png").as_slice(),
+        ]
+        .map(image::Handle::from_bytes)
+    });
 const FOTO_FILA: f32 = 28.0;
 /// Heroicons 2.1.5 `16/solid/speaker-wave` (BookOS-HIG).
 const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M7.557 2.066A.75.75 0 0 1 8 2.75v10.5a.75.75 0 0 1-1.248.56L3.59 11H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h1.59l3.162-2.81a.75.75 0 0 1 .805-.124ZM12.95 3.05a.75.75 0 1 0-1.06 1.06 5.5 5.5 0 0 1 0 7.78.75.75 0 1 0 1.06 1.06 7 7 0 0 0 0-9.9Z"/><path d="M10.828 5.172a.75.75 0 1 0-1.06 1.06 2.5 2.5 0 0 1 0 3.536.75.75 0 1 0 1.06 1.06 4 4 0 0 0 0-5.656Z"/></svg>"##;
@@ -4178,12 +4228,19 @@ mod tests {
         let (w1, _) = nueva.size();
         nueva.continuar_de(vieja);
         let (alfa, zoom, _, _) = nueva.entrada();
-        assert!(alfa > 0.99 && (zoom - 1.0).abs() < 0.01, "alfa {alfa}, zoom {zoom}");
+        assert!(
+            alfa > 0.99 && (zoom - 1.0).abs() < 0.01,
+            "alfa {alfa}, zoom {zoom}"
+        );
         // Arranca con la caja de la anterior y el lienzo cabe las dos.
         assert!((nueva.zona().1 - (w0 - MARGEN_SOMBRA * 2.0)).abs() < 2.0);
         assert!(nueva.size().0 >= w0.max(w1));
         assert!(nueva.animando() && nueva.animando_relevo());
-        assert!(nueva.pulsar(MARGEN_SOMBRA + 10.0, MARGEN_SOMBRA + 10.0).is_none());
+        assert!(
+            nueva
+                .pulsar(MARGEN_SOMBRA + 10.0, MARGEN_SOMBRA + 10.0)
+                .is_none()
+        );
         std::thread::sleep(tema::D_ISLA);
         assert!(nueva.terminar_relevo());
         assert_eq!(nueva.size().0, w1);

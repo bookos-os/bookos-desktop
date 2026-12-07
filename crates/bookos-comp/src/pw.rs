@@ -49,6 +49,8 @@ pub enum Orden {
         ancho: u32,
         alto: u32,
         fps: u32,
+        descripcion: String,
+        audio: Option<crate::audio_compartir::ObjetivoAudio>,
         respuesta: crate::portal::Emisario<u32>,
     },
     /// Un fotograma ya compuesto, en BGRx, sin relleno entre filas.
@@ -58,6 +60,8 @@ pub enum Orden {
     /// quiere un consumidor de vídeo en vivo.
     Marco {
         sesion: u32,
+        ancho: u32,
+        alto: u32,
         datos: Vec<u8>,
     },
     /// Un descriptor de conexión a PipeWire para dárselo al cliente del portal.
@@ -88,10 +92,13 @@ impl Emisor {
 struct Nodo {
     stream: pw::stream::StreamRc,
     _oyente: pw::stream::StreamListener<()>,
-    /// El último fotograma recibido y todavía no entregado. Solo uno: si llegan
-    /// dos antes de que PipeWire pida, el viejo sobra —enseñar un fotograma
-    /// atrasado es peor que saltárselo— y su `Vec` se recicla.
-    pendiente: Option<Vec<u8>>,
+    /// Tamaño anunciado actualmente en `EnumFormat` y su tope de FPS.
+    anunciado: (u32, u32),
+    fps: u32,
+    /// El último fotograma recibido y todavía no entregado (`(ancho, alto, bytes)`).
+    /// Solo uno: si llegan dos antes de que PipeWire pida, el viejo sobra —enseñar
+    /// un fotograma atrasado es peor que saltárselo— y su `Vec` se recicla.
+    pendiente: Option<(u32, u32, Vec<u8>)>,
     /// Tamaño y stride negociados, o `None` mientras no hay formato.
     formato: Option<(u32, u32, u32)>,
     /// Los `Vec` vacíos vuelven al compositor por aquí para no asignar 8 MB por
@@ -139,53 +146,82 @@ fn bucle(
     let core = contexto.connect_rc(None)?;
 
     let nodos: Nodos = Rc::new(RefCell::new(HashMap::new()));
+    let gestor_audio = match crate::audio_compartir::GestorAudio::new(&core) {
+        Ok(g) => Some(Rc::new(RefCell::new(g))),
+        Err(err) => {
+            tracing::warn!("sin enrutado de audio por app en PipeWire: {err}");
+            None
+        }
+    };
 
     let _adjunto = {
         let nodos = nodos.clone();
         let core = core.clone();
         let contexto = contexto.clone();
+        let audio = gestor_audio.clone();
         receptor.attach(bucle.loop_(), move |orden| match orden {
             Orden::Abrir {
                 sesion,
                 ancho,
                 alto,
                 fps,
+                descripcion,
+                audio: objetivo_audio,
                 respuesta,
             } => {
                 match abrir(
                     &core,
                     &nodos,
+                    &audio,
                     sesion,
                     ancho,
                     alto,
                     fps,
+                    &descripcion,
                     devolver.clone(),
                     respuesta,
                 ) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let (Some(obj), Some(ga)) = (objetivo_audio, audio.as_ref()) {
+                            ga.borrow_mut().abrir(&core, sesion, obj);
+                        }
+                    }
                     Err(err) => tracing::warn!(sesion, "no se pudo abrir el nodo: {err}"),
                 }
             }
-            Orden::Marco { sesion, datos } => {
-                // El `RefCell` se suelta **antes** de disparar: siendo driver,
-                // `trigger_process` puede llamar a `process` en el momento y
-                // ese vuelve a pedir el mismo préstamo. Con el `borrow_mut`
-                // todavía vivo, eso es un pánico.
-                let stream = {
+            Orden::Marco {
+                sesion,
+                ancho,
+                alto,
+                datos,
+            } => {
+                // El `RefCell` se suelta **antes** de disparar o renegociar:
+                // `trigger_process` y `update_params` pueden llamar a `process` o
+                // `param_changed` en el momento y esos vuelven a pedir el mismo préstamo.
+                let accion = {
                     let mut nodos = nodos.borrow_mut();
                     let Some(nodo) = nodos.get_mut(&sesion) else {
                         let _ = devolver.send((sesion, datos));
                         return;
                     };
-                    if let Some(viejo) = nodo.pendiente.replace(datos) {
+                    if let Some((_, _, viejo)) = nodo.pendiente.replace((ancho, alto, datos)) {
                         let _ = nodo.reciclado.send((sesion, viejo));
                     }
-                    nodo.stream.clone()
+                    let cambio_tam = (ancho, alto) != nodo.anunciado;
+                    if cambio_tam {
+                        nodo.anunciado = (ancho, alto);
+                    }
+                    (nodo.stream.clone(), cambio_tam, nodo.fps)
                 };
-                // Solo tiene sentido si somos el reloj del grafo; si PipeWire
-                // todavía no nos ha hecho driver, el fotograma espera al
-                // siguiente `process`.
-                if stream.is_driving() {
+                let (stream, cambio_tam, fps) = accion;
+                if cambio_tam {
+                    let formato = pod_formato(ancho, alto, fps);
+                    let mut params = [Pod::from_bytes(&formato)
+                        .expect("pod de EnumFormat recién serializado")];
+                    if let Err(err) = stream.update_params(&mut params) {
+                        tracing::warn!(sesion, ancho, alto, "no se pudo actualizar tamaño en PipeWire: {err}");
+                    }
+                } else if stream.is_driving() {
                     let _ = stream.trigger_process();
                 }
             }
@@ -196,6 +232,9 @@ fn bucle(
                 Err(err) => tracing::warn!("no se pudo abrir el descriptor de PipeWire: {err}"),
             },
             Orden::Cerrar { sesion } => {
+                if let Some(ga) = audio.as_ref() {
+                    ga.borrow_mut().cerrar(&core, sesion);
+                }
                 // modified 0.2.0 -- el préstamo se suelta antes de desconectar:
                 // `disconnect` y el drop del stream llaman en el acto a
                 // `param_changed(None)`, que vuelve a pedir `nodos`. Con el
@@ -237,10 +276,12 @@ fn descriptor(contexto: &pw::context::ContextRc) -> anyhow::Result<OwnedFd> {
 fn abrir(
     core: &pw::core::CoreRc,
     nodos: &Nodos,
+    audio: &Option<Rc<RefCell<crate::audio_compartir::GestorAudio>>>,
     sesion: u32,
     ancho: u32,
     alto: u32,
     fps: u32,
+    descripcion: &str,
     reciclado: mpsc::Sender<(u32, Vec<u8>)>,
     respuesta: crate::portal::Emisario<u32>,
 ) -> anyhow::Result<()> {
@@ -250,7 +291,7 @@ fn abrir(
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
         *pw::keys::NODE_NAME => "bookos-screencast",
-        *pw::keys::NODE_DESCRIPTION => bookos_shell::t("Pantalla de BookOS", "BookOS screen"),
+        *pw::keys::NODE_DESCRIPTION => descripcion,
     };
     let stream = pw::stream::StreamRc::new(core.clone(), "bookos-screencast", props)?;
 
@@ -261,6 +302,8 @@ fn abrir(
         let nodos_estado = nodos.clone();
         let nodos_formato = nodos.clone();
         let nodos_proceso = nodos.clone();
+        let audio_err = audio.clone();
+        let core_err = core.clone();
         stream
             .add_local_listener::<()>()
             .state_changed(move |stream, _, vieja, nueva| {
@@ -276,6 +319,9 @@ fn abrir(
                 }
                 match nueva {
                     pw::stream::StreamState::Error(_) => {
+                        if let Some(ga) = audio_err.as_ref() {
+                            ga.borrow_mut().cerrar(&core_err, sesion);
+                        }
                         nodos_estado.borrow_mut().remove(&sesion);
                     }
                     // modified 0.2.0 -- el primer fotograma llega al aceptar el
@@ -323,14 +369,25 @@ fn abrir(
                 let bytes = stride * tam.height;
                 // El préstamo se suelta aquí, antes de `update_params`, por lo
                 // mismo que en `Orden::Marco`: la llamada puede volver a entrar.
-                if let Some(nodo) = nodos_formato.borrow_mut().get_mut(&sesion) {
-                    nodo.formato = Some((tam.width, tam.height, stride));
-                }
+                let hay_listo = {
+                    let mut guard = nodos_formato.borrow_mut();
+                    if let Some(nodo) = guard.get_mut(&sesion) {
+                        nodo.formato = Some((tam.width, tam.height, stride));
+                        nodo.pendiente
+                            .as_ref()
+                            .is_some_and(|(w, h, _)| *w == tam.width && *h == tam.height)
+                    } else {
+                        false
+                    }
+                };
                 let buffers = pod_buffers(stride, bytes);
                 let mut params =
                     [Pod::from_bytes(&buffers).expect("pod de Buffers recién serializado")];
                 if let Err(err) = stream.update_params(&mut params) {
                     tracing::warn!(sesion, "no se pudieron fijar los buffers: {err}");
+                }
+                if hay_listo && stream.is_driving() {
+                    let _ = stream.trigger_process();
                 }
             })
             .process(move |stream, _| {
@@ -338,14 +395,23 @@ fn abrir(
                 let Some(nodo) = nodos.get_mut(&sesion) else {
                     return;
                 };
-                let Some((_, _, stride)) = nodo.formato else {
+                let Some((fw, fh, stride)) = nodo.formato else {
                     return;
                 };
                 // Sin fotograma pendiente no se encola nada: encolar un buffer
                 // vacío haría que el consumidor pintara negro.
-                let Some(datos) = nodo.pendiente.take() else {
+                let Some((dw, dh, datos)) = nodo.pendiente.take() else {
                     return;
                 };
+                if (dw, dh) != (fw, fh) {
+                    if (dw, dh) == nodo.anunciado {
+                        // La renegociación del formato aún está terminando.
+                        nodo.pendiente = Some((dw, dh, datos));
+                    } else {
+                        let _ = nodo.reciclado.send((sesion, datos));
+                    }
+                    return;
+                }
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     let _ = nodo.reciclado.send((sesion, datos));
                     return;
@@ -353,7 +419,7 @@ fn abrir(
                 let devolver = {
                     let destinos = buffer.datas_mut();
                     let Some(destino) = destinos.first_mut() else {
-                        nodo.pendiente = Some(datos);
+                        nodo.pendiente = Some((dw, dh, datos));
                         return;
                     };
                     let escritos = match destino.data() {
@@ -384,6 +450,8 @@ fn abrir(
         Nodo {
             stream: stream.clone(),
             _oyente: oyente,
+            anunciado: (ancho, alto),
+            fps,
             pendiente: None,
             formato: None,
             reciclado,

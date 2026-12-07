@@ -1205,8 +1205,8 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             }
             state.needs_redraw = true;
         }
-        bookos_shell::Accion::Compartir { sesion, pantalla } => {
-            crate::portal::responder(state, sesion, pantalla);
+        bookos_shell::Accion::Compartir { sesion, fuente } => {
+            crate::portal::responder(state, sesion, fuente);
         }
         bookos_shell::Accion::PolkitEnviar { id } => {
             crate::polkit::enviar(state, id);
@@ -1383,6 +1383,13 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
         bookos_shell::Accion::GrabarDetener => {
             detener_grabacion(state);
         }
+        bookos_shell::Accion::DetenerEmision(sesion) => {
+            if let Some(ruta) = state.emisiones.quitar_con_ruta(sesion) {
+                crate::portal::sesion_cerrada(state.bus_portal.as_ref(), &ruta);
+                crate::backend::actualizar_privacidad(state);
+                state.needs_redraw = true;
+            }
+        }
         bookos_shell::Accion::GrabarPausar(pausado) => {
             if let Some(ref mut g) = state.grabacion_activa {
                 g.pausado = pausado;
@@ -1409,6 +1416,12 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
                 encaje: state.fondo_config.encaje,
             };
             bookos_shell::fondos::poner_elegida(bookos_shell::fondos::familia_de(&claro));
+            let ruta_activa = if bookos_shell::tema::es_claro() {
+                &claro
+            } else {
+                &oscuro
+            };
+            bookos_shell::fondos::poner_ruta_actual(Some(ruta_activa));
             state.recargar_fondo = true;
             // Se guarda después de aplicarlo, igual que la apariencia: si el
             // disco falla, lo que se pierde es que se recuerde, no el cambio.
@@ -1596,9 +1609,9 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             // calmar el escritorio también calma sus animaciones.
             crate::portal::apariencia_cambiada(state, false);
             crate::backend::programar_fondo_animado(state);
-            // No hace falta repintar el panel ni el dock: su buffer lleva su
-            // color y el cristal es un elemento aparte de la escena. Basta con
-            // componer otra vez sin él.
+            // Si `efectos_reducidos()` cambia el material entre cristal y
+            // opaco, `alternar_efectos` ya repinta panel y dock; aquí basta con
+            // recomponer la escena.
             state.needs_redraw = true;
         }
         bookos_shell::Accion::CerrarNotificacion(id) => {
@@ -2212,6 +2225,7 @@ fn iniciar_grabacion(
             if let Some(shell) = state.shell.as_mut() {
                 shell.abrir_grabacion_pill(tiene_mic);
             }
+            crate::backend::actualizar_privacidad(state);
             use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
             let _ = state.loop_handle.insert_source(
                 Timer::from_duration(std::time::Duration::from_millis(500)),
@@ -2231,6 +2245,7 @@ fn iniciar_grabacion(
                             if let Some(shell) = state.shell.as_mut() {
                                 shell.cerrar_grabacion_pill();
                             }
+                            crate::backend::actualizar_privacidad(state);
                             crate::backend::recibir_evento_grabacion(
                                 state,
                                 crate::state::EventoGrabacion::Fallo(detalle),
@@ -2267,6 +2282,7 @@ fn detener_grabacion(state: &mut BookosComp) {
     if let Some(shell) = state.shell.as_mut() {
         shell.cerrar_grabacion_pill();
     }
+    crate::backend::actualizar_privacidad(state);
     state.needs_redraw = true;
     let envio = state.grabacion_aviso_envio.clone();
     let _ = std::thread::Builder::new()
@@ -2432,13 +2448,8 @@ pub fn procesar_evento_huella(
     }
     match evento {
         EventoHuella::Listo => {
-            mensaje_huella(
-                state,
-                Huella::Aviso(bookos_shell::t(
-                    "Coloca el dedo en el lector o introduce tu contraseña.",
-                    "Place your finger on the reader or enter your password.",
-                )),
-            );
+            // modificado en la 0.2.4 -- lo dice la huella dentro del campo.
+            mensaje_huella(state, Huella::Lista);
         }
         EventoHuella::NoCoincide => {
             crate::salvapantallas::retirar(state);

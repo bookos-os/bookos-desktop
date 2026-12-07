@@ -86,6 +86,7 @@ struct RectMuelle {
 }
 
 impl RectMuelle {
+    #[cfg(test)]
     fn nuevo(origen: Rectangle<i32, Logical>, destino: Rectangle<i32, Logical>) -> Self {
         Self::nuevo_con_velocidad(origen, (0.0, 0.0, 0.0, 0.0), destino)
     }
@@ -95,10 +96,19 @@ impl RectMuelle {
         velocidad: (f32, f32, f32, f32),
         destino: Rectangle<i32, Logical>,
     ) -> Self {
-        let mut x = tema::Muelle::nuevo(origen.loc.x as f32, tema::M_SUAVE);
-        let mut y = tema::Muelle::nuevo(origen.loc.y as f32, tema::M_SUAVE);
-        let mut w = tema::Muelle::nuevo(origen.size.w.max(1) as f32, tema::M_SUAVE);
-        let mut h = tema::Muelle::nuevo(origen.size.h.max(1) as f32, tema::M_SUAVE);
+        Self::nuevo_con_parametros(origen, velocidad, destino, tema::M_SUAVE)
+    }
+
+    fn nuevo_con_parametros(
+        origen: Rectangle<i32, Logical>,
+        velocidad: (f32, f32, f32, f32),
+        destino: Rectangle<i32, Logical>,
+        parametros: tema::ParametrosMuelle,
+    ) -> Self {
+        let mut x = tema::Muelle::nuevo(origen.loc.x as f32, parametros);
+        let mut y = tema::Muelle::nuevo(origen.loc.y as f32, parametros);
+        let mut w = tema::Muelle::nuevo(origen.size.w.max(1) as f32, parametros);
+        let mut h = tema::Muelle::nuevo(origen.size.h.max(1) as f32, parametros);
         x.soltar(destino.loc.x as f32, velocidad.0);
         y.soltar(destino.loc.y as f32, velocidad.1);
         w.soltar(destino.size.w.max(1) as f32, velocidad.2);
@@ -112,8 +122,22 @@ impl RectMuelle {
         }
     }
 
+    #[cfg(test)]
     fn ir_a(&mut self, destino: Rectangle<i32, Logical>, ahora: Instant) {
+        self.ir_a_con(destino, ahora, tema::M_SUAVE);
+    }
+
+    fn ir_a_con(
+        &mut self,
+        destino: Rectangle<i32, Logical>,
+        ahora: Instant,
+        parametros: tema::ParametrosMuelle,
+    ) {
         self.avanzar(ahora);
+        self.x.poner_parametros(parametros);
+        self.y.poner_parametros(parametros);
+        self.w.poner_parametros(parametros);
+        self.h.poner_parametros(parametros);
         self.x.ir_a(destino.loc.x as f32);
         self.y.ir_a(destino.loc.y as f32);
         self.w.ir_a(destino.size.w.max(1) as f32);
@@ -151,6 +175,8 @@ pub struct Estado {
     acoplada: Cell<bool>,
     /// Muelle crítico por arista de un movimiento/cambio de tamaño en curso.
     desde: Cell<Option<RectMuelle>>,
+    /// Muelle de escala sutil al traer una ventana al frente en «Efecto escala».
+    foco_escala: Cell<Option<tema::Muelle>>,
     /// Dónde estaba antes de encajarse, para poder volver.
     restaurar: Cell<Option<Rectangle<i32, Logical>>>,
     /// En qué zona está encajada, si lo está.
@@ -221,7 +247,9 @@ pub fn encoger(
     destino: Rectangle<i32, Logical>,
     hacia_el_dock: bool,
 ) {
-    estado(window).encogido.set(Some(Encogido {
+    let estado = estado(window);
+    estado.foco_escala.set(None);
+    estado.encogido.set(Some(Encogido {
         origen,
         destino,
         desde: Instant::now(),
@@ -265,19 +293,33 @@ fn avance_encogido(t: f32, hacia_el_dock: bool) -> f32 {
 /// hacia su icono, no que se aplaste.
 // 0.1.0
 pub fn encogido_ahora(e: Encogido) -> (Point<f64, Logical>, f64, f32) {
-    // De ida el tiempo corre hacia delante y de vuelta hacia atrás: es la misma
-    // curva recorrida al revés, y por eso no hay dos animaciones que mantener.
-    let s = avance_encogido(tema::avance(e.desde.elapsed(), ENCOGIDO), e.hacia_el_dock) as f64;
-    let escala = 1.0 + (e.destino.size.w as f64 / e.origen.size.w.max(1) as f64 - 1.0) * s;
+    encogido_escala_en(e, tema::avance(e.desde.elapsed(), ENCOGIDO))
+}
+
+/// Geometría y opacidad del «Efecto escala» para un progreso normalizado `t` en `0.0..=1.0`.
+pub fn encogido_escala_en(e: Encogido, t: f32) -> (Point<f64, Logical>, f64, f32) {
+    let t = t.clamp(0.0, 1.0);
+    // De ida recorremos la curva hacia delante y de vuelta hacia atrás:
+    // misma curva invertida al viajar desde o hacia el icono del dock.
+    let s_curva = tema::C_VENTANA.eval(t);
+    let s = (if e.hacia_el_dock {
+        s_curva
+    } else {
+        1.0 - s_curva
+    })
+    .clamp(0.0, 1.0) as f64;
+    let escala_w = e.destino.size.w.max(1) as f64 / e.origen.size.w.max(1) as f64;
+    let escala_h = e.destino.size.h.max(1) as f64 / e.origen.size.h.max(1) as f64;
+    let escala_destino = escala_w.min(escala_h).clamp(0.06, 0.5);
+    let escala = 1.0 + (escala_destino - 1.0) * s;
     let centro_x = e.origen.loc.x as f64 + e.origen.size.w as f64 / 2.0;
     let centro_y = e.origen.loc.y as f64 + e.origen.size.h as f64 / 2.0;
     let destino_x = e.destino.loc.x as f64 + e.destino.size.w as f64 / 2.0;
     let destino_y = e.destino.loc.y as f64 + e.destino.size.h as f64 / 2.0;
     let x = centro_x + (destino_x - centro_x) * s - e.origen.size.w as f64 * escala / 2.0;
     let y = centro_y + (destino_y - centro_y) * s - e.origen.size.h as f64 * escala / 2.0;
-    // El alfa se va al final, no linealmente: si se apaga desde el principio, la
-    // ventana desaparece a mitad de camino y el recorrido no se ve.
-    let alfa = (1.0 - s * s) as f32;
+    // Fundido cúbico al final para mantener la ventana legible durante el vuelo.
+    let alfa = (1.0 - s * s * s) as f32;
     ((x, y).into(), escala, alfa.clamp(0.0, 1.0))
 }
 
@@ -510,6 +552,7 @@ pub fn rect_animado(state: &BookosComp, window: &Window) -> Option<Rectangle<f64
     let pos = posicion(window, loc);
     let resize = escala_resize(window, geo);
     let (_, zoom) = animacion(window);
+    let zoom = zoom * escala_foco(window);
     let w = geo.w as f64 * resize.x * zoom;
     let h = geo.h as f64 * resize.y * zoom;
     let (dx, dy) = if (resize.x - 1.0).abs() < 0.001 && (resize.y - 1.0).abs() < 0.001 {
@@ -534,15 +577,26 @@ pub fn mover_desde(
     origen: Rectangle<i32, Logical>,
     destino: Rectangle<i32, Logical>,
 ) {
+    mover_desde_con(window, origen, destino, tema::M_SUAVE);
+}
+
+/// Variante de [`mover_desde`] que permite elegir los parámetros del muelle.
+pub fn mover_desde_con(
+    window: &Window,
+    origen: Rectangle<i32, Logical>,
+    destino: Rectangle<i32, Logical>,
+    parametros: tema::ParametrosMuelle,
+) {
+    let estado = estado(window);
+    estado.foco_escala.set(None);
     if tema::efectos_reducidos() {
-        estado(window).desde.set(None);
+        estado.desde.set(None);
         return;
     }
-    let estado = estado(window);
     if let Some(mut muelle) = estado.desde.get()
         && !muelle.quieto()
     {
-        muelle.ir_a(destino, Instant::now());
+        muelle.ir_a_con(destino, Instant::now(), parametros);
         estado.desde.set(Some(muelle));
         return;
     }
@@ -550,7 +604,12 @@ pub fn mover_desde(
         estado.desde.set(None);
         return;
     }
-    estado.desde.set(Some(RectMuelle::nuevo(origen, destino)));
+    estado.desde.set(Some(RectMuelle::nuevo_con_parametros(
+        origen,
+        (0.0, 0.0, 0.0, 0.0),
+        destino,
+        parametros,
+    )));
 }
 
 /// Avanza una sola vez por fotograma los muelles de geometría de las ventanas
@@ -558,18 +617,29 @@ pub fn mover_desde(
 pub fn avanzar_movimientos(state: &BookosComp, ahora: Instant) {
     for window in state.space.elements() {
         let estado = estado(window);
-        let Some(mut muelle) = estado.desde.get() else {
-            continue;
-        };
-        if tema::efectos_reducidos() {
-            estado.desde.set(None);
-            continue;
+        if let Some(mut muelle) = estado.desde.get() {
+            if tema::efectos_reducidos() {
+                estado.desde.set(None);
+            } else {
+                muelle.avanzar(ahora);
+                if muelle.quieto() {
+                    estado.desde.set(None);
+                } else {
+                    estado.desde.set(Some(muelle));
+                }
+            }
         }
-        muelle.avanzar(ahora);
-        if muelle.quieto() {
-            estado.desde.set(None);
-        } else {
-            estado.desde.set(Some(muelle));
+        if let Some(mut foco) = estado.foco_escala.get() {
+            if tema::efectos_reducidos() {
+                estado.foco_escala.set(None);
+            } else {
+                foco.avanzar(ahora);
+                if foco.quieto() {
+                    estado.foco_escala.set(None);
+                } else {
+                    estado.foco_escala.set(Some(foco));
+                }
+            }
         }
     }
 }
@@ -614,6 +684,57 @@ pub fn tomar_restaurar(window: &Window) -> Option<Rectangle<i32, Logical>> {
 /// `is_some()` deja al compositor dibujando para siempre, que es exactamente el
 /// ciclo que ya se coló una vez en las emergentes del shell.
 // 0.1.0
+const FOCO_ZOOM_INICIAL: f32 = 0.96;
+
+fn muelle_foco_desde(valor_inicial: f32) -> tema::Muelle {
+    let mut muelle = tema::Muelle::nuevo(valor_inicial, tema::M_RAPIDO);
+    muelle.ir_a(1.0);
+    muelle
+}
+
+fn impulsar_foco(window: &Window) {
+    if tema::efectos_reducidos() {
+        return;
+    }
+    let estado = estado(window);
+    if estado.encogido.get().is_some()
+        || (!estado.acoplada.get()
+            && estado
+                .nacida
+                .get()
+                .is_some_and(|t| t.elapsed() < ENTRADA_ZOOM))
+    {
+        return;
+    }
+    let valor_inicial = estado
+        .foco_escala
+        .get()
+        .map_or(FOCO_ZOOM_INICIAL, |m| m.valor().clamp(0.85, FOCO_ZOOM_INICIAL));
+    estado.foco_escala.set(Some(muelle_foco_desde(valor_inicial)));
+}
+
+/// Cancela cualquier pulso pendiente de escala al traer una ventana al frente.
+pub fn cancelar_foco_escala(window: &Window) {
+    estado(window).foco_escala.set(None);
+}
+
+/// Factor de escala actual por pulso de enfoque/elevación (`1.0` exacto en reposo).
+pub fn escala_foco(window: &Window) -> f64 {
+    if tema::efectos_reducidos() {
+        estado(window).foco_escala.set(None);
+        return 1.0;
+    }
+    let estado = estado(window);
+    let Some(muelle) = estado.foco_escala.get() else {
+        return 1.0;
+    };
+    if muelle.quieto() {
+        estado.foco_escala.set(None);
+        return 1.0;
+    }
+    f64::from(muelle.valor().clamp(0.85, 1.05))
+}
+
 pub fn animando(window: &Window) -> bool {
     if tema::efectos_reducidos() {
         return false;
@@ -629,6 +750,7 @@ pub fn animando(window: &Window) -> bool {
                 .get()
                 .is_some_and(|t| t.elapsed() < ENTRADA_ZOOM))
         || estado.desde.get().is_some_and(|m| !m.quieto())
+        || estado.foco_escala.get().is_some_and(|m| !m.quieto())
 }
 
 /// Alfa y factor de tamaño con los que toca componer la ventana ahora mismo.
@@ -1139,6 +1261,104 @@ pub fn zona_en(punto: Point<f64, Logical>, area: Rectangle<i32, Logical>) -> Opt
     }
 }
 
+const VENTANA_DE_CRECIMIENTO: Duration = Duration::from_secs(2);
+
+pub(crate) fn recien_nacida(window: &Window) -> bool {
+    estado(window)
+        .nacida
+        .get()
+        .is_some_and(|t| t.elapsed() <= VENTANA_DE_CRECIMIENTO)
+}
+
+fn tamano_permite_maximizar(
+    min: Size<i32, Logical>,
+    max: Size<i32, Logical>,
+    area: Size<i32, Logical>,
+) -> bool {
+    if (min.w > 0 && max.w > 0 && min.w == max.w) || (min.h > 0 && max.h > 0 && min.h == max.h) {
+        return false;
+    }
+    if (max.w > 0 && max.w < area.w) || (max.h > 0 && max.h < area.h) {
+        return false;
+    }
+    true
+}
+
+/// Si una ventana admite crecer hasta ocupar `area` (p. ej. una ventana
+/// splash o de tamaño fijo no debe recibir `Maximized` ni pegarse al borde).
+pub fn puede_maximizarse(window: &Window, area: Size<i32, Logical>) -> bool {
+    if let Some(x11) = window.x11_surface() {
+        use smithay::xwayland::xwm::WmWindowType as T;
+        if matches!(
+            x11.window_type(),
+            Some(
+                T::Splash
+                    | T::Dialog
+                    | T::Utility
+                    | T::Notification
+                    | T::Toolbar
+                    | T::Menu
+                    | T::PopupMenu
+                    | T::DropdownMenu
+                    | T::Tooltip
+            )
+        ) {
+            return false;
+        }
+        let min = x11.min_size().unwrap_or_default();
+        let max = x11.max_size().unwrap_or_default();
+        return tamano_permite_maximizar(min, max, area);
+    }
+    if let Some(surface) = window.wl_surface() {
+        let (min, max) = smithay::wayland::compositor::with_states(&surface, |states| {
+            let mut guard = states
+                .cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let cached = guard.current();
+            (cached.min_size, cached.max_size)
+        });
+        return tamano_permite_maximizar(min, max, area);
+    }
+    true
+}
+
+pub(crate) fn centrar_en(
+    tam: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    (
+        area.loc.x + (area.size.w - tam.w).max(0) / 2,
+        area.loc.y + (area.size.h - tam.h).max(0) / 2,
+    )
+        .into()
+}
+
+/// Dónde colocar una ventana en estado maximizado/pantalla completa según su tamaño actual.
+/// Si ya cubre casi toda el área (≥ 90 % en ambos ejes, contando redondeo de terminales)
+/// se pega a `area.loc`; si aún es pequeña (pantalla de carga o primer buffer), se centra.
+pub(crate) fn posicion_en_area_maximizada(
+    tam: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    if tam.w * 10 >= area.size.w * 9 && tam.h * 10 >= area.size.h * 9 {
+        area.loc
+    } else {
+        centrar_en(tam, area)
+    }
+}
+
+fn flotante_por_defecto(area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    let w = ((area.size.w as f64) * 0.75)
+        .round()
+        .clamp(1.0, area.size.w.max(1) as f64) as i32;
+    let h = ((area.size.h as f64) * 0.75)
+        .round()
+        .clamp(1.0, area.size.h.max(1) as f64) as i32;
+    let w = w.max(320).min(area.size.w.max(1));
+    let h = h.max(240).min(area.size.h.max(1));
+    Rectangle::new(centrar_en((w, h).into(), area), (w, h).into())
+}
+
 /// Dónde colocar una ventana de tamaño `tam` dentro del área útil.
 ///
 /// Centrada, y desplazada en cascada mientras su esquina caiga sobre la de una
@@ -1151,10 +1371,7 @@ pub fn hueco(
     area: Rectangle<i32, Logical>,
     ocupadas: &[Point<i32, Logical>],
 ) -> Point<i32, Logical> {
-    let centrada = Point::<i32, Logical>::from((
-        area.loc.x + (area.size.w - tam.w).max(0) / 2,
-        area.loc.y + (area.size.h - tam.h).max(0) / 2,
-    ));
+    let centrada = centrar_en(tam, area);
 
     let mut sitio = centrada;
     // El tope existe para que una ventana no acabe fuera de la pantalla tras
@@ -1357,13 +1574,25 @@ impl BookosComp {
         }
     }
 
+    /// Indica si está activo «Efecto escala» en vez de «Efecto genio» o «Sin animación».
+    pub fn efecto_escala(&self) -> bool {
+        !self.genio_activo && !tema::efectos_reducidos()
+    }
+
     // 0.1.1
     fn marcar_encima(&mut self, window: &Window, encima: bool) {
+        let antes: Vec<_> = self.space.elements().cloned().collect();
+        let efecto = self.efecto_escala();
         for window in crate::multitarea::familia(self, window) {
+            let subio = encima
+                && (antes.last() != Some(&window) || !estado(&window).encima.get());
             estado(&window).encima.set(encima);
             // Entre las ventanas normales (30) y las capas del escritorio (40).
             window.override_z_index(if encima { 35 } else { 30 });
             self.space.raise_element(&window, false);
+            if efecto && subio {
+                impulsar_foco(&window);
+            }
         }
         self.needs_redraw = true;
     }
@@ -1487,6 +1716,88 @@ impl BookosComp {
         )
     }
 
+    fn mapear_sin_elevar(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        let pila: Vec<_> = self.space.elements().cloned().collect();
+        self.space.map_element(window.clone(), loc, false);
+        for w in pila {
+            self.space.raise_element(&w, false);
+        }
+    }
+
+    /// Marca y configura una ventana para nacer maximizada antes de su primer mapeo.
+    pub fn preparar_maximizada_antes_de_mapear(&mut self, window: &Window) {
+        let area = crate::decoracion::area_util(self, window);
+        if !puede_maximizarse(window, area.size) {
+            return;
+        }
+        if estado(window).restaurar.get().is_none() {
+            guardar_restaurar(window, flotante_por_defecto(area));
+        }
+        estado(window).zona.set(Some(Zona::Maxima));
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Maximized);
+                state.size = Some(area.size);
+                state.bounds = Some(area.size);
+            });
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_configure();
+            }
+        }
+        if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_maximized(true);
+            let _ = x11.configure(area);
+        }
+    }
+
+    /// Mantiene alineadas las ventanas maximizadas o a pantalla completa al llegar
+    /// nuevos tamaños de buffer (pegadas al área si llenan, centradas si cargan,
+    /// o sueltas si tienen restricciones fijas que les impiden maximizarse).
+    pub fn alinear_maximizada(&mut self, window: &Window) {
+        if !colocada(window) || (!maximizada(window) && !completa(window)) {
+            return;
+        }
+        let area = if completa(window) {
+            self.pantalla()
+        } else {
+            crate::decoracion::area_util(self, window)
+        };
+        let tam = window.geometry().size;
+        if tam.w <= 0 || tam.h <= 0 {
+            return;
+        }
+        if !puede_maximizarse(window, area.size) {
+            estado(window).zona.set(None);
+            estado(window).completa.set(false);
+            let _ = tomar_restaurar(window);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Maximized);
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                    state.size = None;
+                });
+                toplevel.send_pending_configure();
+            }
+            if let Some(x11) = window.x11_surface() {
+                let _ = x11.set_maximized(false);
+                let _ = x11.set_fullscreen(false);
+            }
+            let sitio = hueco(tam, area, &self.esquinas_ocupadas(window));
+            if let Some(x11) = window.x11_surface() {
+                let _ = x11.configure(Rectangle::new(sitio, tam));
+            }
+            self.mapear_sin_elevar(window, sitio);
+            self.revisar_barras();
+            self.needs_redraw = true;
+            return;
+        }
+        let esperado = posicion_en_area_maximizada(tam, area);
+        if self.space.element_location(window) != Some(esperado) {
+            self.mapear_sin_elevar(window, esperado);
+            self.needs_redraw = true;
+        }
+    }
+
     /// Coloca una ventana recién mapeada en cuanto se sabe su tamaño.
     ///
     /// No se puede hacer en `new_toplevel`: ahí el cliente todavía no ha
@@ -1516,9 +1827,10 @@ impl BookosComp {
             return;
         }
         let duena = duena(self, window);
+        let es_dialogo = matches!(duena, Some(Duena::Padre(_)));
         // En el kiosko la ventana principal tapa la pantalla desde su primer
         // fotograma, sin la lámpara que la traería desde un dock que no hay.
-        if self.modo.kiosko() && duena.is_none() {
+        if self.modo.kiosko() && !es_dialogo {
             estado(window).completa.set(true);
             self.space
                 .map_element(window.clone(), self.pantalla().loc, true);
@@ -1527,54 +1839,105 @@ impl BookosComp {
             return;
         }
         // añadido en la 0.2.4 -- modo de apertura configurable (`normal`,
-        // `maximizada`, `pantalla_completa`) para ventanas principales nuevas.
-        if duena.is_none() {
-            match self.apertura_ventanas {
-                bookos_shell::AperturaVentanas::PantallaCompleta => {
-                    let pantalla = self.pantalla();
-                    estado(window).completa.set(true);
-                    if let Some(x11) = window.x11_surface() {
-                        let _ = x11.set_fullscreen(true);
-                        let _ = x11.configure(pantalla);
-                    }
-                    self.space.map_element(window.clone(), pantalla.loc, true);
-                    if !crate::miniatura_captura::intentar_acoplar_nueva(self, window, pantalla) {
-                        nace(window);
-                    }
-                    self.enfocar(window);
-                    self.revisar_barras();
-                    return;
-                }
-                bookos_shell::AperturaVentanas::Maximizada => {
+        // `maximizada`, `pantalla_completa`) para ventanas principales nuevas
+        // (también 2.ª ventana independiente del mismo proceso o pre-maximizada).
+        let quiere_completa = completa(window)
+            || (!es_dialogo
+                && self.apertura_ventanas == bookos_shell::AperturaVentanas::PantallaCompleta);
+        let quiere_maximizada = !quiere_completa
+            && (maximizada(window)
+                || (!es_dialogo
+                    && self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada));
+        if quiere_completa {
+            let pantalla = self.pantalla();
+            if puede_maximizarse(window, pantalla.size) {
+                estado(window).completa.set(true);
+                if estado(window).restaurar.get().is_none() {
                     let area = crate::decoracion::area_util(self, window);
-                    // Guardamos una geometría flotante razonable (75 % centrada)
-                    // para que pulsar Meta+F o el botón de restaurar la devuelva
-                    // a un tamaño cómodo en vez de no hacer nada.
-                    let w = ((area.size.w as f64) * 0.75).round() as i32;
-                    let h = ((area.size.h as f64) * 0.75).round() as i32;
-                    let flotante = Rectangle::new(
-                        (
-                            area.loc.x + (area.size.w - w) / 2,
-                            area.loc.y + (area.size.h - h) / 2,
-                        )
-                            .into(),
-                        (w.max(320), h.max(240)).into(),
-                    );
-                    guardar_restaurar(window, flotante);
-                    estado(window).zona.set(Some(Zona::Maxima));
-                    if let Some(x11) = window.x11_surface() {
-                        let _ = x11.set_maximized(true);
-                        let _ = x11.configure(area);
-                    }
-                    self.space.map_element(window.clone(), area.loc, true);
-                    if !crate::miniatura_captura::intentar_acoplar_nueva(self, window, area) {
-                        nace(window);
-                    }
-                    self.enfocar(window);
-                    self.revisar_barras();
-                    return;
+                    guardar_restaurar(window, flotante_por_defecto(area));
                 }
-                bookos_shell::AperturaVentanas::Normal => {}
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                        state.size = Some(pantalla.size);
+                        state.bounds = Some(pantalla.size);
+                    });
+                    if tam != pantalla.size {
+                        toplevel.send_configure();
+                    } else {
+                        toplevel.send_pending_configure();
+                    }
+                }
+                if let Some(x11) = window.x11_surface() {
+                    let _ = x11.set_fullscreen(true);
+                    let _ = x11.configure(pantalla);
+                }
+                let sitio = posicion_en_area_maximizada(tam, pantalla);
+                self.space.map_element(window.clone(), sitio, true);
+                if !crate::miniatura_captura::intentar_acoplar_nueva(self, window, pantalla) {
+                    nace(window);
+                }
+                if crate::handlers::app_id(window)
+                    .is_some_and(|id| bookos_shell::apps_encima().contains(&id))
+                {
+                    self.marcar_encima(window, true);
+                }
+                self.enfocar(window);
+                self.revisar_barras();
+                return;
+            }
+            estado(window).completa.set(false);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                    state.size = None;
+                });
+                toplevel.send_pending_configure();
+            }
+        } else if quiere_maximizada {
+            let area = crate::decoracion::area_util(self, window);
+            if puede_maximizarse(window, area.size) {
+                if estado(window).restaurar.get().is_none() {
+                    guardar_restaurar(window, flotante_por_defecto(area));
+                }
+                estado(window).zona.set(Some(Zona::Maxima));
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.states.set(xdg_toplevel::State::Maximized);
+                        state.size = Some(area.size);
+                        state.bounds = Some(area.size);
+                    });
+                    if tam != area.size {
+                        toplevel.send_configure();
+                    } else {
+                        toplevel.send_pending_configure();
+                    }
+                }
+                if let Some(x11) = window.x11_surface() {
+                    let _ = x11.set_maximized(true);
+                    let _ = x11.configure(area);
+                }
+                let sitio = posicion_en_area_maximizada(tam, area);
+                self.space.map_element(window.clone(), sitio, true);
+                if !crate::miniatura_captura::intentar_acoplar_nueva(self, window, area) {
+                    nace(window);
+                }
+                if crate::handlers::app_id(window)
+                    .is_some_and(|id| bookos_shell::apps_encima().contains(&id))
+                {
+                    self.marcar_encima(window, true);
+                }
+                self.enfocar(window);
+                self.revisar_barras();
+                return;
+            }
+            estado(window).zona.set(None);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Maximized);
+                    state.size = None;
+                });
+                toplevel.send_pending_configure();
             }
         }
         let area = crate::decoracion::area_util(self, window);
@@ -1663,7 +2026,6 @@ impl BookosComp {
     // 0.1.0
     // modified 0.1.1 -- no toca grupos ni menús X11 y avisa a X del sitio nuevo
     pub fn recolocar_si_creció(&mut self, window: &Window) {
-        const VENTANA_DE_CRECIMIENTO: Duration = Duration::from_secs(2);
         let Some(nacida) = estado(window).nacida.get() else {
             return;
         };
@@ -1726,8 +2088,25 @@ impl BookosComp {
             shell.cerrar_emergente();
             self.needs_redraw = true;
         }
+        let en_conmutador = self.conmutador_salida.is_some()
+            || self.shell.as_ref().is_some_and(|s| s.hay_conmutador());
+        let foco_actual = self.ventana_con_foco();
+        let pila_antes: Vec<_> = self.space.elements().cloned().collect();
         let destino = crate::multitarea::preparar_foco(self, window);
+        let ya_enfocada = foco_actual.as_ref() == Some(&destino);
+        let ya_arriba = if estado(&destino).encima.get() {
+            pila_antes.last() == Some(&destino)
+        } else {
+            pila_antes
+                .iter()
+                .filter(|w| !estado(w).encima.get())
+                .last()
+                == Some(&destino)
+        };
         let window = &destino;
+        if self.efecto_escala() && !en_conmutador && (!ya_enfocada || !ya_arriba) {
+            impulsar_foco(window);
+        }
         self.space.raise_element(window, true);
         // El sello de uso reciente se pone aquí y no al abrir la ventana: lo que
         // importa para Alt+Tab es a qué has ido, no qué has lanzado.
@@ -2036,6 +2415,7 @@ impl BookosComp {
         // la ventana: es el momento en que más se nota que esquivan.
         self.revisar_barras();
         if arrastre.modo != Modo::Mover {
+            cancelar_foco_escala(&arrastre.window);
             if let Some(toplevel) = arrastre.window.toplevel() {
                 toplevel.with_pending_state(|state| state.size = Some(destino.size));
                 toplevel.send_pending_configure();
@@ -2112,13 +2492,14 @@ impl BookosComp {
     // 0.1.0
     // modified 0.1.1 -- separa del grupo, sale de pantalla completa y forma grupo con la complementaria
     pub fn encajar(&mut self, window: &Window, zona: Zona) {
+        let area_util = crate::decoracion::area_util(self, window);
+        let destino = zona.rect(area_util);
+        if zona == Zona::Maxima && !puede_maximizarse(window, destino.size) {
+            return;
+        }
         let era_inhibido = self.idle_inhibido();
         crate::multitarea::separar(self, window);
         salir_de_pantalla_completa(window);
-        // El área es la de esta ventana, no la del escritorio: una decorada
-        // maximizada tiene que dejar arriba el hueco de su propia barra, o la
-        // barra acaba debajo del panel.
-        let destino = zona.rect(crate::decoracion::area_util(self, window));
         let actual = self
             .space
             .element_location(window)
@@ -2132,7 +2513,12 @@ impl BookosComp {
             if estado(window).restaurar.get().is_none() {
                 guardar_restaurar(window, actual);
             }
-            mover_desde(window, actual, destino);
+            let parametros = if self.efecto_escala() {
+                tema::M_RAPIDO
+            } else {
+                tema::M_SUAVE
+            };
+            mover_desde_con(window, actual, destino, parametros);
         }
         estado(window).zona.set(Some(zona));
 
@@ -2147,8 +2533,13 @@ impl BookosComp {
                     state.states.unset(xdg_toplevel::State::Maximized);
                 }
                 state.size = Some(destino.size);
+                state.bounds = Some(area_util.size);
             });
-            toplevel.send_pending_configure();
+            if window.geometry().size != destino.size {
+                toplevel.send_configure();
+            } else {
+                toplevel.send_pending_configure();
+            }
         }
         // X11 no tiene configure diferido ni estados pendientes: se le manda el
         // rectángulo entero —posición incluida— y el cliente obedece. Y sí hay
@@ -2190,7 +2581,12 @@ impl BookosComp {
         estado(window).zona.set(None);
         if let Some(actual) = self.space.element_location(window) {
             let actual = Rectangle::new(actual, window.geometry().size);
-            mover_desde(window, actual, previa);
+            let parametros = if self.efecto_escala() {
+                tema::M_RAPIDO
+            } else {
+                tema::M_SUAVE
+            };
+            mover_desde_con(window, actual, previa, parametros);
         }
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
@@ -2361,13 +2757,57 @@ impl BookosComp {
     /// primera ventana de cada sesión aparecía metida bajo el panel.
     // 0.1.0
     pub fn recolocar_por_barra(&mut self, window: &Window) {
-        if !colocada(window) || encajada(window) || completa(window) {
+        if completa(window) {
+            return;
+        }
+        let area = crate::decoracion::area_util(self, window);
+        if !colocada(window) {
+            if let Some(toplevel) = window.toplevel() {
+                let quiere_max = !self.modo.kiosko()
+                    && self.apertura_ventanas
+                        != bookos_shell::AperturaVentanas::PantallaCompleta
+                    && (maximizada(window)
+                        || (toplevel.parent().is_none()
+                            && self.apertura_ventanas
+                                == bookos_shell::AperturaVentanas::Maximizada))
+                    && puede_maximizarse(window, area.size);
+                toplevel.with_pending_state(|state| {
+                    state.bounds = Some(area.size);
+                    if quiere_max {
+                        state.states.set(xdg_toplevel::State::Maximized);
+                        state.size = Some(area.size);
+                    }
+                });
+            }
+            return;
+        }
+        if let Some(zona) = zona_de(window) {
+            let destino = zona.rect(area);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some(destino.size);
+                    state.bounds = Some(area.size);
+                });
+                toplevel.send_pending_configure();
+            }
+            if let Some(x11) = window.x11_surface() {
+                let _ = x11.configure(destino);
+            }
+            let sitio = if zona == Zona::Maxima {
+                posicion_en_area_maximizada(window.geometry().size, destino)
+            } else {
+                destino.loc
+            };
+            self.mapear_sin_elevar(window, sitio);
+            self.revisar_barras();
+            return;
+        }
+        if encajada(window) {
             return;
         }
         let Some(loc) = self.space.element_location(window) else {
             return;
         };
-        let area = crate::decoracion::area_util(self, window);
         let destino = confinar(loc, window.geometry().size, area);
         if destino == loc {
             return;
@@ -2863,5 +3303,154 @@ mod tests {
         rect.avanzar(mitad + Duration::from_secs(2));
         assert!(rect.quieto(), "debe quedar en reposo tras estabilizarse");
         assert!((rect.w.valor() - origen.size.w as f32).abs() < UMBRAL_MUELLE_PX);
+    }
+
+    #[test]
+    fn encogido_escala_converge_al_centro_del_icono_y_vuelve_exacto() {
+        let origen = Rectangle::new((200, 140).into(), (900, 620).into());
+        let destino = Rectangle::new((610, 990).into(), (48, 48).into());
+
+        let hacia = Encogido {
+            origen,
+            destino,
+            desde: Instant::now(),
+            hacia_el_dock: true,
+        };
+        let (p0, e0, a0) = encogido_escala_en(hacia, 0.0);
+        assert!((p0.x - origen.loc.x as f64).abs() < 1e-6);
+        assert!((p0.y - origen.loc.y as f64).abs() < 1e-6);
+        assert!((e0 - 1.0).abs() < 1e-6);
+        assert!((a0 - 1.0).abs() < 1e-6);
+
+        let (p1, e1, a1) = encogido_escala_en(hacia, 1.0);
+        let centro_x = p1.x + origen.size.w as f64 * e1 / 2.0;
+        let centro_y = p1.y + origen.size.h as f64 * e1 / 2.0;
+        let destino_cx = destino.loc.x as f64 + destino.size.w as f64 / 2.0;
+        let destino_cy = destino.loc.y as f64 + destino.size.h as f64 / 2.0;
+        assert!((centro_x - destino_cx).abs() < 1e-4);
+        assert!((centro_y - destino_cy).abs() < 1e-4);
+        assert!(e1 >= 0.06 && e1 <= 0.5);
+        assert!(a1 <= 1e-6);
+
+        let vuelta = Encogido {
+            hacia_el_dock: false,
+            ..hacia
+        };
+        let (r0, re0, ra0) = encogido_escala_en(vuelta, 0.0);
+        assert!((r0.x - p1.x).abs() < 1e-4);
+        assert!((r0.y - p1.y).abs() < 1e-4);
+        assert!((re0 - e1).abs() < 1e-6);
+        assert!(ra0 <= 1e-6);
+
+        let (r1, re1, ra1) = encogido_escala_en(vuelta, 1.0);
+        assert!((r1.x - origen.loc.x as f64).abs() < 1e-4);
+        assert!((r1.y - origen.loc.y as f64).abs() < 1e-4);
+        assert!((re1 - 1.0).abs() < 1e-6);
+        assert!((ra1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn muelle_escala_foco_arranca_en_096_y_asienta_en_uno_sin_rebote() {
+        let mut muelle = muelle_foco_desde(FOCO_ZOOM_INICIAL);
+        assert!((muelle.valor() - FOCO_ZOOM_INICIAL).abs() < 1e-6);
+
+        let inicio = Instant::now();
+        let mut previo = muelle.valor();
+        for ms in (16..=400).step_by(16) {
+            muelle.avanzar(inicio + Duration::from_millis(ms));
+            let v = muelle.valor();
+            assert!(v >= previo - 1e-5, "la escala de foco debe ser monótona");
+            assert!(v <= 1.0 + 1e-4, "la escala de foco no debe rebotar > 1.0");
+            previo = v;
+        }
+
+        muelle.avanzar(inicio + Duration::from_secs(2));
+        assert!(muelle.quieto(), "el pulso de foco debe quedar en reposo");
+        assert!((muelle.valor() - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn redirigir_muelle_rapido_maximizar_sin_salto() {
+        let origen = Rectangle::new((180, 120).into(), (800, 560).into());
+        let max_rect = Rectangle::new((0, 32).into(), (1920, 1048).into());
+        let inicio = Instant::now();
+        let mut rect = RectMuelle::nuevo_con_parametros(
+            origen,
+            (0.0, 0.0, 0.0, 0.0),
+            max_rect,
+            tema::M_RAPIDO,
+        );
+
+        let mitad = inicio + Duration::from_millis(75);
+        rect.avanzar(mitad);
+        let w_mitad = rect.w.valor();
+        let vel_mitad = rect.w.velocidad();
+        assert!(w_mitad > origen.size.w as f32 && w_mitad < max_rect.size.w as f32);
+
+        rect.ir_a_con(origen, mitad, tema::M_RAPIDO);
+        assert!((rect.w.valor() - w_mitad).abs() < 1e-4);
+        assert!((rect.w.velocidad() - vel_mitad).abs() < 1e-3);
+
+        rect.avanzar(mitad + Duration::from_secs(2));
+        assert!(rect.quieto());
+        assert!((rect.w.valor() - origen.size.w as f32).abs() < UMBRAL_MUELLE_PX);
+    }
+
+    #[test]
+    fn restricciones_fijas_o_menores_impiden_maximizar() {
+        let area = (1920, 1000).into();
+        // Sin restricciones (`0` en Wayland): se puede maximizar.
+        assert!(tamano_permite_maximizar((0, 0).into(), (0, 0).into(), area));
+        assert!(tamano_permite_maximizar(
+            (400, 300).into(),
+            (0, 0).into(),
+            area
+        ));
+        // Tamaño máximo mayor o igual que el área: permitido.
+        assert!(tamano_permite_maximizar(
+            (400, 300).into(),
+            area,
+            area
+        ));
+        // Tamaño fijo (`min == max` tipo splash de Vesktop): no se maximiza.
+        assert!(!tamano_permite_maximizar(
+            (380, 420).into(),
+            (380, 420).into(),
+            area
+        ));
+        assert!(!tamano_permite_maximizar(
+            (500, 0).into(),
+            (500, 0).into(),
+            area
+        ));
+        // Tope máximo inferior al área útil: tampoco se maximiza.
+        assert!(!tamano_permite_maximizar(
+            (300, 200).into(),
+            (1200, 800).into(),
+            area
+        ));
+    }
+
+    #[test]
+    fn posicion_maximizada_centra_ventanas_de_carga_y_pega_las_completas() {
+        let area = Rectangle::new((0, 32).into(), (1920, 960).into());
+        // Una ventana splash/cargando (p. ej. 420×480) queda centrada, nunca en (0, 32).
+        let carga = posicion_en_area_maximizada((420, 480).into(), area);
+        assert_eq!(carga, (750, 272).into());
+        // Una ventana exacta o ajustada a celdas de terminal (>= 90 %) va pegada a `area.loc`.
+        assert_eq!(posicion_en_area_maximizada(area.size, area), area.loc);
+        assert_eq!(
+            posicion_en_area_maximizada((1908, 940).into(), area),
+            area.loc
+        );
+    }
+
+    #[test]
+    fn tamano_restaurar_por_defecto_centrado_en_area() {
+        let area = Rectangle::new((0, 32).into(), (1920, 960).into());
+        let rect = flotante_por_defecto(area);
+        assert_eq!(rect.size, (1440, 720).into());
+        assert_eq!(rect.loc, (240, 152).into());
+        assert!(area.contains_rect(rect));
     }
 }

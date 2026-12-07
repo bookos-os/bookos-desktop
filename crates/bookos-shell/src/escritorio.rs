@@ -258,7 +258,12 @@ impl Escritorio {
     /// Cambia el tamaño de los iconos. `true` si cambió. La rejilla se rehace
     /// conservando columna y fila de cada uno, como al cambiar de resolución.
     // añadido en la 0.2.3
-    pub fn cambiar_tamano(&mut self, tamano: Tamano, alto_panel: f32, pantalla: (f32, f32)) -> bool {
+    pub fn cambiar_tamano(
+        &mut self,
+        tamano: Tamano,
+        alto_panel: f32,
+        pantalla: (f32, f32),
+    ) -> bool {
         if self.tamano == tamano {
             return false;
         }
@@ -896,7 +901,9 @@ pub fn peso(ruta: &Path) -> u64 {
         }
         // `symlink_metadata`: un enlace cuenta lo que ocupa él, no lo que
         // apunta (y así un enlace a la carpeta de arriba no da vueltas).
-        let Ok(meta) = std::fs::symlink_metadata(&r) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&r) else {
+            continue;
+        };
         if meta.is_dir() {
             if let Ok(d) = std::fs::read_dir(&r) {
                 pendientes.extend(d.filter_map(Result::ok).map(|e| e.path()));

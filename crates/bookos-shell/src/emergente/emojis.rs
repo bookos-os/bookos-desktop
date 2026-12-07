@@ -248,9 +248,10 @@ impl Emojis {
         if let (Some((ax, ay)), Some((px, py)), Ancla::Punto { x, y }) =
             (self.agarre, punto, &mut self.ancla)
         {
+            let antes = (*x, *y);
             *x += px - ax;
             *y += py - ay;
-            return px != ax || py != ay;
+            return (*x, *y) != antes;
         }
         let celda = punto.and_then(|(x, y)| self.celda_en(x, y));
         let categoria = punto.and_then(|(x, y)| Self::categoria_en(x, y));
@@ -326,8 +327,8 @@ impl Emojis {
         } else {
             let y = self.desplazamiento.destino();
             let primera = (y / CELDA).ceil() as usize;
-            let ultima =
-                ((y / CELDA).floor() as usize + FILAS).min(self.resultados.len().div_ceil(COLUMNAS));
+            let ultima = ((y / CELDA).floor() as usize + FILAS)
+                .min(self.resultados.len().div_ceil(COLUMNAS));
             let lo = (primera * COLUMNAS).min(self.resultados.len() - 1);
             let hi = (ultima * COLUMNAS)
                 .min(self.resultados.len())
@@ -552,7 +553,11 @@ impl Emojis {
             let activo = self.consulta.trim().is_empty() && self.categoria == i;
             let hover = self.categoria_señalada.intensidad(i);
             let fondo = if activo { 0.10 } else { 0.07 * hover };
-            let color = if activo { tema::acento() } else { tema::texto2() };
+            let color = if activo {
+                tema::acento()
+            } else {
+                tema::texto2()
+            };
             categorias = categorias.push(
                 container(
                     svg(svg::Handle::from_memory(bytes))

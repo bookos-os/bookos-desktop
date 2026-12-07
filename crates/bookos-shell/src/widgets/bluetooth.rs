@@ -1,9 +1,8 @@
 //! Bluetooth almacenado por el cliente del servicio compartido.
 
-use crate::icono::{self, Icono};
 use crate::tema;
 use crate::view::{PanelElement, TEXT};
-use crate::widget::{AvisoDesconexion, Cruce, Widget};
+use crate::widget::{AvisoDesconexion, Capas, Entrada, TENUE, Widget};
 
 /// En qué estado está el adaptador.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,9 +19,10 @@ pub enum Estado {
 
 pub struct Bluetooth {
     estado: Estado,
-    icono: Option<Icono>,
-    icono_nombre: &'static str,
-    cruce: Cruce,
+    /// Runa y los dos puntos del enlace. Siempre cargadas: sin adaptador no
+    /// se dibujan, pero el estado puede cambiar en cuanto aparezca uno.
+    // 0.2.4
+    capas: Option<Capas>,
     desconexion: AvisoDesconexion,
 }
 
@@ -32,9 +32,10 @@ impl Bluetooth {
     pub fn new() -> Self {
         let mut b = Self {
             estado: Estado::SinAdaptador,
-            icono: None,
-            icono_nombre: "",
-            cruce: Cruce::default(),
+            capas: Capas::nuevas(&[
+                ("panel/bluetooth", Entrada::Funde),
+                ("panel/bluetooth-enlace", Entrada::Brota),
+            ]),
             desconexion: AvisoDesconexion::default(),
         };
         b.refrescar();
@@ -43,6 +44,7 @@ impl Bluetooth {
 
     // 0.1.0
     // modified 0.1.1 -- al soltarse el último dispositivo saca «Desconectado»
+    // modified 0.2.4 -- capas: runa y puntos del enlace
     fn aplicar(&mut self, estado: Estado) -> bool {
         if estado == self.estado {
             return false;
@@ -53,21 +55,19 @@ impl Bluetooth {
         {
             self.desconexion.empezar();
         }
-        let color_previo = self.color();
+        // Al aparecer el adaptador no hay de dónde venir: se planta sin animar.
+        let animar = self.estado != Estado::SinAdaptador;
         self.estado = estado;
-        let nombre = match estado {
-            Estado::SinAdaptador => "",
-            Estado::Apagado => "bluetooth-apagado",
-            Estado::Encendido => "bluetooth",
-            Estado::Conectado => "bluetooth-conectado",
+        // Conectado: los dos puntos brotan a los lados de la runa, la marca
+        // clásica de «hay algo enlazado».
+        let destinos = match estado {
+            Estado::SinAdaptador => [0.0, 0.0],
+            Estado::Apagado => [TENUE, 0.0],
+            Estado::Encendido => [1.0, 0.0],
+            Estado::Conectado => [1.0, 1.0],
         };
-        if nombre != self.icono_nombre {
-            let nuevo = (!nombre.is_empty())
-                .then(|| icono::propio(nombre))
-                .flatten();
-            let previo = std::mem::replace(&mut self.icono, nuevo);
-            self.cruce.empezar(previo, color_previo);
-            self.icono_nombre = nombre;
+        if let Some(c) = &mut self.capas {
+            c.ir_a(&destinos, animar);
         }
         true
     }
@@ -134,25 +134,29 @@ impl Widget for Bluetooth {
     // 0.1.0
     // modified 0.1.1 -- suma el ancho de «Desconectado» mientras se ve
     fn ancho(&self) -> f32 {
-        match self.icono {
-            Some(_) => tema::ICONO_PANEL + self.desconexion.ancho(),
-            None => 0.0,
+        match (&self.capas, self.estado) {
+            (Some(_), Estado::Apagado | Estado::Encendido | Estado::Conectado) => {
+                tema::ICONO_PANEL + self.desconexion.ancho()
+            }
+            _ => 0.0,
         }
     }
 
     // 0.1.0
     // modified 0.1.1 -- «Desconectado» al lado del icono al soltarse
     fn ver(&self) -> PanelElement<'_> {
-        let Some(ic) = &self.icono else {
-            return crate::widget::vacio();
-        };
-        self.desconexion.ver(self.cruce.ver(ic, self.color()))
+        match (&self.capas, self.estado) {
+            (Some(c), Estado::Apagado | Estado::Encendido | Estado::Conectado) => {
+                self.desconexion.ver(c.ver(self.color()))
+            }
+            _ => crate::widget::vacio(),
+        }
     }
 
     // 0.1.0
     // modified 0.2.0 -- también mientras «Desconectado» entra o sale
     fn animando(&self) -> bool {
-        self.cruce.animando() || self.desconexion.animando()
+        self.capas.as_ref().is_some_and(Capas::animando) || self.desconexion.animando()
     }
 
     // 0.1.1
@@ -189,10 +193,8 @@ mod tests {
         let mut b = Bluetooth::new();
         b.aplicar(Estado::Encendido);
         assert_eq!(b.color(), TEXT());
-        assert_eq!(b.icono_nombre, "bluetooth");
         b.aplicar(Estado::Conectado);
         assert_eq!(b.color(), tema::acento());
-        assert_eq!(b.icono_nombre, "bluetooth-conectado");
         b.aplicar(Estado::Apagado);
         assert_eq!(b.color(), tema::texto2());
     }

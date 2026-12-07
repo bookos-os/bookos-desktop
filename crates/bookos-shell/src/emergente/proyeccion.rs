@@ -16,7 +16,7 @@ const MARGEN: f32 = 20.0;
 /// fuera del rectángulo, el buffer la cortaba por sus cuatro cantos y durante
 /// el zoom de entrada ese recorte se veía como un cuadrado desenfocado que
 /// tardaba un instante en convertirse en las esquinas redondeadas.
-const MARGEN_SOMBRA: f32 = 22.0;
+pub(super) const MARGEN_SOMBRA: f32 = 22.0;
 const CELDA_W: f32 = 150.0;
 const CELDA_H: f32 = 126.0;
 const HUECO: f32 = 10.0;
@@ -226,11 +226,11 @@ impl Proyeccion {
 // 0.1.0
 fn tarjeta(_: &iced_widget::Theme) -> iced_widget::container::Style {
     iced_widget::container::Style {
-        background: Some(tema::card().into()),
+        background: Some(tema::material_fondo(tema::card()).into()),
         border: Border {
             radius: tema::R_TARJETA.into(),
             width: 1.0,
-            color: tema::borde(),
+            color: tema::material_borde(tema::borde()),
         },
         // Popover y no modal aunque sea un diálogo: la de modal pide 56 px
         // alrededor y el búfer reserva 22.

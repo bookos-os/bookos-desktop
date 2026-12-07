@@ -109,6 +109,13 @@ pub const MARGEN_BUFFER_INFERIOR: f32 = MARGEN_INFERIOR + MARGEN_SOMBRA;
 /// (`#48484a`), el índigo se quedaba en 2,65.
 // 0.1.0
 fn surco() -> Color {
+    if tema::cristal() {
+        return if tema::es_claro() {
+            tema::hexa(0x000000, 0.14)
+        } else {
+            tema::hexa(0xffffff, 0.22)
+        };
+    }
     if tema::es_claro() {
         tema::hex(0xc7c7cc)
     } else {
@@ -259,6 +266,10 @@ impl Osd {
         Some(recortar_texto(texto, max_ancho))
     }
 
+    pub fn ancho_capsula(&self) -> f32 {
+        self.ancho()
+    }
+
     /// El ancho de la cápsula.
     ///
     /// Con barra es fijo, el del diseño. Con texto se ajusta a lo que hay que
@@ -333,21 +344,27 @@ impl Osd {
                 .align_y(Vertical::Center)
         }
         .style(|_theme: &iced_widget::Theme| container::Style {
-            background: Some(fondo().into()),
+            background: Some(tema::relieve_cristal(fondo())),
             border: Border {
                 // Cápsula, no tarjeta: es lo que dice el diseño y lo que la
                 // distingue de las emergentes que cuelgan del panel.
                 radius: (ALTO / 2.0).into(),
-                // Un filo del color de la tinta al 10 %: sobre un fondo de
-                // pantalla claro, la cápsula blanca del tema claro se quedaba
-                // sin silueta y parecía un texto flotando.
+                // Un filo del color de la tinta al 10 % en opaco; borde cristal
+                // cuando va sobre desenfoque GPU.
                 width: 1.0,
-                color: tema::alfa(tema::tinta(), 0.10),
+                color: if tema::cristal() {
+                    tema::cristal_borde()
+                } else {
+                    tema::alfa(tema::tinta(), 0.10)
+                },
             },
-            // La sombra es lo que lo despega del escritorio. La de toast es
-            // difusa y clara: el aviso flota sobre cualquier cosa, y una sombra
-            // dura se leería como un borde negro sobre un fondo oscuro.
-            shadow: tema::sombra_toast(),
+            // La sombra solo en opaco: en tiny-skia la sombra se pinta bajo el
+            // interior del contenedor y oscurece el cristal translúcido.
+            shadow: if tema::cristal() {
+                iced_core::Shadow::default()
+            } else {
+                tema::sombra_toast()
+            },
             ..Default::default()
         });
         // El buffer puede crecer algún píxel lógico en escalas fraccionarias por
@@ -438,17 +455,13 @@ fn fraccion_nivel(nivel: Option<u8>) -> f32 {
     nivel.unwrap_or(0).min(100) as f32 / 100.0
 }
 
-/// Fondo de la tarjeta: casi negro y bastante opaco. Aquí no hay cristal
-/// detrás —el OSD se mueve y sale sobre cualquier cosa— así que el contraste
-/// lo tiene que poner él.
-/// La cápsula es **opaca**, como en el diseño: negra en oscuro, blanca en claro.
-///
-/// Estaba al 92 % de un gris muy oscuro, que es lo que se hace con las tarjetas
-/// que cuelgan del panel; el OSD no cuelga de nada y sale sobre lo que haya en
-/// pantalla, así que el tono pleno es lo que le da su silueta. Por eso no usa
-/// `tema::card()`, que en oscuro es el gris `#1c1c1e` de las tarjetas.
+/// La cápsula conserva una silueta legible cuando el gesto aterriza sobre
+/// cualquier ventana. En cristal comparte el material de los rótulos táctiles.
 // 0.1.0
 fn fondo() -> Color {
+    if tema::cristal() {
+        return tema::cristal_superficie();
+    }
     if tema::es_claro() {
         Color::WHITE
     } else {

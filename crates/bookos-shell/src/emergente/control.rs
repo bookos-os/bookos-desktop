@@ -22,6 +22,44 @@ pub const GRUPO: f32 = 6.0;
 /// Alto de un chip de cabecera como «Config».
 pub const CHIP: f32 = 28.0;
 
+/// El contenedor conserva la lectura del fondo sin añadir otro desenfoque.
+/// El velo exterior ya atenúa el fondo: el bloque necesita abrir más su alfa
+/// para que el tramo superior del ajuste deje ver esa variación debajo.
+pub(super) fn fondo_bloque(color: Color) -> Color {
+    if tema::cristal() {
+        Color {
+            a: color.a.min(tema::opacidad_cristal(0.82, 0.60)),
+            ..color
+        }
+    } else {
+        color
+    }
+}
+
+pub(super) fn pulgar_segmentado(pista: Color, radio: f32, foco: Option<Color>) -> container::Style {
+    let cristal = tema::cristal();
+    let (fondo, filo) = if cristal {
+        // El fondo puede ser translúcido, pero el indicador activo debe
+        // conservar su acabado sólido al deslizarse.
+        let pista = Color { a: 1.0, ..pista };
+        let luz = if tema::es_claro() { 0.28 } else { 0.10 };
+        let fondo = tema::mezclar(pista, Color::WHITE, luz);
+        let filo = tema::mezclar(fondo, tema::texto(), 0.14);
+        (fondo, filo)
+    } else {
+        (tema::texto(), Color::TRANSPARENT)
+    };
+    container::Style {
+        background: Some(fondo.into()),
+        border: Border {
+            radius: radio.into(),
+            width: foco.map_or(f32::from(cristal), |_| 2.0),
+            color: foco.unwrap_or(filo),
+        },
+        ..Default::default()
+    }
+}
+
 /// La fuente del sistema con otro peso. El sistema de diseño solo admite
 /// Regular, Medium, Semibold, Bold y Heavy, y por eso se pide el peso y no un
 /// número.
@@ -94,7 +132,7 @@ pub fn divisor<'a>(ancho: f32) -> PanelElement<'a> {
 // 0.1.0
 // modified 0.1.1 -- fondo elevado en vez de card
 pub fn baldosa(señalada: f32) -> Color {
-    tema::mezclar(tema::elevado(), tema::tinta(), 0.05 * señalada)
+    fondo_bloque(tema::mezclar(tema::elevado(), tema::tinta(), 0.05 * señalada))
 }
 
 /// Grueso de la barra de una tarjeta en reposo y agarrada. Engorda al tocarla
@@ -206,7 +244,7 @@ pub fn nivel_barra(x: f32, x0: f32, ancho: f32) -> u8 {
 /// La caja de una tarjeta emergente: fondo, borde, radio y margen del sistema.
 // 0.1.0
 pub fn tarjeta<'a>(contenido: PanelElement<'a>, ancho: f32, margen: f32) -> PanelElement<'a> {
-    container(contenido)
+    container(crate::contorno::envolver(contenido, margen.into(), tema::R_POPOVER.into(), Some(ancho)))
         .padding(margen)
         .width(Length::Fixed(ancho))
         // El radio de fondo no recorta a los hijos por sí solo. Sin este clip,
@@ -214,11 +252,13 @@ pub fn tarjeta<'a>(contenido: PanelElement<'a>, ancho: f32, margen: f32) -> Pane
         // buffer, especialmente al quedar pegada al borde inferior.
         .clip(true)
         .style(|_| container::Style {
-            background: Some(tema::card().into()),
+            // En Apariencia, el antiguo degradado y los rellenos interiores
+            // translúcidos llevaban el repintado a 23 ms a escala 2.
+            background: Some(tema::material_fondo(tema::card()).into()),
             border: Border {
                 radius: tema::R_POPOVER.into(),
                 width: 1.0,
-                color: tema::borde(),
+                color: crate::contorno::borde(tema::material_borde(tema::borde())),
             },
             ..Default::default()
         })

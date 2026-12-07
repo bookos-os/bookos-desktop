@@ -68,7 +68,11 @@ fn fondo(esc: &Escritorio, pegable: bool) -> Vec<Entrada> {
         let segunda = if pegable {
             rapida(t("Pegar", "Paste"), "pegar", Accion::EscritorioPegar)
         } else {
-            rapida(t("Alinear", "Clean up"), "rejilla", Accion::EscritorioAlinear)
+            rapida(
+                t("Alinear", "Clean up"),
+                "rejilla",
+                Accion::EscritorioAlinear,
+            )
         };
         entradas.push(Entrada::Rapidas(vec![
             rapida(
@@ -115,11 +119,7 @@ fn fondo(esc: &Escritorio, pegable: bool) -> Vec<Entrada> {
         )));
     } else {
         entradas.push(Entrada::Rapidas(vec![
-            rapida(
-                t("Mostrar", "Show"),
-                "ojo",
-                Accion::EscritorioIconos(true),
-            ),
+            rapida(t("Mostrar", "Show"), "ojo", Accion::EscritorioIconos(true)),
             rapida(
                 t("Terminal", "Terminal"),
                 "terminal",

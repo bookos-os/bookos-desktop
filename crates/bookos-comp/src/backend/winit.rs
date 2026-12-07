@@ -169,6 +169,11 @@ pub fn run(
         crate::backend::anunciar_dmabuf(state, &display, formatos);
     }
     state.cristal = crate::desenfoque::Cristal::new(backend.renderer());
+    if bookos_shell::tema::aplicar_disponibilidad_cristal(state.cristal.is_some())
+        && let Some(shell) = state.shell.as_mut()
+    {
+        shell.repintar_barras();
+    }
     state.genio = crate::genio::Genio::new(backend.renderer());
     state.esquinas = crate::esquinas::Esquinas::new(backend.renderer());
     state.contexto_gl = Some(smithay::backend::renderer::Renderer::context_id(
@@ -204,6 +209,7 @@ pub fn run(
     crate::backend::programar_precalentado(state);
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    let mut contextual = super::contextual::PruebaContextual::nueva(&output);
     // EGL_BUFFER_AGE_EXT no es válido hasta que la superficie ha pasado por un
     // swap: preguntarlo antes devuelve EGL_BAD_SURFACE. Da igual, porque el
     // primer frame tiene que ser un redibujo completo de todas formas, que es
@@ -262,7 +268,7 @@ pub fn run(
                     0
                 };
                 uso_offscreen = state.hay_offscreen_pendiente();
-                match draw(&mut backend, state, &output, &mut damage_tracker, age) {
+                match draw(&mut backend, state, &output, &mut damage_tracker, age, &mut contextual) {
                     Ok(submitted) => rendered_once |= submitted,
                     Err(err) => tracing::error!("fallo al dibujar: {err}"),
                 }
@@ -399,12 +405,22 @@ fn servir_capturas(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
     state: &mut BookosComp,
     output: &Output,
+    contextual: &mut Option<super::contextual::PruebaContextual>,
 ) {
     if !state.hay_offscreen_pendiente() {
         return;
     }
     crate::backend::servir_capturas(state, backend.renderer(), output);
-    crate::backend::servir_captura_propia(state, backend.renderer(), output);
+    let permitido = bookos_shell::tema::cristal()
+        && !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
+        && !state.salvapantallas.activo();
+    crate::backend::servir_captura_propia_con_escena(state, backend.renderer(), output, |renderer, escena| {
+        if permitido && let Some(prueba) = contextual.as_mut() {
+            if let Err(err) = prueba.actualizar(renderer, output, escena) {
+                tracing::warn!("la captura conserva el wallpaper: {err}");
+            }
+        }
+    });
     if let Err(err) = backend.bind() {
         tracing::warn!("no se pudo volver a apuntar a la ventana: {err}");
     }
@@ -418,6 +434,7 @@ fn draw(
     output: &Output,
     damage_tracker: &mut OutputDamageTracker,
     age: usize,
+    contextual: &mut Option<super::contextual::PruebaContextual>,
 ) -> anyhow::Result<bool> {
     // Lo que se mueve solo avanza antes de componer, y una sola vez: anidado
     // hay una única salida, pero el orden tiene que ser el mismo que en KMS
@@ -435,7 +452,21 @@ fn draw(
     // El panel va por delante de las ventanas: `custom_elements` se apila
     // encima de los espacios.
     let _t = std::time::Instant::now();
-    let overlay = crate::backend::escena(state, renderer, output);
+    let mut overlay = crate::backend::escena(state, renderer, output);
+    let permitido = bookos_shell::tema::cristal()
+        && !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
+        && !state.salvapantallas.activo();
+    let uso_contextual = permitido && contextual.is_some();
+    let estados_fuente = if permitido && let Some(prueba) = contextual.as_mut() {
+        match prueba.actualizar(renderer, output, &mut overlay) {
+            Ok(estados) => estados,
+            Err(err) => {
+                tracing::warn!("prueba contextual suspendida; se conserva el wallpaper: {err}");
+                *contextual = None;
+                None
+            }
+        }
+    } else { None };
     let t_escena = _t.elapsed();
     let _t = std::time::Instant::now();
 
@@ -451,6 +482,14 @@ fn draw(
         [0.05, 0.05, 0.06, 1.0],
     )
     .map_err(|err| anyhow::anyhow!("render_output: {err:?}"))?;
+    if uso_contextual && result.damage.is_none() {
+        use smithay::backend::renderer::{Frame, Renderer};
+        // Bind<Texture> activa EGL sin superficie aun cuando el tracker salta
+        // el dibujo. Un frame vacío restaura la ventana sin forzar daño ni swap.
+        let tamano = output.current_mode().expect("salida Winit con modo").size;
+        let frame = renderer.render(&mut framebuffer, (tamano.w, tamano.h).into(), output.current_transform())?;
+        frame.finish()?.wait()?;
+    }
     let t_render = _t.elapsed();
     let _t = std::time::Instant::now();
 
@@ -514,12 +553,13 @@ fn draw(
             let time = state.start_time.elapsed();
             crate::backend::enviar_frames_ventanas(state, output, time, periodo);
             crate::backend::enviar_frames_capas(output, time, periodo);
+            super::contextual::enviar_muestreados(state, output, estados_fuente.as_ref(), periodo);
             // Y las capturas también aquí: componen su propio buffer y no
             // dependen de que este fotograma haya cambiado nada. Sin esto, una
             // captura pedida con el escritorio quieto no se servía nunca —el
             // primer fotograma sin daño salía por este `return` y ya no se
             // volvía a entrar.
-            servir_capturas(backend, state, output);
+            servir_capturas(backend, state, output, contextual);
             return Ok(false);
         }
     }
@@ -540,6 +580,7 @@ fn draw(
     let time = state.start_time.elapsed();
     crate::backend::enviar_frames_ventanas(state, output, time, periodo);
     crate::backend::enviar_frames_capas(output, time, periodo);
+            super::contextual::enviar_muestreados(state, output, estados_fuente.as_ref(), periodo);
 
     // añadido en la 0.2.0 -- anidado confirma al terminar submit, no existe vblank de KMS.
     state.metricas.encolado(
@@ -548,7 +589,7 @@ fn draw(
     );
     state.metricas.presentado(&nombre);
 
-    servir_capturas(backend, state, output);
+    servir_capturas(backend, state, output, contextual);
 
     state.needs_redraw = false;
     Ok(true)

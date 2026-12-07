@@ -12,6 +12,8 @@
 pub mod udev;
 #[cfg(feature = "winit")]
 pub mod winit;
+#[cfg(feature = "winit")]
+mod contextual;
 
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -146,7 +148,7 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
         shell.animar_conmutador();
         shell.animar_osd();
         shell.animar_actividad();
-        if shell.animar_bloqueo() {
+        if shell.animar_bloqueo_en(ahora) {
             state.needs_redraw = true;
         }
         if shell.hay_grabacion_pill() && shell.repintar_grabacion_pill() {
@@ -494,6 +496,11 @@ fn componer(
         state.cristal_commit.increment();
     }
     let scale = output.current_scale().fractional_scale();
+    let (ancho_pantalla, alto_pantalla) = output
+        .current_mode()
+        .map(|m| (m.size.w, m.size.h))
+        .unwrap_or((1, 1));
+    let pantalla_tam = (ancho_pantalla, alto_pantalla);
     let cursor_en = (
         state.pointer_location.x * scale,
         state.pointer_location.y * scale,
@@ -563,7 +570,7 @@ fn componer(
                 crate::shell::CapaShell::SoloEmergente,
                 scale,
             );
-            elementos.extend(delante.into_iter().map(OverlayElement::Memory));
+            emitir_texturas_shell(&mut elementos, delante, state, pantalla_tam);
         }
         elementos.push(OverlayElement::Textura(fundido.elemento(contexto)));
     }
@@ -600,12 +607,80 @@ fn componer(
 
     // Capas externas por encima de las ventanas. El bloqueo siempre manda:
     // ninguna superficie de cliente puede cubrirlo.
-    if !bloqueado {
-        elementos.extend(elementos_capas(
-            renderer,
-            output,
-            &[Layer::Overlay, Layer::Top],
-        ));
+    //
+    // Con el conmutador abierto se añaden tras él (primero = delante): es modal
+    // y una barra o un teclado de terceros quedaba encima del selector.
+    let capas_tras_conmutador = state.conmutador_modo.is_some();
+    let capas_arriba = if bloqueado {
+        Vec::new()
+    } else {
+        elementos_capas(renderer, output, &[Layer::Overlay, Layer::Top])
+    };
+    let mut capas_arriba = Some(capas_arriba);
+    if !capas_tras_conmutador {
+        elementos.extend(capas_arriba.take().into_iter().flatten());
+    }
+
+    let cristal_activo = bookos_shell::tema::cristal();
+    let mostrando_ventanas =
+        state.conmutador_modo == Some(bookos_shell::conmutador::Modo::Ventanas);
+    let entrada = state
+        .conmutador_entrada
+        .as_ref()
+        .map_or(1.0, |m| m.valor().clamp(0.0, 1.0) as f64);
+    let desplazamiento_x = state.exposicion_desplazamiento_x.valor() as f64;
+    let salida_esc = state
+        .exposicion_salida_escritorio
+        .as_ref()
+        .map_or(0.0, |m| m.valor().clamp(0.0, 1.0) as f64);
+    let alfa_mini = (1.0 - salida_esc as f32).clamp(0.0, 1.0);
+    let alfa_tarjeta = (((entrada as f32 - 0.15) / 0.70).clamp(0.0, 1.0)) * alfa_mini;
+    let zonas_cristal = if !bookos_shell::tema::efectos_reducidos() {
+        state
+            .shell
+            .as_ref()
+            .map(|s| s.zonas_cristal(completa && !vista_escritorios))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if !bookos_shell::tema::efectos_reducidos() && state.cristal.is_some() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        bookos_shell::tema::es_claro().hash(&mut h);
+        cristal_activo.hash(&mut h);
+        if vista_tactil && cristal_activo {
+            state
+                .vista_tactil
+                .as_ref()
+                .map(|v| (v.alfa_cristal() * 1000.0).round() as u32)
+                .hash(&mut h);
+        }
+        if cristal_activo
+            && state
+                .shell
+                .as_ref()
+                .and_then(|s| s.conmutador_cristal_rect())
+                .is_some()
+        {
+            ((alfa_tarjeta * 1000.0).round() as u32).hash(&mut h);
+        }
+        if mostrando_ventanas && cristal_activo {
+            let alfa_exp = ((entrada as f32) * alfa_mini).clamp(0.0, 1.0);
+            ((alfa_exp * 1000.0).round() as u32).hash(&mut h);
+        }
+        for z in &zonas_cristal {
+            (z.canal as u8).hash(&mut h);
+            z.radio.to_bits().hash(&mut h);
+            z.fuerza.to_bits().hash(&mut h);
+            ((z.alfa * 1000.0).round() as u32).hash(&mut h);
+        }
+        let firma = h.finish();
+        if firma != state.ultimo_cristal_firma {
+            state.ultimo_cristal_firma = firma;
+            state.cristal_commit.increment();
+        }
     }
 
     if vista_tactil {
@@ -619,23 +694,10 @@ fn componer(
     // Van **delante** de la tarjeta del conmutador, no detrás: con las celdas
     // detrás no podían tener fondo propio —cualquier relleno tapaba la ventana
     // viva— y una celda sin fondo es un marco vacío flotando.
-    let mostrando_ventanas =
-        state.conmutador_modo == Some(bookos_shell::conmutador::Modo::Ventanas);
     // Lo andado de la entrada de tres dedos, de 0 a 1. Las ventanas salen de
     // donde estaban y la tarjeta aparece con ellas: sin viaje, la exposición
     // brotaba de golpe y no se veía qué miniatura era qué ventana.
     // modificado en la 0.2.0 -- componer no avanza la física: dos monitores leen el mismo estado.
-    let entrada = state
-        .conmutador_entrada
-        .as_ref()
-        .map_or(1.0, |m| m.valor().clamp(0.0, 1.0) as f64);
-    let desplazamiento_x = state.exposicion_desplazamiento_x.valor() as f64;
-    let salida_esc = state
-        .exposicion_salida_escritorio
-        .as_ref()
-        .map_or(0.0, |m| m.valor().clamp(0.0, 1.0) as f64);
-    let alfa_mini = (1.0 - salida_esc as f32).clamp(0.0, 1.0);
-    let alfa_tarjeta = (((entrada as f32 - 0.15) / 0.70).clamp(0.0, 1.0)) * alfa_mini;
     if mostrando_ventanas {
         let huecos = state
             .shell
@@ -735,7 +797,35 @@ fn componer(
         .and_then(|shell| shell.conmutador_element(renderer, alfa_tarjeta))
     {
         elementos.push(OverlayElement::Memory(elemento));
+        if cristal_activo
+            && !bookos_shell::tema::efectos_reducidos()
+            && alfa_tarjeta > 0.001
+            && let (Some(cristal), Some((rect, radio))) = (
+                state.cristal.as_ref(),
+                state
+                    .shell
+                    .as_ref()
+                    .and_then(|s| s.conmutador_cristal_rect()),
+            )
+        {
+            emitir_desenfoque(
+                &mut elementos,
+                id_cristal(5),
+                state.cristal_commit,
+                cristal,
+                state.fondo.as_ref(),
+                pantalla_tam,
+                rect,
+                radio,
+                crate::desenfoque::FUERZA_CRISTAL,
+                alfa_tarjeta,
+                crate::desenfoque::PerfilCristal::Superficie {
+                    escala: scale as f32,
+                },
+            );
+        }
     }
+    elementos.extend(capas_arriba.take().into_iter().flatten());
 
     // La capa de captura, y detrás su velo: delante del resto del shell, que
     // queda atenuado por debajo igual que el escritorio.
@@ -749,15 +839,15 @@ fn componer(
         // puede taparlo (HIG §11, foco).
         elementos.extend(shell.anillo_foco().into_iter().map(OverlayElement::Color));
         if !state.ocultar_pill_grabacion
-            && let Some(pill) = shell.grabacion_pill_element(renderer)
+            && let Some(pill) = shell.grabacion_pill_element(renderer, scale)
         {
-            elementos.push(OverlayElement::Memory(pill));
+            emitir_texturas_shell(&mut elementos, [pill], state, pantalla_tam);
         }
-        elementos.extend(
-            shell
-                .captura_elements(renderer)
-                .into_iter()
-                .map(OverlayElement::Memory),
+        emitir_texturas_shell(
+            &mut elementos,
+            shell.captura_elements(renderer, scale),
+            state,
+            pantalla_tam,
         );
         match (state.velo_captura.as_mut(), shell.datos_velo_captura()) {
             (Some(velo), Some((pantalla, escala, marcado))) => {
@@ -998,17 +1088,14 @@ fn componer(
         if i + 1 == capas.len() {
             elementos.extend(brillo.iter().cloned().map(OverlayElement::Velo));
         }
-        elementos.extend(
-            state
-                .shell
-                .as_ref()
-                .map(|shell| {
-                    shell.elements(renderer, ocultar_barras && !vista_escritorios, capa, scale)
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .map(OverlayElement::Memory),
-        );
+        if let Some(shell) = state.shell.as_ref() {
+            emitir_texturas_shell(
+                &mut elementos,
+                shell.elements(renderer, ocultar_barras && !vista_escritorios, capa, scale),
+                state,
+                pantalla_tam,
+            );
+        }
     }
 
     // El bloqueo interactivo vive en la salida principal. Las demás deben
@@ -1043,7 +1130,16 @@ fn componer(
             .current_mode()
             .map(|m| (m.size.w, m.size.h))
             .unwrap_or((1, 1));
-        let velo_alfa = 0.32f32 * (entrada as f32) * alfa_mini;
+        let base_velo = if cristal_activo {
+            if bookos_shell::tema::es_claro() {
+                0.14
+            } else {
+                0.26
+            }
+        } else {
+            0.32
+        };
+        let velo_alfa = base_velo * (entrada as f32) * alfa_mini;
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
             VELO_CONMUTADOR.get_or_init(Id::new).clone(),
             Rectangle::new((0, 0).into(), (w, h).into()),
@@ -1086,68 +1182,55 @@ fn componer(
     // ventanas. Detrás del velo y no delante porque el launchpad desenfoca la
     // pantalla entera: con el cristal por delante, el velo quedaba tapado y el
     // escritorio se veía nítido y sin apagar debajo de los iconos.
-    let (ancho_pantalla, alto_pantalla) = output
-        .current_mode()
-        .map(|m| (m.size.w, m.size.h))
-        .unwrap_or((1, 1));
     // Con los efectos reducidos no hay cristal: el desenfoque es lo más caro
     // que dibuja este compositor —copia el framebuffer y lo vuelve a muestrear
     // por cada zona— y el panel y el dock se ven igual de bien con su color
     // plano, que es lo que hacían antes de que existiera.
     if !bookos_shell::tema::efectos_reducidos()
-        && let (Some(cristal), Some(shell)) = (state.cristal.clone(), state.shell.as_ref())
+        && let Some(cristal) = state.cristal.as_ref()
     {
-        let zonas = shell.zonas_cristal(completa && !vista_escritorios);
-        let alfa_launchpad = shell.cristal_launchpad_alfa();
-        let alfa_zona0 = alfa_launchpad.unwrap_or(1.0);
-        if (alfa_zona0 - state.ultimo_cristal_alfa).abs() > 0.0005 {
-            state.ultimo_cristal_alfa = alfa_zona0;
-            state.cristal_commit.increment();
-        }
-        // El commit **no** sube por frame: el cristal desenfoca el fondo,
-        // que no cambia. Solo se invalida cuando la barra se mueve, y de eso
-        // se encarga el propio rectángulo del elemento.
-        // Sin fondo subido no hay nada que desenfocar: el panel y el dock
-        // se dibujan con su color, que es lo que hacían antes del cristal.
-        if let Some(fondo) = state.fondo.as_ref() {
-            let pantalla = (ancho_pantalla, alto_pantalla);
-            let encuadre = fondo.encuadre(pantalla);
-            for (i, (rect, radio, fuerza)) in zonas.into_iter().enumerate() {
-                let alfa = if i == 0 {
-                    alfa_launchpad.unwrap_or(1.0)
+        for z in zonas_cristal {
+            emitir_desenfoque(
+                &mut elementos,
+                id_cristal(z.canal as usize),
+                state.cristal_commit,
+                cristal,
+                state.fondo.as_ref(),
+                pantalla_tam,
+                z.rect,
+                z.radio,
+                z.fuerza,
+                z.alfa,
+                if z.canal == crate::shell::CanalCristal::Pantalla {
+                    crate::desenfoque::PerfilCristal::Fondo
+                } else if z.canal == crate::shell::CanalCristal::Panel {
+                    // Sin contorno: la luz de arriba encendía una franja clara
+                    // en la fila 2 de una barra pegada al borde de la pantalla,
+                    // que se leía como un brillo. Escala 0 y no `Fondo` para
+                    // conservar el cristal contextual sobre ventanas.
+                    crate::desenfoque::PerfilCristal::Superficie { escala: 0.0 }
                 } else {
-                    1.0
-                };
-                if alfa <= 0.001 {
-                    continue;
-                }
-                if !encuadre.tiene_imagen_detras(crate::fondo::Trozo {
-                    x: rect.loc.x as f64 / pantalla.0 as f64,
-                    y: rect.loc.y as f64 / pantalla.1 as f64,
-                    w: rect.size.w as f64 / pantalla.0 as f64,
-                    h: rect.size.h as f64 / pantalla.1 as f64,
-                }) {
-                    continue;
-                }
-                let Some((textura, fondo_tam, fuerza_efectiva)) =
-                    cristal.borrow().textura_para(fuerza)
-                else {
-                    break;
-                };
-                elementos.push(OverlayElement::Cristal(crate::desenfoque::Desenfoque::new(
-                    id_cristal(i),
-                    state.cristal_commit,
-                    rect,
-                    radio,
-                    fondo_tam,
-                    pantalla,
-                    encuadre,
-                    textura,
-                    cristal.clone(),
-                    fuerza_efectiva,
-                    alfa,
-                )));
-            }
+                    crate::desenfoque::PerfilCristal::Superficie {
+                        escala: scale as f32,
+                    }
+                },
+            );
+        }
+        if mostrando_ventanas && cristal_activo {
+            let alfa_exp = ((entrada as f32) * alfa_mini).clamp(0.0, 1.0);
+            emitir_desenfoque(
+                &mut elementos,
+                id_cristal(6),
+                state.cristal_commit,
+                cristal,
+                state.fondo.as_ref(),
+                pantalla_tam,
+                Rectangle::new((0, 0).into(), (ancho_pantalla, alto_pantalla).into()),
+                0.0,
+                3.0,
+                alfa_exp,
+                crate::desenfoque::PerfilCristal::Fondo,
+            );
         }
     }
 
@@ -1275,6 +1358,7 @@ fn componer(
                     Some(p) => (alfa * p, zoom * (0.94 + 0.06 * f64::from(p))),
                     None => (alfa, zoom),
                 };
+                let zoom = zoom * crate::ventanas::escala_foco(&window);
                 // Al maximizar o encajar, el buffer nuevo entra escalado desde
                 // el tamaño viejo: es la parte de la animación que faltaba,
                 // porque `posicion` solo movía la esquina y el tamaño cambiaba
@@ -1320,11 +1404,15 @@ fn componer(
             animada.y + geo.h as f64 / 2.0,
         ))
         .to_physical_precise_round(scale);
-        // Un resize se ancla en la esquina interpolada: así cada borde ocupa
-        // exactamente el rectángulo intermedio. La entrada de una ventana sí
-        // nace desde el centro, que es un gesto distinto.
-        let ancla_ventana = if redimensionando {
-            Point::<f64, Logical>::from((animada.x, animada.y)).to_physical_precise_round(scale)
+        // Un resize y el encogido por escala se anclan en la esquina
+        // interpolada (`animada` ya viene desplazada respecto al centro del
+        // icono): si usáramos `centro`, el zoom desplazaría la ventana hacia
+        // abajo y a la derecha respecto al dock. La entrada normal sí nace desde
+        // el centro, que es un gesto distinto.
+        let ancla_esquina =
+            Point::<f64, Logical>::from((animada.x, animada.y)).to_physical_precise_round(scale);
+        let ancla_ventana = if redimensionando || encogido.is_some() {
+            ancla_esquina
         } else {
             centro
         };
@@ -1421,7 +1509,9 @@ fn componer(
                 } else {
                     escala_ventana
                 };
-                let ancla_barra = if redimensionando {
+                let ancla_barra = if encogido.is_some() {
+                    ancla_esquina
+                } else if redimensionando {
                     origen_barra.to_i32_round()
                 } else {
                     centro
@@ -1794,13 +1884,42 @@ pub fn enviar_frames_ventanas(
             oclusores.push(g);
         }
     }
+
+    // Ventanas compartidas que no están en `Space` (p. ej. minimizadas o en otro
+    // escritorio) también necesitan frame callbacks para seguir produciendo vídeo.
+    for window in state.emisiones.ventanas_activas() {
+        if state.space.element_geometry(&window).is_none() {
+            window.send_frame(output, tiempo, Some(periodo), surface_primary_scanout_output);
+        }
+    }
+}
+
+/// Una aplicación o proceso que usa activamente cámara, micrófono o pantalla.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppSensor {
+    pub nombre: String,
+    pub app_id: String,
+    pub icono: String,
+    pub binario: String,
+    pub pid: Option<u32>,
+}
+
+/// Estado agregado y detalle por aplicación de los sensores de privacidad.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EstadoSensores {
+    pub camara: bool,
+    pub microfono: bool,
+    pub apps_camara: Vec<AppSensor>,
+    pub apps_microfono: Vec<AppSensor>,
+    pub apps_pantalla_pw: Vec<AppSensor>,
 }
 
 /// Handle RAII para el monitor en segundo plano de cámara y micrófono.
 ///
-/// Escucha eventos de PipeWire en tiempo real (`Video/Source` y `Audio/Source`
-/// en estado `Running`) y usa como respaldo el escaneo de `/proc` y
-/// `/proc/asound` cuando PipeWire no está disponible o para clientes directos.
+/// Escucha eventos de PipeWire en tiempo real (`Video/Source`, `Audio/Source`,
+/// flujos de entrada, enlaces y clientes) y usa como respaldo el escaneo de
+/// `/proc` y `/proc/asound` cuando PipeWire no está disponible o para clientes
+/// directos.
 pub struct MonitorPrivacidad {
     pw: pipewire::channel::Sender<OrdenPrivacidad>,
     sondeo: std::sync::mpsc::SyncSender<()>,
@@ -1850,63 +1969,507 @@ fn clasificar_nodo_pw(
                 Some(TipoSensor::Camara)
             }
         }
-        "Audio/Source" | "Audio/Source/Virtual" => Some(TipoSensor::Microfono),
+        "Audio/Source" => Some(TipoSensor::Microfono),
+        "Audio/Source/Virtual" => {
+            if node_name.is_some_and(|n| n.starts_with("bookos-audio-compartido")) {
+                None
+            } else {
+                Some(TipoSensor::Microfono)
+            }
+        }
         _ => None,
     }
 }
 
+fn es_fuente_pantalla_pw(
+    media_class: Option<&str>,
+    media_role: Option<&str>,
+    node_name: Option<&str>,
+) -> bool {
+    media_class == Some("Video/Source")
+        && (media_role == Some("Screen")
+            || node_name
+                .is_some_and(|n| n == "bookos-screencast" || n.starts_with("xdg-desktop-portal")))
+}
+
 #[derive(Default)]
-struct NodoSensor {
+struct InfoClientePw {
+    _cliente: Option<pipewire::client::Client>,
+    _oyente: Option<pipewire::client::ClientListener>,
+    app_name: String,
+    app_id: String,
+    icon_name: String,
+    process_binary: String,
+    pid: Option<u32>,
+}
+
+#[derive(Default)]
+struct NodoPw {
     _nodo: Option<pipewire::node::Node>,
     _oyente: Option<pipewire::node::NodeListener>,
     tipo: Option<TipoSensor>,
+    es_fuente_pantalla: bool,
+    media_class: String,
+    media_role: String,
+    node_name: String,
+    node_desc: String,
+    client_id: Option<u32>,
+    app_name: String,
+    app_id: String,
+    icon_name: String,
+    process_binary: String,
+    pid: Option<u32>,
+    stream_monitor: bool,
+    capture_sink: bool,
     activo: bool,
 }
 
-fn estado_sensores_pw(
-    nodos: &std::collections::HashMap<u32, NodoSensor>,
-    incluir_respaldo: bool,
-) -> (bool, bool) {
-    let mut camara = nodos
-        .values()
-        .any(|n| n.activo && n.tipo == Some(TipoSensor::Camara));
-    let mut microfono = nodos
-        .values()
-        .any(|n| n.activo && n.tipo == Some(TipoSensor::Microfono));
-    if incluir_respaldo {
-        if !camara {
-            camara = camara_en_uso(true);
-        }
-        if !microfono {
-            microfono = microfono_en_uso();
+#[derive(Default)]
+struct GrafoPrivacidad {
+    clientes: std::collections::HashMap<u32, InfoClientePw>,
+    nodos: std::collections::HashMap<u32, NodoPw>,
+    enlaces: std::collections::HashMap<u32, (u32, u32)>,
+    sinks: std::collections::HashSet<u32>,
+    respaldo_camara: Vec<AppSensor>,
+    respaldo_micro: bool,
+}
+
+fn es_nombre_generico(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "webrtc voiceengine"
+                | "alsa plug-in"
+                | "pipewire"
+                | "xdg-desktop-portal"
+                | "bookos-comp"
+                | "bookos-screencast"
+                | "chrome_crashpad_handler"
+                | "xdg-dbus-proxy"
+                | "bwrap"
+        )
+        || low.starts_with("alsa plug-in [")
+        || low.starts_with("bookos-audio-compartido")
+        || low.starts_with("xdg-desktop-portal")
+}
+
+fn capitalizar(s: &str) -> String {
+    let mut chars = s.trim().chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn app_id_desde_cgroup(cgroup: &str) -> Option<String> {
+    let limpio = cgroup.trim();
+    if let Some(rest) = limpio.strip_prefix("app-flatpak-") {
+        let sin_ext = rest
+            .strip_suffix(".scope")
+            .or_else(|| rest.strip_suffix(".service"))
+            .unwrap_or(rest);
+        let id = sin_ext.rsplit_once('-').map_or(sin_ext, |(a, _)| a);
+        return (!id.is_empty()).then(|| id.to_string());
+    }
+    if let Some(rest) = limpio.strip_prefix("flatpak-") {
+        let sin_ext = rest
+            .strip_suffix(".scope")
+            .or_else(|| rest.strip_suffix(".service"))
+            .unwrap_or(rest);
+        let id = sin_ext.rsplit_once('-').map_or(sin_ext, |(a, _)| a);
+        return (!id.is_empty()).then(|| id.to_string());
+    }
+    if let Some(rest) = limpio.strip_prefix("app-") {
+        let sin_ext = rest
+            .strip_suffix(".scope")
+            .or_else(|| rest.strip_suffix(".service"))
+            .unwrap_or(rest);
+        // En systemd `app-<launch>-<nombre>-<pid>.scope` o `app-<id>-<uuid>.scope`
+        let sin_cola = sin_ext.rsplit_once('-').map_or(sin_ext, |(a, _)| a);
+        let sin_prefijo = sin_cola
+            .strip_prefix("gnome-")
+            .or_else(|| sin_cola.strip_prefix("kde-"))
+            .unwrap_or(sin_cola);
+        if !sin_prefijo.is_empty() && sin_prefijo != "bookos" {
+            return Some(sin_prefijo.to_string());
         }
     }
-    (camara, microfono)
+    None
+}
+
+fn extraer_entre_corchetes(s: &str) -> Option<&str> {
+    let ini = s.find('[')?;
+    let fin = s[ini + 1..].find(']')?;
+    let dentro = s[ini + 1..ini + 1 + fin].trim();
+    (!dentro.is_empty()).then_some(dentro)
+}
+
+fn limpiar_app_id(raw: &str) -> String {
+    raw.trim().strip_suffix(".desktop").unwrap_or(raw.trim()).to_string()
+}
+
+fn resolver_app_pw(nodo: &NodoPw, cliente: Option<&InfoClientePw>) -> Option<AppSensor> {
+    if nodo.node_name.starts_with("bookos-audio-compartido")
+        || nodo.node_name == "bookos-screencast"
+        || nodo.node_name.starts_with("xdg-desktop-portal")
+    {
+        return None;
+    }
+
+    let pid = nodo.pid.or_else(|| cliente.and_then(|c| c.pid));
+    let mut binario = [
+        nodo.process_binary.as_str(),
+        cliente.map_or("", |c| c.process_binary.as_str()),
+    ]
+    .into_iter()
+    .find(|s| !es_nombre_generico(s))
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+    let mut cgroup_id = None;
+    if let Some(pid) = pid {
+        if binario.is_empty()
+            && let Some(bin) = crate::audio_compartir::binario_de_pid(pid)
+            && !es_nombre_generico(&bin)
+        {
+            binario = bin;
+        }
+        if let Some(cg) = crate::audio_compartir::cgroup_app_de_pid(pid) {
+            cgroup_id = app_id_desde_cgroup(&cg);
+        }
+    }
+    if binario.is_empty()
+        && let Some(dentro) = extraer_entre_corchetes(&nodo.app_name)
+        && !es_nombre_generico(dentro)
+    {
+        binario = dentro.to_ascii_lowercase();
+    }
+
+    let raw_app_id = [
+        nodo.app_id.as_str(),
+        cliente.map_or("", |c| c.app_id.as_str()),
+        cgroup_id.as_deref().unwrap_or(""),
+        binario.as_str(),
+    ]
+    .into_iter()
+    .map(limpiar_app_id)
+    .find(|s| !es_nombre_generico(s))
+    .unwrap_or_default();
+
+    let icono = [
+        nodo.icon_name.as_str(),
+        cliente.map_or("", |c| c.icon_name.as_str()),
+    ]
+    .into_iter()
+    .find(|s| !s.trim().is_empty())
+    .unwrap_or("")
+    .to_string();
+
+    let nombre_desktop = (!raw_app_id.is_empty())
+        .then(|| bookos_shell::nombre_de_app(&raw_app_id))
+        .flatten()
+        .or_else(|| {
+            (!binario.is_empty())
+                .then(|| bookos_shell::nombre_de_app(&binario))
+                .flatten()
+        });
+
+    let nombre_crudo = [
+        nodo.app_name.as_str(),
+        cliente.map_or("", |c| c.app_name.as_str()),
+        nodo.node_desc.as_str(),
+    ]
+    .into_iter()
+    .find(|s| !es_nombre_generico(s))
+    .unwrap_or("");
+
+    let nombre = nombre_desktop
+        .or_else(|| (!nombre_crudo.is_empty()).then(|| nombre_crudo.to_string()))
+        .or_else(|| (!binario.is_empty()).then(|| capitalizar(&binario)))
+        .or_else(|| (!raw_app_id.is_empty()).then(|| capitalizar(&raw_app_id)))?;
+
+    Some(AppSensor {
+        nombre,
+        app_id: raw_app_id,
+        icono,
+        binario,
+        pid,
+    })
+}
+
+fn insertar_app_unica(lista: &mut Vec<AppSensor>, nueva: AppSensor) {
+    let ya = lista.iter_mut().find(|a| {
+        (!a.app_id.is_empty() && !nueva.app_id.is_empty() && a.app_id.eq_ignore_ascii_case(&nueva.app_id))
+            || (!a.binario.is_empty() && !nueva.binario.is_empty() && a.binario == nueva.binario)
+            || a.nombre.eq_ignore_ascii_case(&nueva.nombre)
+    });
+    if let Some(existente) = ya {
+        if existente.app_id.is_empty() {
+            existente.app_id = nueva.app_id;
+        }
+        if existente.icono.is_empty() {
+            existente.icono = nueva.icono;
+        }
+        if existente.binario.is_empty() {
+            existente.binario = nueva.binario;
+        }
+    } else {
+        lista.push(nueva);
+    }
+}
+
+fn alcanzables_desde(
+    semillas: &[u32],
+    enlaces: &std::collections::HashMap<u32, (u32, u32)>,
+    sinks: &std::collections::HashSet<u32>,
+    max_prof: usize,
+) -> std::collections::HashSet<u32> {
+    let mut visitados = std::collections::HashSet::new();
+    let mut cola = std::collections::VecDeque::new();
+    for &s in semillas {
+        if visitados.insert(s) {
+            cola.push_back((s, 0usize));
+        }
+    }
+    let mut destino = std::collections::HashSet::new();
+    while let Some((actual, prof)) = cola.pop_front() {
+        if prof >= max_prof {
+            continue;
+        }
+        for &(out_n, in_n) in enlaces.values() {
+            if out_n != actual || sinks.contains(&in_n) {
+                continue;
+            }
+            destino.insert(in_n);
+            if visitados.insert(in_n) {
+                cola.push_back((in_n, prof + 1));
+            }
+        }
+    }
+    destino
+}
+
+fn es_nodo_dsp_intermedio(
+    id: u32,
+    nodo: &NodoPw,
+    enlaces: &std::collections::HashMap<u32, (u32, u32)>,
+) -> bool {
+    nodo.media_role == "DSP" && enlaces.values().any(|&(out_n, _)| out_n == id)
+}
+
+fn estado_sensores_pw(grafo: &GrafoPrivacidad) -> EstadoSensores {
+    let semillas_camara: Vec<u32> = grafo
+        .nodos
+        .iter()
+        .filter(|(_, n)| n.activo && n.tipo == Some(TipoSensor::Camara))
+        .map(|(&id, _)| id)
+        .collect();
+    let semillas_micro: Vec<u32> = grafo
+        .nodos
+        .iter()
+        .filter(|(_, n)| n.activo && n.tipo == Some(TipoSensor::Microfono))
+        .map(|(&id, _)| id)
+        .collect();
+    let semillas_pantalla: Vec<u32> = grafo
+        .nodos
+        .iter()
+        .filter(|(_, n)| n.es_fuente_pantalla)
+        .map(|(&id, _)| id)
+        .collect();
+
+    let mut camara = !semillas_camara.is_empty();
+    let mut microfono = !semillas_micro.is_empty();
+
+    let mut apps_microfono = Vec::new();
+    let alcanzados_micro = alcanzables_desde(&semillas_micro, &grafo.enlaces, &grafo.sinks, 4);
+    for &id in &alcanzados_micro {
+        if let Some(nodo) = grafo.nodos.get(&id)
+            && nodo.activo
+            && nodo.media_class == "Stream/Input/Audio"
+            && !nodo.stream_monitor
+            && !es_nodo_dsp_intermedio(id, nodo, &grafo.enlaces)
+        {
+            let cliente = nodo.client_id.and_then(|cid| grafo.clientes.get(&cid));
+            if let Some(app) = resolver_app_pw(nodo, cliente) {
+                insertar_app_unica(&mut apps_microfono, app);
+            }
+        }
+    }
+    if microfono && apps_microfono.is_empty() {
+        for (&id, nodo) in &grafo.nodos {
+            if nodo.activo
+                && nodo.media_class == "Stream/Input/Audio"
+                && !nodo.stream_monitor
+                && !nodo.capture_sink
+                && !es_nodo_dsp_intermedio(id, nodo, &grafo.enlaces)
+            {
+                let cliente = nodo.client_id.and_then(|cid| grafo.clientes.get(&cid));
+                if let Some(app) = resolver_app_pw(nodo, cliente) {
+                    insertar_app_unica(&mut apps_microfono, app);
+                }
+            }
+        }
+    }
+
+    let alcanzados_pant = alcanzables_desde(&semillas_pantalla, &grafo.enlaces, &grafo.sinks, 2);
+
+    let mut apps_camara = Vec::new();
+    let alcanzados_cam = alcanzables_desde(&semillas_camara, &grafo.enlaces, &grafo.sinks, 4);
+    for &id in &alcanzados_cam {
+        if let Some(nodo) = grafo.nodos.get(&id)
+            && nodo.activo
+            && nodo.media_class == "Stream/Input/Video"
+        {
+            let cliente = nodo.client_id.and_then(|cid| grafo.clientes.get(&cid));
+            if let Some(app) = resolver_app_pw(nodo, cliente) {
+                insertar_app_unica(&mut apps_camara, app);
+            }
+        }
+    }
+    if camara && apps_camara.is_empty() {
+        for (&id, nodo) in &grafo.nodos {
+            if nodo.activo
+                && nodo.media_class == "Stream/Input/Video"
+                && !alcanzados_pant.contains(&id)
+            {
+                // Solo fallback cuando no podemos atribuir por enlaces.
+                let cliente = nodo.client_id.and_then(|cid| grafo.clientes.get(&cid));
+                if let Some(app) = resolver_app_pw(nodo, cliente) {
+                    insertar_app_unica(&mut apps_camara, app);
+                }
+            }
+        }
+    }
+
+    let mut apps_pantalla_pw = Vec::new();
+    for &id in &alcanzados_pant {
+        if let Some(nodo) = grafo.nodos.get(&id)
+            && nodo.activo
+            && nodo.media_class == "Stream/Input/Video"
+        {
+            let cliente = nodo.client_id.and_then(|cid| grafo.clientes.get(&cid));
+            if let Some(app) = resolver_app_pw(nodo, cliente) {
+                insertar_app_unica(&mut apps_pantalla_pw, app);
+            }
+        }
+    }
+
+    if !grafo.respaldo_camara.is_empty() {
+        camara = true;
+        for app in &grafo.respaldo_camara {
+            insertar_app_unica(&mut apps_camara, app.clone());
+        }
+    }
+    if !microfono && grafo.respaldo_micro {
+        microfono = true;
+    }
+
+    EstadoSensores {
+        camara,
+        microfono,
+        apps_camara,
+        apps_microfono,
+        apps_pantalla_pw,
+    }
 }
 
 fn notificar_sensores(
-    aviso: &smithay::reexports::calloop::channel::Sender<(bool, bool)>,
-    ultimo: &mut Option<(bool, bool)>,
-    estado: (bool, bool),
+    aviso: &smithay::reexports::calloop::channel::Sender<EstadoSensores>,
+    ultimo: &mut Option<EstadoSensores>,
+    estado: EstadoSensores,
 ) {
-    let cambio = match *ultimo {
-        Some(prev) => prev != estado,
-        None => estado != (false, false),
+    let cambio = match ultimo {
+        Some(prev) => *prev != estado,
+        None => estado != EstadoSensores::default(),
     };
-    *ultimo = Some(estado);
     if cambio {
+        *ultimo = Some(estado.clone());
         let _ = aviso.send(estado);
+    } else if ultimo.is_none() {
+        *ultimo = Some(estado);
+    }
+}
+
+fn actualizar_props_nodo(nodo: &mut NodoPw, props: &pipewire::spa::utils::dict::DictRef) {
+    if let Some(v) = props.get("media.class") {
+        nodo.media_class = v.to_string();
+    }
+    if let Some(v) = props.get("media.role") {
+        nodo.media_role = v.to_string();
+    }
+    if let Some(v) = props.get("node.name") {
+        nodo.node_name = v.to_string();
+    }
+    if let Some(v) = props.get("node.description") {
+        nodo.node_desc = v.to_string();
+    }
+    if let Some(v) = props.get("client.id").and_then(|s| s.parse::<u32>().ok()) {
+        nodo.client_id = Some(v);
+    }
+    if let Some(v) = props.get("application.name") {
+        nodo.app_name = v.to_string();
+    }
+    if let Some(v) = props
+        .get("application.id")
+        .or_else(|| props.get("pipewire.access.portal.app_id"))
+    {
+        nodo.app_id = v.to_string();
+    }
+    if let Some(v) = props.get("application.icon-name") {
+        nodo.icon_name = v.to_string();
+    }
+    if let Some(v) = props.get("application.process.binary") {
+        nodo.process_binary = v.to_string();
+    }
+    if let Some(v) = props
+        .get("application.process.id")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        nodo.pid = Some(v);
+    }
+    if let Some(v) = props.get("stream.monitor") {
+        nodo.stream_monitor = v == "true";
+    }
+    if let Some(v) = props.get("stream.capture.sink") {
+        nodo.capture_sink = v == "true";
+    }
+}
+
+fn actualizar_props_cliente(
+    cliente: &mut InfoClientePw,
+    props: &pipewire::spa::utils::dict::DictRef,
+) {
+    if let Some(v) = props.get("application.name") {
+        cliente.app_name = v.to_string();
+    }
+    if let Some(v) = props
+        .get("application.id")
+        .or_else(|| props.get("pipewire.access.portal.app_id"))
+    {
+        cliente.app_id = v.to_string();
+    }
+    if let Some(v) = props.get("application.icon-name") {
+        cliente.icon_name = v.to_string();
+    }
+    if let Some(v) = props.get("application.process.binary") {
+        cliente.process_binary = v.to_string();
+    }
+    if let Some(v) = props
+        .get("application.process.id")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        cliente.pid = Some(v);
     }
 }
 
 fn bucle_privacidad_pw(
-    aviso: smithay::reexports::calloop::channel::Sender<(bool, bool)>,
+    aviso: smithay::reexports::calloop::channel::Sender<EstadoSensores>,
     receptor: pipewire::channel::Receiver<OrdenPrivacidad>,
     usar_pw: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     use pipewire as pw;
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::rc::Rc;
 
     pw::init();
@@ -1915,68 +2478,142 @@ fn bucle_privacidad_pw(
     let core = contexto.connect_rc(None)?;
     let registry = core.get_registry_rc()?;
 
-    let nodos: Rc<RefCell<HashMap<u32, NodoSensor>>> = Rc::new(RefCell::new(HashMap::new()));
-    let ultimo: Rc<RefCell<Option<(bool, bool)>>> = Rc::new(RefCell::new(None));
+    let grafo: Rc<RefCell<GrafoPrivacidad>> = Rc::new(RefCell::new(GrafoPrivacidad::default()));
+    let ultimo: Rc<RefCell<Option<EstadoSensores>>> = Rc::new(RefCell::new(None));
 
     let _reg_oyente = {
-        let nodos_add = nodos.clone();
+        let grafo_add = grafo.clone();
         let ultimo_add = ultimo.clone();
         let aviso_add = aviso.clone();
         let registry_bind = registry.clone();
-        let nodos_rm = nodos.clone();
+        let grafo_rm = grafo.clone();
         let ultimo_rm = ultimo.clone();
         let aviso_rm = aviso.clone();
         registry
             .add_listener_local()
             .global(move |obj| {
-                if obj.type_ != pw::types::ObjectType::Node {
-                    return;
-                }
                 let Some(props) = obj.props else {
                     return;
                 };
-                let Some(tipo) = clasificar_nodo_pw(
-                    props.get("media.class"),
-                    props.get("media.role"),
-                    props.get("node.name"),
-                ) else {
-                    return;
-                };
-                let Ok(nodo) = registry_bind.bind::<pw::node::Node, _>(obj) else {
-                    return;
-                };
-                let id = obj.id;
-                let nodos_info = nodos_add.clone();
-                let ultimo_info = ultimo_add.clone();
-                let aviso_info = aviso_add.clone();
-                let oyente = nodo
-                    .add_listener_local()
-                    .info(move |info| {
-                        let activo = matches!(info.state(), pw::node::NodeState::Running);
-                        let estado = {
-                            let mut mapa = nodos_info.borrow_mut();
-                            if let Some(entrada) = mapa.get_mut(&id) {
-                                entrada.activo = activo;
-                            }
-                            estado_sensores_pw(&mapa, false)
+                match obj.type_ {
+                    pw::types::ObjectType::Client => {
+                        let mut entrada = InfoClientePw::default();
+                        actualizar_props_cliente(&mut entrada, props);
+                        let id = obj.id;
+                        if let Ok(cli) = registry_bind.bind::<pw::client::Client, _>(obj) {
+                            let grafo_cli = grafo_add.clone();
+                            let ultimo_cli = ultimo_add.clone();
+                            let aviso_cli = aviso_add.clone();
+                            let oyente = cli
+                                .add_listener_local()
+                                .info(move |info| {
+                                    let estado = {
+                                        let mut g = grafo_cli.borrow_mut();
+                                        if let (Some(c), Some(p)) =
+                                            (g.clientes.get_mut(&id), info.props())
+                                        {
+                                            actualizar_props_cliente(c, p);
+                                        }
+                                        estado_sensores_pw(&g)
+                                    };
+                                    notificar_sensores(
+                                        &aviso_cli,
+                                        &mut ultimo_cli.borrow_mut(),
+                                        estado,
+                                    );
+                                })
+                                .register();
+                            entrada._cliente = Some(cli);
+                            entrada._oyente = Some(oyente);
+                        }
+                        grafo_add.borrow_mut().clientes.insert(id, entrada);
+                    }
+                    pw::types::ObjectType::Node => {
+                        let media_class = props.get("media.class");
+                        if media_class == Some("Audio/Sink") {
+                            grafo_add.borrow_mut().sinks.insert(obj.id);
+                            return;
+                        }
+                        let tipo = clasificar_nodo_pw(
+                            media_class,
+                            props.get("media.role"),
+                            props.get("node.name"),
+                        );
+                        let es_fuente_pantalla = es_fuente_pantalla_pw(
+                            media_class,
+                            props.get("media.role"),
+                            props.get("node.name"),
+                        );
+                        let es_stream_entrada = matches!(
+                            media_class,
+                            Some("Stream/Input/Audio" | "Stream/Input/Video")
+                        );
+                        if tipo.is_none() && !es_fuente_pantalla && !es_stream_entrada {
+                            return;
+                        }
+                        let Ok(nodo) = registry_bind.bind::<pw::node::Node, _>(obj) else {
+                            return;
                         };
-                        notificar_sensores(&aviso_info, &mut ultimo_info.borrow_mut(), estado);
-                    })
-                    .register();
-                nodos_add.borrow_mut().insert(
-                    id,
-                    NodoSensor {
-                        _nodo: Some(nodo),
-                        _oyente: Some(oyente),
-                        tipo: Some(tipo),
-                        activo: false,
-                    },
-                );
+                        let id = obj.id;
+                        let mut entrada = NodoPw {
+                            tipo,
+                            es_fuente_pantalla,
+                            ..Default::default()
+                        };
+                        actualizar_props_nodo(&mut entrada, props);
+
+                        let grafo_info = grafo_add.clone();
+                        let ultimo_info = ultimo_add.clone();
+                        let aviso_info = aviso_add.clone();
+                        let oyente = nodo
+                            .add_listener_local()
+                            .info(move |info| {
+                                let activo = matches!(info.state(), pw::node::NodeState::Running);
+                                let estado = {
+                                    let mut g = grafo_info.borrow_mut();
+                                    if let Some(e) = g.nodos.get_mut(&id) {
+                                        e.activo = activo;
+                                        if let Some(p) = info.props() {
+                                            actualizar_props_nodo(e, p);
+                                        }
+                                    }
+                                    estado_sensores_pw(&g)
+                                };
+                                notificar_sensores(
+                                    &aviso_info,
+                                    &mut ultimo_info.borrow_mut(),
+                                    estado,
+                                );
+                            })
+                            .register();
+                        entrada._nodo = Some(nodo);
+                        entrada._oyente = Some(oyente);
+                        grafo_add.borrow_mut().nodos.insert(id, entrada);
+                    }
+                    pw::types::ObjectType::Link => {
+                        if let (Some(out_n), Some(in_n)) = (
+                            props.get("link.output.node").and_then(|s| s.parse::<u32>().ok()),
+                            props.get("link.input.node").and_then(|s| s.parse::<u32>().ok()),
+                        ) {
+                            let estado = {
+                                let mut g = grafo_add.borrow_mut();
+                                g.enlaces.insert(obj.id, (out_n, in_n));
+                                estado_sensores_pw(&g)
+                            };
+                            notificar_sensores(&aviso_add, &mut ultimo_add.borrow_mut(), estado);
+                        }
+                    }
+                    _ => {}
+                }
             })
             .global_remove(move |id| {
-                let mut mapa = nodos_rm.borrow_mut();
-                if mapa.remove(&id).is_some() {
-                    let estado = estado_sensores_pw(&mapa, false);
+                let mut g = grafo_rm.borrow_mut();
+                let cambio = g.nodos.remove(&id).is_some()
+                    || g.clientes.remove(&id).is_some()
+                    || g.enlaces.remove(&id).is_some()
+                    || g.sinks.remove(&id);
+                if cambio {
+                    let estado = estado_sensores_pw(&g);
                     notificar_sensores(&aviso_rm, &mut ultimo_rm.borrow_mut(), estado);
                 }
             })
@@ -1985,13 +2622,18 @@ fn bucle_privacidad_pw(
 
     let _rx = {
         let bucle_rx = bucle.clone();
-        let nodos_rx = nodos.clone();
+        let grafo_rx = grafo.clone();
         let ultimo_rx = ultimo.clone();
         let aviso_rx = aviso.clone();
         receptor.attach(bucle.loop_(), move |orden| match orden {
             OrdenPrivacidad::Parar => bucle_rx.quit(),
             OrdenPrivacidad::Revisar => {
-                let estado = estado_sensores_pw(&nodos_rx.borrow(), true);
+                let estado = {
+                    let mut g = grafo_rx.borrow_mut();
+                    g.respaldo_camara = apps_camara_proc(true);
+                    g.respaldo_micro = microfono_en_uso();
+                    estado_sensores_pw(&g)
+                };
                 notificar_sensores(&aviso_rx, &mut ultimo_rx.borrow_mut(), estado);
             }
         })
@@ -2004,7 +2646,7 @@ fn bucle_privacidad_pw(
 
 /// Arranca el monitor en segundo plano de cámara y micrófono.
 pub fn arrancar_monitor_privacidad(
-    aviso: smithay::reexports::calloop::channel::Sender<(bool, bool)>,
+    aviso: smithay::reexports::calloop::channel::Sender<EstadoSensores>,
 ) -> Option<MonitorPrivacidad> {
     let (pw_tx, pw_rx) = pipewire::channel::channel::<OrdenPrivacidad>();
     let (sondeo_tx, sondeo_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -2017,17 +2659,17 @@ pub fn arrancar_monitor_privacidad(
             if let Err(err) = bucle_privacidad_pw(aviso.clone(), pw_rx, usar_pw_hilo.clone()) {
                 tracing::debug!("monitor de privacidad sin PipeWire, usando respaldo: {err}");
                 usar_pw_hilo.store(false, std::sync::atomic::Ordering::Relaxed);
-                let mut ultimo: Option<(bool, bool)> = None;
+                let mut ultimo: Option<EstadoSensores> = None;
                 while sondeo_rx.recv().is_ok() {
-                    let estado = (camara_en_uso(false), microfono_en_uso());
-                    let cambio = match ultimo {
-                        Some(prev) => prev != estado,
-                        None => estado != (false, false),
+                    let apps_camara = apps_camara_proc(false);
+                    let estado = EstadoSensores {
+                        camara: !apps_camara.is_empty(),
+                        microfono: microfono_en_uso(),
+                        apps_camara,
+                        apps_microfono: Vec::new(),
+                        apps_pantalla_pw: Vec::new(),
                     };
-                    ultimo = Some(estado);
-                    if cambio && aviso.send(estado).is_err() {
-                        break;
-                    }
+                    notificar_sensores(&aviso, &mut ultimo, estado);
                 }
             }
         }) {
@@ -2043,38 +2685,259 @@ pub fn arrancar_monitor_privacidad(
     }
 }
 
+/// Resumen ligero de una emisión de pantalla/ventana para construir la tarjeta de privacidad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmisionResumen {
+    pub sesion: u32,
+    pub app: String,
+    pub app_id: String,
+    pub es_ventana: bool,
+}
+
+fn clave_fusion(uso: &bookos_shell::UsoPrivacidad) -> String {
+    if !uso.app_id.is_empty() {
+        uso.app_id.to_ascii_lowercase()
+    } else {
+        uso.nombre.to_ascii_lowercase()
+    }
+}
+
+fn fusionar_uso(lista: &mut Vec<bookos_shell::UsoPrivacidad>, nuevo: bookos_shell::UsoPrivacidad) {
+    let clave = clave_fusion(&nuevo);
+    if let Some(existente) = lista.iter_mut().find(|u| {
+        clave_fusion(u) == clave
+            && (u.sesion_pantalla.is_none() || nuevo.sesion_pantalla.is_none())
+    }) {
+        existente.microfono |= nuevo.microfono;
+        existente.camara |= nuevo.camara;
+        existente.pantalla |= nuevo.pantalla;
+        if existente.detalle_pantalla.is_none() {
+            existente.detalle_pantalla = nuevo.detalle_pantalla;
+        }
+        if existente.sesion_pantalla.is_none() {
+            existente.sesion_pantalla = nuevo.sesion_pantalla;
+        }
+        existente.grabacion_local |= nuevo.grabacion_local;
+        if existente.app_id.is_empty() {
+            existente.app_id = nuevo.app_id;
+        }
+        if existente.icono.is_empty() {
+            existente.icono = nuevo.icono;
+        }
+    } else {
+        lista.push(nuevo);
+    }
+}
+
+/// Construye la lista ordenada de aplicaciones activas que verá la tarjeta de privacidad.
+pub fn componer_usos_privacidad(
+    privacidad: bookos_shell::Privacidad,
+    sensores: &EstadoSensores,
+    emisiones: &[EmisionResumen],
+    grabando_pantalla: bool,
+) -> Vec<bookos_shell::UsoPrivacidad> {
+    let mut salida: Vec<bookos_shell::UsoPrivacidad> = Vec::new();
+    let mut mic_absorbido_por_grabacion = false;
+
+    for e in emisiones {
+        let mut app_id = limpiar_app_id(&e.app_id);
+        let mut nombre = e.app.clone();
+        let mut icono = String::new();
+        let nombre_generico =
+            es_nombre_generico(&nombre) || nombre == bookos_shell::t("Una aplicación", "An app");
+        if (app_id.is_empty() || nombre_generico)
+            && let Some(pw_app) = sensores.apps_pantalla_pw.first()
+        {
+            if app_id.is_empty() {
+                app_id = pw_app.app_id.clone();
+            }
+            if nombre_generico {
+                nombre = pw_app.nombre.clone();
+            }
+            icono = pw_app.icono.clone();
+        }
+        if !app_id.is_empty()
+            && (es_nombre_generico(&nombre) || nombre == bookos_shell::t("Una aplicación", "An app"))
+            && let Some(n) = bookos_shell::nombre_de_app(&app_id)
+        {
+            nombre = n;
+        }
+        if nombre.trim().is_empty() {
+            nombre = bookos_shell::t("Una aplicación", "An app").into();
+        }
+        let detalle = if e.es_ventana {
+            bookos_shell::t("Compartiendo ventana", "Sharing window")
+        } else {
+            bookos_shell::t("Compartiendo pantalla", "Sharing screen")
+        };
+        fusionar_uso(
+            &mut salida,
+            bookos_shell::UsoPrivacidad {
+                nombre,
+                app_id,
+                icono,
+                microfono: false,
+                camara: false,
+                pantalla: true,
+                detalle_pantalla: Some(detalle.into()),
+                sesion_pantalla: Some(e.sesion),
+                grabacion_local: false,
+            },
+        );
+    }
+
+    if grabando_pantalla {
+        let usa_mic = sensores.apps_microfono.iter().any(|a| {
+            a.binario == "wf-recorder"
+                || a.app_id.eq_ignore_ascii_case("wf-recorder")
+                || a.nombre.eq_ignore_ascii_case("wf-recorder")
+        });
+        mic_absorbido_por_grabacion = usa_mic;
+        fusionar_uso(
+            &mut salida,
+            bookos_shell::UsoPrivacidad {
+                nombre: bookos_shell::t("Grabación de pantalla", "Screen recording").into(),
+                app_id: String::new(),
+                icono: String::new(),
+                microfono: usa_mic,
+                camara: false,
+                pantalla: true,
+                detalle_pantalla: Some(
+                    bookos_shell::t("Grabando pantalla", "Recording screen").into(),
+                ),
+                sesion_pantalla: None,
+                grabacion_local: true,
+            },
+        );
+    }
+
+    for a in &sensores.apps_camara {
+        fusionar_uso(
+            &mut salida,
+            bookos_shell::UsoPrivacidad {
+                nombre: a.nombre.clone(),
+                app_id: if a.app_id.is_empty() {
+                    a.binario.clone()
+                } else {
+                    a.app_id.clone()
+                },
+                icono: a.icono.clone(),
+                microfono: false,
+                camara: true,
+                pantalla: false,
+                detalle_pantalla: None,
+                sesion_pantalla: None,
+                grabacion_local: false,
+            },
+        );
+    }
+
+    for a in &sensores.apps_microfono {
+        if mic_absorbido_por_grabacion
+            && (a.binario == "wf-recorder"
+                || a.app_id.eq_ignore_ascii_case("wf-recorder")
+                || a.nombre.eq_ignore_ascii_case("wf-recorder"))
+        {
+            continue;
+        }
+        fusionar_uso(
+            &mut salida,
+            bookos_shell::UsoPrivacidad {
+                nombre: a.nombre.clone(),
+                app_id: if a.app_id.is_empty() {
+                    a.binario.clone()
+                } else {
+                    a.app_id.clone()
+                },
+                icono: a.icono.clone(),
+                microfono: true,
+                camara: false,
+                pantalla: false,
+                detalle_pantalla: None,
+                sesion_pantalla: None,
+                grabacion_local: false,
+            },
+        );
+    }
+
+    let falta_mic = privacidad.microfono && !salida.iter().any(|u| u.microfono);
+    let falta_cam = privacidad.camara && !salida.iter().any(|u| u.camara);
+    let falta_pant = privacidad.pantalla && !salida.iter().any(|u| u.pantalla);
+    if falta_mic || falta_cam || falta_pant {
+        salida.push(bookos_shell::UsoPrivacidad {
+            nombre: bookos_shell::t("Aplicación en segundo plano", "Background app").into(),
+            app_id: String::new(),
+            icono: String::new(),
+            microfono: falta_mic,
+            camara: falta_cam,
+            pantalla: falta_pant,
+            detalle_pantalla: None,
+            sesion_pantalla: None,
+            grabacion_local: false,
+        });
+    }
+
+    salida.sort_by(|a, b| {
+        (!a.pantalla)
+            .cmp(&!b.pantalla)
+            .then_with(|| (!a.camara).cmp(&!b.camara))
+            .then_with(|| (!a.microfono).cmp(&!b.microfono))
+            .then_with(|| a.nombre.to_lowercase().cmp(&b.nombre.to_lowercase()))
+    });
+    salida
+}
+
+fn resumen_emisiones(state: &BookosComp) -> Vec<EmisionResumen> {
+    state
+        .emisiones
+        .activas()
+        .iter()
+        .map(|e| EmisionResumen {
+            sesion: e.sesion,
+            app: e.app.clone(),
+            app_id: e.app_id.clone(),
+            es_ventana: matches!(e.objetivo, crate::emision::ObjetivoEmision::Ventana { .. }),
+        })
+        .collect()
+}
+
 fn aplicar_privacidad(state: &mut BookosComp, nuevo: bookos_shell::Privacidad) {
-    if nuevo != state.privacidad {
+    let emisiones = resumen_emisiones(state);
+    let grabando = state.grabacion_activa.is_some();
+    let usos = componer_usos_privacidad(nuevo, &state.privacidad_sensores, &emisiones, grabando);
+    if nuevo != state.privacidad || usos != state.privacidad_usos {
         state.privacidad = nuevo;
+        state.privacidad_usos = usos.clone();
         if let Some(shell) = state.shell.as_mut()
-            && shell.poner_privacidad(nuevo)
+            && shell.poner_privacidad(nuevo, usos)
         {
             state.needs_redraw = true;
         }
     }
 }
 
-/// Recibe desde el hilo de privacidad el estado de cámara y micrófono.
-pub fn aplicar_privacidad_sensores(state: &mut BookosComp, camara: bool, microfono: bool) {
+/// Recibe desde el hilo de privacidad el estado de cámara, micrófono y sus aplicaciones.
+pub fn aplicar_privacidad_sensores(state: &mut BookosComp, sensores: EstadoSensores) {
+    state.privacidad_sensores = sensores;
     let nuevo = bookos_shell::Privacidad {
-        microfono,
-        camara,
-        pantalla: state.privacidad.pantalla,
+        microfono: state.privacidad_sensores.microfono,
+        camara: state.privacidad_sensores.camara,
+        pantalla: state.emisiones.hay() || state.grabacion_activa.is_some(),
     };
     aplicar_privacidad(state, nuevo);
 }
 
 /// Actualiza los puntos de privacidad en el panel.
 ///
-/// La compartición de pantalla se aplica al instante en memoria y la comprobación
-/// de cámara y micrófono se delega al monitor en segundo plano sin bloquear el
-/// bucle del compositor.
+/// La compartición y grabación de pantalla se aplican al instante en memoria y
+/// la comprobación de cámara y micrófono se delega al monitor en segundo plano
+/// sin bloquear el bucle del compositor.
 // añadido en la 0.2.4
 pub fn actualizar_privacidad(state: &mut BookosComp) {
     let nuevo = bookos_shell::Privacidad {
         microfono: state.privacidad.microfono,
         camara: state.privacidad.camara,
-        pantalla: state.emisiones.hay(),
+        pantalla: state.emisiones.hay() || state.grabacion_activa.is_some(),
     };
     aplicar_privacidad(state, nuevo);
     if let Some(monitor) = state.privacidad_monitor.as_ref() {
@@ -2082,25 +2945,57 @@ pub fn actualizar_privacidad(state: &mut BookosComp) {
     }
 }
 
+fn app_camara_de_pid(pid: u32, comm: &str) -> AppSensor {
+    let mut binario = crate::audio_compartir::binario_de_pid(pid).unwrap_or_default();
+    if binario.is_empty() || es_nombre_generico(&binario) {
+        binario = comm.trim().to_ascii_lowercase();
+    }
+    let cgroup_id = crate::audio_compartir::cgroup_app_de_pid(pid)
+        .and_then(|cg| app_id_desde_cgroup(&cg));
+    let app_id = cgroup_id
+        .or_else(|| (!es_nombre_generico(&binario)).then(|| binario.clone()))
+        .unwrap_or_default();
+    let nombre = (!app_id.is_empty())
+        .then(|| bookos_shell::nombre_de_app(&app_id))
+        .flatten()
+        .or_else(|| {
+            (!binario.is_empty())
+                .then(|| bookos_shell::nombre_de_app(&binario))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            if !app_id.is_empty() {
+                capitalizar(&app_id)
+            } else {
+                capitalizar(comm)
+            }
+        });
+    AppSensor {
+        nombre,
+        app_id,
+        icono: String::new(),
+        binario,
+        pid: Some(pid),
+    }
+}
+
 // añadido en la 0.2.4
-fn camara_en_uso(ignorar_pipewire: bool) -> bool {
+fn apps_camara_proc(ignorar_pipewire: bool) -> Vec<AppSensor> {
+    let mut apps = Vec::new();
     let Ok(proc_dir) = std::fs::read_dir("/proc") else {
-        return false;
+        return apps;
     };
     for entry in proc_dir.flatten() {
         let nombre = entry.file_name();
-        if !nombre
-            .to_str()
-            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        {
+        let Some(pid) = nombre.to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
-        }
+        };
         // Los gestores de sesión/dispositivos (WirePlumber, v4l2-relayd, udev)
         // mantienen abiertos nodos `/dev/video*` para vigilar eventos aunque
         // ninguna aplicación esté grabando.
-        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
-            && es_daemon_camara(comm.trim(), ignorar_pipewire)
-        {
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let comm = comm.trim();
+        if !comm.is_empty() && es_daemon_camara(comm, ignorar_pipewire) {
             continue;
         }
         let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
@@ -2113,11 +3008,12 @@ fn camara_en_uso(ignorar_pipewire: bool) -> bool {
                     .is_some_and(|p| p.starts_with("/dev/video"))
                 && fd_abre_para_captura(&entry.path(), &fd.file_name())
             {
-                return true;
+                insertar_app_unica(&mut apps, app_camara_de_pid(pid, comm));
+                break;
             }
         }
     }
-    false
+    apps
 }
 
 fn es_daemon_camara(comm: &str, ignorar_pipewire: bool) -> bool {
@@ -2206,8 +3102,104 @@ fn microfono_en_uso() -> bool {
 fn id_cristal(i: usize) -> smithay::backend::renderer::element::Id {
     use smithay::backend::renderer::element::Id;
     use std::sync::OnceLock;
-    static IDS: OnceLock<[Id; 2]> = OnceLock::new();
-    IDS.get_or_init(|| std::array::from_fn(|_| Id::new()))[i.min(1)].clone()
+    static IDS: OnceLock<[Id; 8]> = OnceLock::new();
+    IDS.get_or_init(|| std::array::from_fn(|_| Id::new()))[i.min(7)].clone()
+}
+
+/// El desenfoque pertenece al mismo nivel que su textura. Si se deja detrás
+/// de todo el shell, una tarjeta que cruza otra acaba mostrando la de abajo
+/// a través de su tinte.
+fn emitir_texturas_shell(
+    elementos: &mut Vec<OverlayElement>,
+    texturas: impl IntoIterator<Item = crate::shell::TexturaShell>,
+    state: &BookosComp,
+    pantalla: (i32, i32),
+) {
+    for textura in texturas {
+        elementos.push(OverlayElement::Memory(textura.textura));
+        if let Some(cristal) = state.cristal.as_ref() {
+            for zona in textura.cristal.into_iter().flatten() {
+                emitir_desenfoque(
+                    elementos,
+                    zona.id,
+                    combinar_commits_cristal(state.cristal_commit, zona.commit),
+                    cristal,
+                    state.fondo.as_ref(),
+                    pantalla,
+                    zona.rect,
+                    zona.radio,
+                    crate::desenfoque::FUERZA_CRISTAL,
+                    zona.alfa,
+                    zona.perfil,
+                );
+            }
+        }
+    }
+}
+
+fn combinar_commits_cristal(
+    fondo: smithay::backend::renderer::utils::CommitCounter,
+    forma: smithay::backend::renderer::utils::CommitCounter,
+) -> smithay::backend::renderer::utils::CommitCounter {
+    let cero = Some(smithay::backend::renderer::utils::CommitCounter::default());
+    // Ambos contadores solo avanzan: la suma conserva los cambios de fondo y
+    // contorno sin forzar daño cuando se vuelve a construir la misma escena.
+    fondo
+        .distance(cero)
+        .expect("el contador parte de cero")
+        .wrapping_add(forma.distance(cero).expect("el contador parte de cero"))
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emitir_desenfoque(
+    elementos: &mut Vec<OverlayElement>,
+    id: smithay::backend::renderer::element::Id,
+    commit: smithay::backend::renderer::utils::CommitCounter,
+    cristal: &std::rc::Rc<std::cell::RefCell<crate::desenfoque::Cristal>>,
+    fondo: Option<&crate::fondo::Fondo>,
+    pantalla: (i32, i32),
+    rect: Rectangle<i32, smithay::utils::Physical>,
+    radio: f32,
+    fuerza: f32,
+    alfa: f32,
+    perfil: crate::desenfoque::PerfilCristal,
+) {
+    if alfa <= 0.001 || rect.size.w <= 0 || rect.size.h <= 0 {
+        return;
+    }
+    let Some(fondo) = fondo else {
+        return;
+    };
+    let encuadre = fondo.encuadre(pantalla);
+    if !encuadre.tiene_imagen_detras(crate::fondo::Trozo {
+        x: rect.loc.x as f64 / pantalla.0.max(1) as f64,
+        y: rect.loc.y as f64 / pantalla.1.max(1) as f64,
+        w: rect.size.w as f64 / pantalla.0.max(1) as f64,
+        h: rect.size.h as f64 / pantalla.1.max(1) as f64,
+    }) {
+        return;
+    }
+    let Some((textura, fondo_tam, fuerza_efectiva)) = cristal.borrow().textura_para(fuerza) else {
+        return;
+    };
+    elementos.push(OverlayElement::Cristal(
+        crate::desenfoque::Desenfoque::new(
+            id,
+            commit,
+            rect,
+            radio,
+            fondo_tam,
+            pantalla,
+            encuadre,
+            textura,
+            cristal.clone(),
+            fuerza_efectiva,
+            alfa,
+            perfil,
+        )
+        .con_fundido(fuerza),
+    ));
 }
 
 /// A cuántos puntos por pulgada se ve un escritorio del tamaño correcto.
@@ -2255,6 +3247,8 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
     use smithay::backend::renderer::damage::OutputDamageTracker;
     use smithay::backend::renderer::{ExportMem, Offscreen};
 
+    crate::portal::purgar_emisiones_muertas(state);
+
     // Solo las de esta salida; las de otra esperan a que le toque dibujar.
     let mias: Vec<usize> = state
         .capturas_pantalla
@@ -2264,207 +3258,335 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
         .map(|(i, _)| i)
         .collect();
     let ahora = std::time::Instant::now();
+    let es_principal = output.current_location() == (0, 0).into();
     let emisiones = state.emisiones.tocan(output, ahora);
-    if mias.is_empty() && emisiones.is_empty() {
+    let emisiones_ventanas = state.emisiones.tocan_ventanas(
+        output,
+        es_principal,
+        &state.space,
+        state.pointer_location,
+        ahora,
+    );
+    if mias.is_empty() && emisiones.is_empty() && emisiones_ventanas.is_empty() {
         return;
     }
 
-    let tamano = crate::captura::tamano_de(output);
-    state.ocultar_pill_grabacion = true;
-    let ocultar_cursor =
-        emisiones.is_empty() && state.grabacion_activa.as_ref().is_some_and(|g| !g.con_cursor);
-    let elementos = if ocultar_cursor {
-        let cursor = std::mem::replace(
-            &mut state.cursor_status,
-            smithay::input::pointer::CursorImageStatus::Hidden,
-        );
-        let elementos = escena(state, renderer, output);
-        state.cursor_status = cursor;
-        elementos
-    } else {
-        escena(state, renderer, output)
-    };
-    state.ocultar_pill_grabacion = false;
-
-    // añadido en la 0.2.3 -- las copias por dmabuf se componen directamente en
-    // el buffer del cliente: sin buffer intermedio y sin pasar por la CPU, que
-    // era lo que dejaba el escritorio en 3–5 fps mientras alguien grababa.
-    for i in mias.iter().rev().copied() {
-        let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&state.capturas_pantalla[i].buffer)
-        else {
-            continue;
+    if !mias.is_empty() || !emisiones.is_empty() {
+        let tamano = crate::captura::tamano_de(output);
+        state.ocultar_pill_grabacion = true;
+        let ocultar_cursor =
+            emisiones.is_empty() && state.grabacion_activa.as_ref().is_some_and(|g| !g.con_cursor);
+        let elementos = if ocultar_cursor {
+            let cursor = std::mem::replace(
+                &mut state.cursor_status,
+                smithay::input::pointer::CursorImageStatus::Hidden,
+            );
+            let elementos = escena(state, renderer, output);
+            state.cursor_status = cursor;
+            elementos
+        } else {
+            escena(state, renderer, output)
         };
-        let mut dmabuf = dmabuf.clone();
-        let pendiente = state.capturas_pantalla.remove(i);
-        let compuesto = match smithay::backend::renderer::Bind::bind(renderer, &mut dmabuf) {
-            // Con `Transform::Normal` y no la de la salida: en anidado la salida
-            // va en `Flipped180` y la copia saldría cabeza abajo, y `YInvert`
-            // con dmabuf lo rechaza wf-recorder («Y_INVERT not supported with
-            // dmabuf»). Normal deja las filas de arriba abajo en los dos backends.
-            Ok(mut fb) => OutputDamageTracker::new(
-                tamano.to_logical(1, smithay::utils::Transform::Normal).to_physical(1),
-                output.current_scale().fractional_scale(),
-                smithay::utils::Transform::Normal,
-            )
-            .render_output(renderer, &mut fb, 0, &elementos, [0.05, 0.05, 0.06, 1.0])
+        state.ocultar_pill_grabacion = false;
+
+        // añadido en la 0.2.3 -- las copias por dmabuf se componen directamente en
+        // el buffer del cliente: sin buffer intermedio y sin pasar por la CPU, que
+        // era lo que dejaba el escritorio en 3–5 fps mientras alguien grababa.
+        for i in mias.iter().rev().copied() {
+            let Ok(dmabuf) =
+                smithay::wayland::dmabuf::get_dmabuf(&state.capturas_pantalla[i].buffer)
+            else {
+                continue;
+            };
+            let mut dmabuf = dmabuf.clone();
+            let pendiente = state.capturas_pantalla.remove(i);
+            let compuesto = match smithay::backend::renderer::Bind::bind(renderer, &mut dmabuf) {
+                // Con `Transform::Normal` y no la de la salida: en anidado la salida
+                // va en `Flipped180` y la copia saldría cabeza abajo, y `YInvert`
+                // con dmabuf lo rechaza wf-recorder («Y_INVERT not supported with
+                // dmabuf»). Normal deja las filas de arriba abajo en los dos backends.
+                Ok(mut fb) => OutputDamageTracker::new(
+                    tamano
+                        .to_logical(1, smithay::utils::Transform::Normal)
+                        .to_physical(1),
+                    output.current_scale().fractional_scale(),
+                    smithay::utils::Transform::Normal,
+                )
+                .render_output(renderer, &mut fb, 0, &elementos, [0.05, 0.05, 0.06, 1.0])
                 .map(|r| r.sync)
                 .map_err(|err| format!("{err:?}")),
-            Err(err) => Err(err.to_string()),
-        };
-        match compuesto {
-            // Hay que esperar a la GPU antes de decir `ready`: el cliente lee el
-            // buffer en cuanto llega el evento.
-            Ok(sync) => match sync.wait() {
-                Ok(()) => crate::captura::contestar(&pendiente, pendiente.region.size),
+                Err(err) => Err(err.to_string()),
+            };
+            match compuesto {
+                // Hay que esperar a la GPU antes de decir `ready`: el cliente lee el
+                // buffer en cuanto llega el evento.
+                Ok(sync) => match sync.wait() {
+                    Ok(()) => crate::captura::contestar(&pendiente, pendiente.region.size),
+                    Err(err) => {
+                        tracing::warn!("la copia por dmabuf no terminó: {err:?}");
+                        pendiente.frame.failed();
+                    }
+                },
                 Err(err) => {
-                    tracing::warn!("la copia por dmabuf no terminó: {err:?}");
+                    tracing::warn!("no se pudo componer en el dmabuf de la captura: {err}");
                     pendiente.frame.failed();
                 }
-            },
-            Err(err) => {
-                tracing::warn!("no se pudo componer en el dmabuf de la captura: {err}");
-                pendiente.frame.failed();
             }
         }
-    }
-    let mias: Vec<usize> = state
-        .capturas_pantalla
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.output == *output)
-        .map(|(i, _)| i)
-        .collect();
-    if mias.is_empty() && emisiones.is_empty() {
-        return;
-    }
+        let mias: Vec<usize> = state
+            .capturas_pantalla
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.output == *output)
+            .map(|(i, _)| i)
+            .collect();
+        if !mias.is_empty() || !emisiones.is_empty() {
+            let mut destino = match Offscreen::<
+                smithay::backend::renderer::gles::GlesRenderbuffer,
+            >::create_buffer(
+                renderer,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                tamano,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!("no se pudo crear el buffer de la captura: {err}");
+                    fallar(state, &mias);
+                    return;
+                }
+            };
+            // El buffer donde se compone va en `Abgr8888` —es el formato natural del
+            // renderizador—; la conversión al que espera el cliente la hace
+            // `copy_framebuffer` al leerlo.
 
-    let mut destino =
-        match Offscreen::<smithay::backend::renderer::gles::GlesRenderbuffer>::create_buffer(
-            renderer,
-            smithay::backend::allocator::Fourcc::Abgr8888,
-            tamano,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!("no se pudo crear el buffer de la captura: {err}");
+            let mut seguimiento = OutputDamageTracker::from_output(output);
+            let mut framebuffer = match smithay::backend::renderer::Bind::bind(renderer, &mut destino)
+            {
+                Ok(fb) => fb,
+                Err(err) => {
+                    tracing::warn!("no se pudo apuntar a la captura: {err}");
+                    fallar(state, &mias);
+                    return;
+                }
+            };
+            // `age = 0` es un redibujo completo, que es justo lo que hace falta: el
+            // buffer es nuevo y no tiene nada de antes que reaprovechar.
+            if let Err(err) = seguimiento.render_output(
+                renderer,
+                &mut framebuffer,
+                0,
+                &elementos,
+                [0.05, 0.05, 0.06, 1.0],
+            ) {
+                tracing::warn!("no se pudo componer la captura: {err:?}");
+                drop(framebuffer);
                 fallar(state, &mias);
                 return;
             }
-        };
-    // El buffer donde se compone va en `Abgr8888` —es el formato natural del
-    // renderizador—; la conversión al que espera el cliente la hace
-    // `copy_framebuffer` al leerlo.
 
-    let mut seguimiento = OutputDamageTracker::from_output(output);
-    let mut framebuffer = match smithay::backend::renderer::Bind::bind(renderer, &mut destino) {
-        Ok(fb) => fb,
-        Err(err) => {
-            tracing::warn!("no se pudo apuntar a la captura: {err}");
-            fallar(state, &mias);
-            return;
-        }
-    };
-    // `age = 0` es un redibujo completo, que es justo lo que hace falta: el
-    // buffer es nuevo y no tiene nada de antes que reaprovechar.
-    if let Err(err) = seguimiento.render_output(
-        renderer,
-        &mut framebuffer,
-        0,
-        &elementos,
-        [0.05, 0.05, 0.06, 1.0],
-    ) {
-        tracing::warn!("no se pudo componer la captura: {err:?}");
-        drop(framebuffer);
-        fallar(state, &mias);
-        return;
-    }
-
-    // De atrás hacia delante para que quitarlas no mueva los índices que
-    // quedan por mirar.
-    // Píxeles e inversión vertical, o `None` si la copia falló.
-    type Resultado = (crate::captura::Pendiente, Option<(Vec<u8>, bool)>);
-    let mut resultados: Vec<Resultado> = Vec::new();
-    for i in mias.into_iter().rev() {
-        let pendiente = state.capturas_pantalla.remove(i);
-        let mapeo = match renderer.copy_framebuffer(
-            &framebuffer,
-            crate::captura::region_gl(
-                pendiente.region,
-                tamano.h,
-                crate::captura::hay_que_voltear(&pendiente.output),
-            ),
-            // **`Xrgb8888`, que es lo que se le anunció al cliente.** Los
-            // nombres de fourcc describen el entero de 32 bits, así que en
-            // little-endian `Xrgb8888` son los bytes B,G,R,X y `Abgr8888` son
-            // R,G,B,A. Pedir aquí el segundo mientras el protocolo anuncia el
-            // primero saca la captura con el rojo y el azul cambiados: medido,
-            // el fondo `Light/blue.png` es (61,172,200) y salía (200,172,61).
-            smithay::backend::allocator::Fourcc::Xrgb8888,
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                tracing::warn!("no se pudo leer la captura: {err}");
-                resultados.push((pendiente, None));
-                continue;
-            }
-        };
-        // Del `Transform` de la salida y no de `TextureMapping::flipped`, que es
-        // una constante: ver `crate::captura::hay_que_voltear`.
-        let invertida = crate::captura::hay_que_voltear(&pendiente.output);
-        match renderer.map_texture(&mapeo) {
-            // Se copia a un `Vec` en vez de usar el préstamo: el mapeo toma
-            // prestado el renderizador y `volcar` no lo necesita, pero
-            // mantenerlo vivo obligaría a soltar el framebuffer antes de tiempo.
-            Ok(pixeles) => resultados.push((pendiente, Some((pixeles.to_vec(), invertida)))),
-            Err(err) => {
-                tracing::warn!("no se pudo mapear la captura: {err}");
-                resultados.push((pendiente, None));
-            }
-        }
-    }
-    // La emisión lee la salida entera de una vez: el consumidor negoció ese
-    // tamaño y no hay recorte que valga.
-    if !emisiones.is_empty() {
-        match renderer.copy_framebuffer(
-            &framebuffer,
-            Rectangle::from_size(tamano),
-            smithay::backend::allocator::Fourcc::Xrgb8888,
-        ) {
-            Ok(mapeo) => {
-                let invertida = crate::captura::hay_que_voltear(output);
+            // De atrás hacia delante para que quitarlas no mueva los índices que
+            // quedan por mirar.
+            // Píxeles e inversión vertical, o `None` si la copia falló.
+            type Resultado = (crate::captura::Pendiente, Option<(Vec<u8>, bool)>);
+            let mut resultados: Vec<Resultado> = Vec::new();
+            for i in mias.into_iter().rev() {
+                let pendiente = state.capturas_pantalla.remove(i);
+                let mapeo = match renderer.copy_framebuffer(
+                    &framebuffer,
+                    crate::captura::region_gl(
+                        pendiente.region,
+                        tamano.h,
+                        crate::captura::hay_que_voltear(&pendiente.output),
+                    ),
+                    // **`Xrgb8888`, que es lo que se le anunció al cliente.** Los
+                    // nombres de fourcc describen el entero de 32 bits, así que en
+                    // little-endian `Xrgb8888` son los bytes B,G,R,X y `Abgr8888` son
+                    // R,G,B,A. Pedir aquí el segundo mientras el protocolo anuncia el
+                    // primero saca la captura con el rojo y el azul cambiados: medido,
+                    // el fondo `Light/blue.png` es (61,172,200) y salía (200,172,61).
+                    smithay::backend::allocator::Fourcc::Xrgb8888,
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!("no se pudo leer la captura: {err}");
+                        resultados.push((pendiente, None));
+                        continue;
+                    }
+                };
+                // Del `Transform` de la salida y no de `TextureMapping::flipped`, que es
+                // una constante: ver `crate::captura::hay_que_voltear`.
+                let invertida = crate::captura::hay_que_voltear(&pendiente.output);
                 match renderer.map_texture(&mapeo) {
-                    // Aquí sí se pasa el préstamo en vez de copiar a un `Vec`
-                    // como hace el bucle de arriba: `emitir` copia a su propio
-                    // buffer reciclado y no vuelve a tocar el renderizador.
+                    // Se copia a un `Vec` en vez de usar el préstamo: el mapeo toma
+                    // prestado el renderizador y `volcar` no lo necesita, pero
+                    // mantenerlo vivo obligaría a soltar el framebuffer antes de tiempo.
                     Ok(pixeles) => {
-                        // De atrás hacia delante: una emisión puede caerse si
-                        // la salida cambió de tamaño, y eso movería los índices
-                        // que quedan por mirar.
-                        for i in emisiones.into_iter().rev() {
-                            if let Some(ruta) =
-                                state.emisiones.emitir(i, pixeles, tamano, invertida, ahora)
-                            {
-                                crate::portal::sesion_cerrada(state.bus_portal.as_ref(), &ruta);
+                        resultados.push((pendiente, Some((pixeles.to_vec(), invertida))))
+                    }
+                    Err(err) => {
+                        tracing::warn!("no se pudo mapear la captura: {err}");
+                        resultados.push((pendiente, None));
+                    }
+                }
+            }
+            // La emisión lee la salida entera de una vez: el consumidor negoció ese
+            // tamaño y no hay recorte que valga.
+            if !emisiones.is_empty() {
+                match renderer.copy_framebuffer(
+                    &framebuffer,
+                    Rectangle::from_size(tamano),
+                    smithay::backend::allocator::Fourcc::Xrgb8888,
+                ) {
+                    Ok(mapeo) => {
+                        let invertida = crate::captura::hay_que_voltear(output);
+                        match renderer.map_texture(&mapeo) {
+                            // Aquí sí se pasa el préstamo en vez de copiar a un `Vec`
+                            // como hace el bucle de arriba: `emitir` copia a su propio
+                            // buffer reciclado y no vuelve a tocar el renderizador.
+                            Ok(pixeles) => {
+                                // De atrás hacia delante: una emisión puede caerse si
+                                // la salida cambió de tamaño, y eso movería los índices
+                                // que quedan por mirar.
+                                for i in emisiones.into_iter().rev() {
+                                    if let Some(ruta) =
+                                        state.emisiones.emitir(i, pixeles, tamano, invertida, ahora)
+                                    {
+                                        crate::portal::sesion_cerrada(
+                                            state.bus_portal.as_ref(),
+                                            &ruta,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("no se pudo mapear el fotograma a compartir: {err}")
                             }
                         }
                     }
-                    Err(err) => tracing::warn!("no se pudo mapear el fotograma a compartir: {err}"),
+                    Err(err) => tracing::warn!("no se pudo leer el fotograma a compartir: {err}"),
                 }
             }
-            Err(err) => tracing::warn!("no se pudo leer el fotograma a compartir: {err}"),
+            drop(framebuffer);
+
+            for (pendiente, datos) in resultados {
+                match datos {
+                    Some((pixeles, invertida)) => {
+                        if crate::captura::volcar(&pendiente, &pixeles, invertida) {
+                            crate::captura::contestar(&pendiente, pendiente.region.size);
+                        }
+                    }
+                    None => pendiente.frame.failed(),
+                }
+            }
         }
     }
-    drop(framebuffer);
 
-    for (pendiente, datos) in resultados {
-        match datos {
-            Some((pixeles, invertida)) => {
-                if crate::captura::volcar(&pendiente, &pixeles, invertida) {
-                    crate::captura::contestar(&pendiente, pendiente.region.size);
-                }
-            }
-            None => pendiente.frame.failed(),
+    for i in emisiones_ventanas.into_iter().rev() {
+        let Some(window) = state.emisiones.ventana_en(i) else {
+            continue;
+        };
+        capturar_ventana_offscreen(state, renderer, output, &window, i, ahora);
+    }
+}
+
+fn capturar_ventana_offscreen(
+    state: &mut BookosComp,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    window: &smithay::desktop::Window,
+    indice: usize,
+    ahora: std::time::Instant,
+) {
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::element::AsRenderElements;
+    use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+    use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+    use smithay::utils::{Buffer as BufferCoord, IsAlive, Physical, Scale, Size, Transform};
+
+    if !window.alive() {
+        return;
+    }
+    let geo = window.geometry();
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return;
+    }
+    let scale = output.current_scale().fractional_scale();
+    let tam_fisico: Size<i32, Physical> = (
+        ((geo.size.w as f64 * scale).round() as i32).max(2),
+        ((geo.size.h as f64 * scale).round() as i32).max(2),
+    )
+        .into();
+    let tam_buf: Size<i32, BufferCoord> = (tam_fisico.w, tam_fisico.h).into();
+
+    let mut elementos: Vec<OverlayElement> = Vec::new();
+    if !state.cursor_oculto_por_toque
+        && let Some(win_geo) = state.space.element_geometry(window)
+    {
+        let p = state.pointer_location;
+        if p.x >= win_geo.loc.x as f64
+            && p.y >= win_geo.loc.y as f64
+            && p.x < (win_geo.loc.x + win_geo.size.w) as f64
+            && p.y < (win_geo.loc.y + win_geo.size.h) as f64
+        {
+            let cursor_en = ((p.x - win_geo.loc.x as f64) * scale, (p.y - win_geo.loc.y as f64) * scale).into();
+            elementos.extend(crate::cursor::elements(
+                renderer,
+                &state.cursor_status,
+                state.cursor_theme.as_ref(),
+                cursor_en,
+                scale,
+                state.agitar_cursor.escala(),
+            ));
         }
+    }
+
+    let origen = (
+        -(geo.loc.x as f64 * scale).round() as i32,
+        -(geo.loc.y as f64 * scale).round() as i32,
+    );
+    let superficies: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+        window.render_elements(renderer, origen.into(), Scale::from(scale), 1.0);
+    elementos.extend(superficies.into_iter().map(OverlayElement::Surface));
+
+    let Ok(mut destino) = Offscreen::<smithay::backend::renderer::gles::GlesRenderbuffer>::create_buffer(
+        renderer,
+        smithay::backend::allocator::Fourcc::Abgr8888,
+        tam_buf,
+    )
+    .inspect_err(|err| tracing::warn!("no se pudo crear buffer offscreen de ventana: {err}"))
+    else {
+        return;
+    };
+
+    let Ok(mut fb) = renderer
+        .bind(&mut destino)
+        .inspect_err(|err| tracing::warn!("no se pudo enlazar buffer offscreen de ventana: {err}"))
+    else {
+        return;
+    };
+
+    let mut tracker = OutputDamageTracker::new(tam_fisico, scale, Transform::Normal);
+    if let Err(err) = tracker.render_output(renderer, &mut fb, 0, &elementos, [0.05, 0.05, 0.06, 1.0]) {
+        tracing::warn!("no se pudo componer la ventana compartida: {err:?}");
+        return;
+    }
+
+    let Ok(mapeo) = renderer
+        .copy_framebuffer(
+            &fb,
+            Rectangle::from_size(tam_buf),
+            smithay::backend::allocator::Fourcc::Xrgb8888,
+        )
+        .inspect_err(|err| tracing::warn!("no se pudo leer la ventana compartida: {err}"))
+    else {
+        return;
+    };
+
+    if let Ok(pixeles) = renderer
+        .map_texture(&mapeo)
+        .inspect_err(|err| tracing::warn!("no se pudo mapear la ventana compartida: {err}"))
+    {
+        state.emisiones.emitir_ventana(indice, pixeles, tam_buf, ahora);
     }
 }
 
@@ -2481,7 +3603,12 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
 /// tanda.
 // modified 0.1.1 -- destino Color para el cuentagotas, sin el cursor en la escena
 // modificado en la 0.2.0 -- destino Lupa, y la lupa fuera de la escena de ambos
-pub fn servir_captura_propia(state: &mut BookosComp, renderer: &mut GlesRenderer, output: &Output) {
+pub(super) fn servir_captura_propia_con_escena(
+    state: &mut BookosComp,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    preparar: impl FnOnce(&mut GlesRenderer, &mut [OverlayElement]),
+) {
     use smithay::backend::renderer::damage::OutputDamageTracker;
     use smithay::backend::renderer::{ExportMem, Offscreen};
 
@@ -2539,7 +3666,7 @@ pub fn servir_captura_propia(state: &mut BookosComp, renderer: &mut GlesRenderer
         crate::state::DestinoCaptura::Archivo | crate::state::DestinoCaptura::Portapapeles
     ) && state.captura_con_cursor.take() == Some(false));
     state.ocultar_pill_grabacion = true;
-    let elementos = if sin_cursor {
+    let mut elementos = if sin_cursor {
         let cursor = std::mem::replace(
             &mut state.cursor_status,
             smithay::input::pointer::CursorImageStatus::Hidden,
@@ -2553,6 +3680,7 @@ pub fn servir_captura_propia(state: &mut BookosComp, renderer: &mut GlesRenderer
         escena(state, renderer, output)
     };
     state.ocultar_pill_grabacion = false;
+    preparar(renderer, &mut elementos);
     let mut seguimiento = OutputDamageTracker::from_output(output);
     let mut framebuffer = match smithay::backend::renderer::Bind::bind(renderer, &mut destino) {
         Ok(fb) => fb,
@@ -3054,6 +4182,7 @@ fn ventana_de_actividad(actividad: &str, foco: &str) -> bool {
 // modified 0.2.3 -- decodifica y reduce el fondo en un hilo aparte para no detener la animación de Apariencia
 pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
     if std::mem::take(&mut state.recargar_fondo) {
+        state.fondo_cargado = None;
         state.fondo_generacion = state.fondo_generacion.wrapping_add(1);
         let generacion = state.fondo_generacion;
         let eleccion = state.fondo_config.clone();
@@ -3062,7 +4191,13 @@ pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
         if let Err(err) = std::thread::Builder::new()
             .name("fondo-carga".into())
             .spawn(move || {
+                let inicio = std::time::Instant::now();
                 let listo = crate::fondo::cargar_en_hilo(&eleccion, claro);
+                tracing::debug!(
+                    generacion,
+                    carga_ms = inicio.elapsed().as_secs_f64() * 1000.0,
+                    "fondo preparado"
+                );
                 let _ = envio.send((generacion, listo));
             })
         {
@@ -3071,27 +4206,39 @@ pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
                 .and_then(crate::fondo::Fondo::desde_listo);
         }
     }
+    if let Some(cristal) = state.cristal.as_ref()
+        && cristal.borrow_mut().actualizar_fundido()
+    {
+        state.cristal_commit.increment();
+    }
+    // Completar la mezcla visible evita saltar a un fondo aún a medio aparecer.
+    // La ranura fondo_cargado conserva únicamente la última elección preparada.
+    if !bookos_shell::tema::efectos_reducidos()
+        && state
+            .fondo_saliente
+            .as_ref()
+            .is_some_and(|(_, inicio)| inicio.elapsed() < FUNDIDO)
+    {
+        return;
+    }
     let Some((fondo, (cristal_rgba, cristal_tam))) = state.fondo_cargado.take() else {
         return;
     };
+    let inicio = std::time::Instant::now();
+    let animar = !bookos_shell::tema::efectos_reducidos();
     if let Some(cristal) = state.cristal.as_ref() {
-        cristal
-            .borrow_mut()
-            .subir_reducido(renderer, &cristal_rgba, cristal_tam, fondo.rgba().1);
+        let mut cristal = cristal.borrow_mut();
+        if animar && let Some(anterior) = state.fondo.as_ref() {
+            cristal.iniciar_fundido(anterior.encaje, inicio);
+        }
+        cristal.subir_reducido(renderer, &cristal_rgba, cristal_tam, fondo.rgba().1);
         state.cristal_commit.increment();
     }
-    // El que había se queda para fundirse con el nuevo. **El cristal no se
-    // funde**: el desenfoque muestrea una sola textura y mezclar dos pediría
-    // otro shader, así que las barras cambian de golpe mientras el escritorio
-    // se disuelve. Se nota poco —el desenfoque ya es una mancha de color— y la
-    // alternativa era no fundir nada.
-    //
-    // Si ya había uno yéndose, se suelta y manda el nuevo: dos fundidos
-    // encadenados sobre tres imágenes no describen nada que nadie haya pedido,
-    // y guardar la cadena serían sesenta megas de texturas vivas.
-    if let Some(anterior) = state.fondo.take() {
-        state.fondo_saliente = Some((anterior, std::time::Instant::now()));
-    }
+    state.fondo_saliente = if animar {
+        state.fondo.take().map(|anterior| (anterior, inicio))
+    } else {
+        None
+    };
     state.fondo = Some(fondo);
     actualizar_acento_del_fondo(state);
     programar_fondo_animado(state);
@@ -3105,6 +4252,11 @@ pub fn actualizar_acento_del_fondo(state: &mut BookosComp) {
     let Some(fondo) = state.fondo.as_ref() else {
         return;
     };
+    let (mini_rgba, (mw, mh)) = fondo.mini_rgba();
+    let cambio_vista = bookos_shell::fondos::poner_actual(
+        fondo.ruta(),
+        (mw > 0 && mh > 0).then_some((mini_rgba, mw as u32, mh as u32)),
+    );
     let cambio = bookos_shell::tema::actualizar_acento_del_fondo(fondo.rgba().0);
     if cambio {
         let acento = bookos_shell::tema::acento_actual();
@@ -3114,6 +4266,11 @@ pub fn actualizar_acento_del_fondo(state: &mut BookosComp) {
             }
             crate::portal::apariencia_cambiada(state, false);
         } else if let Some(shell) = state.shell.as_mut() {
+            shell.invalidar_apariencia();
+        }
+        state.needs_redraw = true;
+    } else if cambio_vista {
+        if let Some(shell) = state.shell.as_mut() {
             shell.invalidar_apariencia();
         }
         state.needs_redraw = true;
@@ -3239,7 +4396,7 @@ const FUNDIDO: std::time::Duration = bookos_shell::tema::D_PAGINA;
 fn avance_fundido(state: &mut BookosComp) -> Option<f32> {
     let (_, desde) = state.fondo_saliente.as_ref()?;
     let t = bookos_shell::tema::fraccion(desde.elapsed(), FUNDIDO);
-    if t >= 1.0 {
+    if t >= 1.0 || bookos_shell::tema::efectos_reducidos() {
         state.fondo_saliente = None;
         return None;
     }
@@ -3762,6 +4919,32 @@ fn tarjeta_brillo_abierta(state: &BookosComp) -> bool {
         .is_some_and(|s| matches!(s.emergente_nombre(), Some("brillo" | "centro")))
 }
 
+/// Cuando el hilo lector de la batería trae otra lectura, lo mismo que un
+/// aviso de udev: panel, sonido del cargador y aviso de batería baja. El
+/// `Mutex` es porque el aviso tiene que ser `Sync` y el emisor de calloop no.
+// añadido en la 0.2.4
+fn escuchar_bateria(state: &mut BookosComp) {
+    use smithay::reexports::calloop::channel;
+    let (emisor, receptor) = channel::channel::<()>();
+    let registrado = state
+        .loop_handle
+        .insert_source(receptor, |evento, _, state| {
+            if let channel::Event::Msg(()) = evento {
+                refresh_panel(state);
+                crate::multimedia::cargador(state);
+                crate::atenuacion::bateria(state);
+            }
+        });
+    if let Err(err) = registrado {
+        tracing::error!("no se pudo escuchar al lector de batería: {err}");
+        return;
+    }
+    let emisor = std::sync::Mutex::new(emisor);
+    bookos_shell::al_cambiar_bateria(move || {
+        let _ = emisor.lock().unwrap_or_else(|e| e.into_inner()).send(());
+    });
+}
+
 // 0.1.0
 // modified 0.1.1 -- reprograma el tick cuando el panel cambia
 pub fn refresh_panel(state: &mut BookosComp) {
@@ -3775,7 +4958,7 @@ pub fn refresh_panel(state: &mut BookosComp) {
     // el hardware —enchufar el cargador es un evento de udev— y una vez por
     // minuto con el tick del reloj. La batería no baja del 21 al 20 % más
     // deprisa que eso.
-    if state.shell.as_ref().is_some_and(|s| s.revisar_efectos()) {
+    if state.shell.as_mut().is_some_and(|s| s.revisar_efectos()) {
         tracing::info!(
             reducidos = bookos_shell::tema::efectos_reducidos(),
             "efectos visuales"
@@ -3834,6 +5017,7 @@ pub fn watch_hardware(state: &mut BookosComp) {
         }
     };
 
+    escuchar_bateria(state);
     let source = Generic::new(monitor, Interest::READ, Mode::Level);
     let result = state
         .loop_handle
@@ -3845,6 +5029,9 @@ pub fn watch_hardware(state: &mut BookosComp) {
             let cambios = monitor.iter().count();
             if cambios > 0 {
                 tracing::debug!(cambios, "aviso de hardware, releyendo el panel");
+                // La batería la relee su hilo y avisa por `escuchar_bateria`;
+                // aquí el panel solo recoge el enchufe y la caché que haya.
+                bookos_shell::releer_bateria();
                 refresh_panel(state);
                 crate::multimedia::cargador(state);
                 crate::atenuacion::bateria(state);
@@ -3858,6 +5045,24 @@ pub fn watch_hardware(state: &mut BookosComp) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cristal_combina_cambios_de_fondo_y_forma_sin_dano_en_reposo() {
+        use smithay::backend::renderer::utils::CommitCounter;
+        let mut fondo = CommitCounter::default();
+        let mut forma = CommitCounter::default();
+        let inicial = super::combinar_commits_cristal(fondo, forma);
+        fondo.increment();
+        let cambiado = super::combinar_commits_cristal(fondo, forma);
+        assert_ne!(inicial, cambiado);
+        forma.increment();
+        let cambiado_forma = super::combinar_commits_cristal(fondo, forma);
+        assert_ne!(cambiado, cambiado_forma);
+        assert_eq!(
+            super::combinar_commits_cristal(fondo, forma),
+            cambiado_forma
+        );
+    }
+
     #[test]
     fn la_isla_reconoce_la_ventana_de_su_app() {
         assert!(super::ventana_de_actividad(
@@ -3965,6 +5170,14 @@ mod tests {
             Some(TipoSensor::Microfono)
         );
         assert_eq!(
+            clasificar_nodo_pw(
+                Some("Audio/Source/Virtual"),
+                None,
+                Some("bookos-audio-compartido-1")
+            ),
+            None
+        );
+        assert_eq!(
             clasificar_nodo_pw(Some("Audio/Sink"), None, None),
             None
         );
@@ -3982,6 +5195,249 @@ mod tests {
         monitor.solicitar();
         monitor.solicitar();
         drop(monitor);
+    }
+
+    #[test]
+    fn grafo_pipewire_atribuye_apps_sin_confundir_monitor_de_sink() {
+        use super::{GrafoPrivacidad, InfoClientePw, NodoPw, TipoSensor, estado_sensores_pw};
+        let mut grafo = GrafoPrivacidad::default();
+        grafo.clientes.insert(
+            10,
+            InfoClientePw {
+                app_name: "Discord".into(),
+                app_id: "com.discordapp.Discord".into(),
+                process_binary: "Discord".into(),
+                ..Default::default()
+            },
+        );
+        // Nodo micrófono Running -> enlace -> stream de Discord.
+        grafo.nodos.insert(
+            1,
+            NodoPw {
+                tipo: Some(TipoSensor::Microfono),
+                media_class: "Audio/Source".into(),
+                node_name: "alsa_input.pci".into(),
+                activo: true,
+                ..Default::default()
+            },
+        );
+        grafo.nodos.insert(
+            2,
+            NodoPw {
+                media_class: "Stream/Input/Audio".into(),
+                app_name: "WEBRTC VoiceEngine".into(),
+                client_id: Some(10),
+                activo: true,
+                ..Default::default()
+            },
+        );
+        // Sink y stream monitor que NO deben salir como micrófono.
+        grafo.sinks.insert(50);
+        grafo.nodos.insert(
+            51,
+            NodoPw {
+                media_class: "Stream/Input/Audio".into(),
+                app_name: "Pavucontrol".into(),
+                stream_monitor: true,
+                activo: true,
+                ..Default::default()
+            },
+        );
+        grafo.enlaces.insert(100, (1, 2));
+        grafo.enlaces.insert(101, (50, 51));
+
+        let estado = estado_sensores_pw(&grafo);
+        assert!(estado.microfono);
+        assert!(!estado.camara);
+        assert_eq!(estado.apps_microfono.len(), 1);
+        assert_eq!(estado.apps_microfono[0].app_id, "com.discordapp.Discord");
+        assert_eq!(estado.apps_microfono[0].nombre, "Discord");
+    }
+
+    #[test]
+    fn grafo_pipewire_respaldo_camara_excluye_emision_pantalla_y_conserva_v4l2() {
+        use super::{AppSensor, GrafoPrivacidad, InfoClientePw, NodoPw, TipoSensor, estado_sensores_pw};
+        let mut grafo = GrafoPrivacidad::default();
+        grafo.clientes.insert(
+            10,
+            InfoClientePw {
+                app_name: "Cheese".into(),
+                app_id: "org.gnome.Cheese".into(),
+                process_binary: "cheese".into(),
+                ..Default::default()
+            },
+        );
+        grafo.nodos.insert(
+            1,
+            NodoPw {
+                tipo: Some(TipoSensor::Camara),
+                media_class: "Video/Source".into(),
+                node_name: "v4l2_input.video0".into(),
+                activo: true,
+                ..Default::default()
+            },
+        );
+        // Stream de cámara activo pero aún sin enlace explícito en PipeWire.
+        grafo.nodos.insert(
+            2,
+            NodoPw {
+                media_class: "Stream/Input/Video".into(),
+                client_id: Some(10),
+                activo: true,
+                ..Default::default()
+            },
+        );
+
+        // Caso 1: sin ninguna compartición de pantalla, el fallback sí atribuye la cámara.
+        let sin_pantalla = estado_sensores_pw(&grafo);
+        assert!(sin_pantalla.camara);
+        assert_eq!(sin_pantalla.apps_camara.len(), 1);
+        assert_eq!(sin_pantalla.apps_camara[0].nombre, "Cheese");
+
+        // Caso 2: con una compartición de pantalla enlazada a OBS Studio, el fallback de
+        // cámara sigue excluyendo el stream de pantalla y solo mantiene Cheese.
+        grafo.clientes.insert(
+            20,
+            InfoClientePw {
+                app_name: "OBS Studio".into(),
+                app_id: "com.obsproject.Studio".into(),
+                process_binary: "obs".into(),
+                ..Default::default()
+            },
+        );
+        grafo.nodos.insert(
+            30,
+            NodoPw {
+                es_fuente_pantalla: true,
+                media_class: "Video/Source".into(),
+                node_name: "bookos-screencast".into(),
+                activo: true,
+                ..Default::default()
+            },
+        );
+        grafo.nodos.insert(
+            31,
+            NodoPw {
+                media_class: "Stream/Input/Video".into(),
+                client_id: Some(20),
+                activo: true,
+                ..Default::default()
+            },
+        );
+        grafo.enlaces.insert(200, (30, 31));
+
+        let con_pantalla = estado_sensores_pw(&grafo);
+        assert!(con_pantalla.camara);
+        assert_eq!(con_pantalla.apps_camara.len(), 1);
+        assert_eq!(con_pantalla.apps_camara[0].nombre, "Cheese");
+        assert_eq!(con_pantalla.apps_pantalla_pw.len(), 1);
+        assert_eq!(con_pantalla.apps_pantalla_pw[0].nombre, "OBS Studio");
+
+        // Caso 3: el respaldo V4L2 cacheado en el grafo se conserva aunque entren eventos PW.
+        grafo.respaldo_camara.push(AppSensor {
+            nombre: "MPV".into(),
+            app_id: "mpv".into(),
+            binario: "mpv".into(),
+            ..Default::default()
+        });
+        let con_respaldo = estado_sensores_pw(&grafo);
+        assert!(con_respaldo.camara);
+        assert!(con_respaldo.apps_camara.iter().any(|a| a.nombre == "MPV"));
+    }
+
+    #[test]
+    fn componer_usos_fusiona_recursos_y_agrega_respaldo_si_faltan_apps() {
+        use super::{AppSensor, EmisionResumen, EstadoSensores, componer_usos_privacidad};
+        let sensores = EstadoSensores {
+            camara: true,
+            microfono: true,
+            apps_camara: vec![AppSensor {
+                nombre: "OBS Studio".into(),
+                app_id: "com.obsproject.Studio".into(),
+                binario: "obs".into(),
+                ..Default::default()
+            }],
+            apps_microfono: vec![
+                AppSensor {
+                    nombre: "OBS Studio".into(),
+                    app_id: "com.obsproject.Studio".into(),
+                    binario: "obs".into(),
+                    ..Default::default()
+                },
+                AppSensor {
+                    nombre: "wf-recorder".into(),
+                    binario: "wf-recorder".into(),
+                    ..Default::default()
+                },
+            ],
+            apps_pantalla_pw: Vec::new(),
+        };
+        let emisiones = vec![EmisionResumen {
+            sesion: 3,
+            app: "Discord".into(),
+            app_id: "discord".into(),
+            es_ventana: true,
+        }];
+        let usos = componer_usos_privacidad(
+            bookos_shell::Privacidad {
+                microfono: true,
+                camara: true,
+                pantalla: true,
+            },
+            &sensores,
+            &emisiones,
+            true,
+        );
+        // Discord (pantalla) + Grabación de pantalla (pantalla + micro absorbido) + OBS (cámara + micro)
+        assert_eq!(usos.len(), 3);
+        assert!(usos[0].pantalla);
+        assert!(usos.iter().any(|u| u.nombre == "OBS Studio" && u.camara && u.microfono));
+        assert!(usos.iter().any(|u| u.grabacion_local && u.microfono && u.pantalla));
+        assert!(!usos.iter().any(|u| u.nombre == "wf-recorder"));
+
+        // Sin nombres detectados pero con micrófono activo -> respaldo visible.
+        let respaldo = componer_usos_privacidad(
+            bookos_shell::Privacidad {
+                microfono: true,
+                camara: false,
+                pantalla: false,
+            },
+            &EstadoSensores {
+                microfono: true,
+                ..Default::default()
+            },
+            &[],
+            false,
+        );
+        assert_eq!(respaldo.len(), 1);
+        assert!(respaldo[0].microfono);
+
+        // Un placeholder genérico del portal ("Una aplicación" / "An app") se mejora desde PipeWire.
+        let placeholder = componer_usos_privacidad(
+            bookos_shell::Privacidad {
+                microfono: false,
+                camara: false,
+                pantalla: true,
+            },
+            &EstadoSensores {
+                apps_pantalla_pw: vec![AppSensor {
+                    nombre: "Firefox".into(),
+                    app_id: "firefox".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &[EmisionResumen {
+                sesion: 9,
+                app: bookos_shell::t("Una aplicación", "An app").into(),
+                app_id: String::new(),
+                es_ventana: false,
+            }],
+            false,
+        );
+        assert_eq!(placeholder.len(), 1);
+        assert_eq!(placeholder[0].nombre, "Firefox");
+        assert_eq!(placeholder[0].app_id, "firefox");
     }
 }
 

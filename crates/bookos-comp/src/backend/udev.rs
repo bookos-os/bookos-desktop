@@ -62,6 +62,7 @@ type Surface = DrmOutput<Alloc, Exporter, OutputPresentationFeedback, DrmDeviceF
 
 /// Lo que el backend necesita y el estado del compositor no debe conocer.
 struct SalidaKms {
+    contextual: Option<super::contextual::PruebaContextual>,
     output: Output,
     global: smithay::reexports::wayland_server::backend::GlobalId,
     surface: Surface,
@@ -296,6 +297,11 @@ pub fn run(
         state.cursor_nominal,
     ));
     state.cristal = crate::desenfoque::Cristal::new(&mut renderer);
+    if bookos_shell::tema::aplicar_disponibilidad_cristal(state.cristal.is_some())
+        && let Some(shell) = state.shell.as_mut()
+    {
+        shell.repintar_barras();
+    }
     state.genio = crate::genio::Genio::new(&mut renderer);
     state.esquinas = crate::esquinas::Esquinas::new(&mut renderer);
     state.contexto_gl = Some(smithay::backend::renderer::Renderer::context_id(&renderer));
@@ -892,6 +898,7 @@ fn crear_salidas(
             state.pantallas.compartido.publicar_rango_vrr(rango);
         }
         salidas.push(SalidaKms {
+            contextual: super::contextual::PruebaContextual::nueva(&output),
             output,
             global,
             surface,
@@ -1417,6 +1424,7 @@ fn aplicar_en_kms(
         }
         let global = output.create_global::<BookosComp>(&u.display_handle);
         u.salidas.push(SalidaKms {
+            contextual: super::contextual::PruebaContextual::nueva(&output),
             output,
             global,
             surface,
@@ -1570,6 +1578,14 @@ fn aplicar_gamma_pendiente(state: &mut BookosComp, u: &mut Udev) {
     }
 }
 
+fn necesita_despertar_animacion(
+    animando: bool,
+    hay_salidas: bool,
+    alguna_activa: bool,
+) -> bool {
+    animando && hay_salidas && !alguna_activa
+}
+
 /// Dibuja cada salida que esté libre. Los vblank son independientes: una
 /// pantalla a 144 Hz no espera a otra de 60 Hz y cada swapchain conserva su
 /// propio daño.
@@ -1658,7 +1674,7 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
         }
     }
     let device = manager.device();
-    for salida in salidas {
+    for salida in salidas.iter_mut() {
         if *repintado_completo {
             // Edad 0 obliga a dibujar la salida entera sin reasignar buffers.
             salida
@@ -1669,6 +1685,23 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
             continue;
         }
         dibujar_salida(state, device, renderer, salida, animando);
+    }
+    if necesita_despertar_animacion(
+        animando,
+        !salidas.is_empty(),
+        salidas.iter().any(|s| s.en_vuelo || s.esperando_ritmo),
+    ) {
+        for salida in salidas.iter_mut() {
+            salida.pendiente = true;
+            salida.esperando_ritmo = true;
+        }
+        let _ = state.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(4)),
+            |_, _, state| {
+                state.needs_redraw = true;
+                TimeoutAction::Drop
+            },
+        );
     }
     state.needs_redraw = false;
 }
@@ -1770,12 +1803,25 @@ fn dibujar_salida(
     let periodo = intervalo_vrr.map_or(periodo_modo, |v| periodo_modo.max(v));
 
     let cronometro = std::time::Instant::now();
-    let elementos = crate::backend::escena(state, renderer, &salida.output);
+    let mut elementos = crate::backend::escena(state, renderer, &salida.output);
     let origen: Point<i32, Physical> = salida
         .output
         .current_location()
         .to_f64()
         .to_physical_precise_round(escala);
+    let permitido = bookos_shell::tema::cristal()
+        && !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
+        && !state.salvapantallas.activo();
+    let estados_fuente = if permitido && let Some(contextual) = salida.contextual.as_mut() {
+        match contextual.actualizar_en(renderer, &salida.output, &mut elementos, origen) {
+            Ok(estados) => estados,
+            Err(err) => {
+                tracing::warn!(pantalla = %nombre, "cristal contextual suspendido; se conserva el wallpaper: {err}");
+                salida.contextual = None;
+                None
+            }
+        }
+    } else { None };
     // `escena` trabaja en el escritorio lógico global. KMS espera coordenadas
     // físicas locales al CRTC; trasladar al final conserva ventanas que cruzan
     // dos salidas incluso cuando cada una usa una escala distinta.
@@ -1824,6 +1870,8 @@ fn dibujar_salida(
             return;
         }
     };
+
+    super::contextual::enviar_muestreados(state, &salida.output, estados_fuente.as_ref(), periodo);
 
     if resultado.is_empty {
         if salida.gamma_atomica
@@ -1949,7 +1997,13 @@ fn dibujar_salida(
     // Las capturas van al final, con la escena ya presentada, y componen su
     // propio buffer. Ver `backend::servir_capturas`.
     crate::backend::servir_capturas(state, renderer, &salida.output);
-    crate::backend::servir_captura_propia(state, renderer, &salida.output);
+    crate::backend::servir_captura_propia_con_escena(state, renderer, &salida.output, |renderer, escena| {
+        if permitido && let Some(contextual) = salida.contextual.as_mut() {
+            if let Err(err) = contextual.actualizar_en(renderer, &salida.output, escena, origen) {
+                tracing::warn!("la captura conserva el wallpaper: {err}");
+            }
+        }
+    });
 }
 
 /// Pasa un instante del reloj de pared al monotónico, midiendo ahora el desfase
@@ -2165,5 +2219,13 @@ mod tests {
         let p_1 = peticion_ejemplo("SDC-ATNA40YK-0", 2880, 1800, 120_000, false);
         let p_2 = peticion_ejemplo("DEL-U2720Q-1", 2560, 1440, 60_000, false);
         assert!(!puede_actualizar_en_vivo(&actuales, &[&p_1, &p_2]));
+    }
+
+    #[test]
+    fn despertar_animacion_solo_cuando_ninguna_salida_esta_en_vuelo_o_esperando() {
+        assert!(super::necesita_despertar_animacion(true, true, false));
+        assert!(!super::necesita_despertar_animacion(false, true, false));
+        assert!(!super::necesita_despertar_animacion(true, false, false));
+        assert!(!super::necesita_despertar_animacion(true, true, true));
     }
 }

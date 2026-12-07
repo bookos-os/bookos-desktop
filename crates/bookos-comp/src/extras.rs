@@ -746,37 +746,37 @@ fn reducir_rgba_dto(ancho: u32, alto: u32, rgba: &[u8], max_lado: u32) -> Option
     if dw == ancho && dh == alto {
         out.extend_from_slice(&rgba[..(dw as usize * dh as usize * 4)]);
     } else {
-        let max_x = ancho - 1;
-        let max_y = alto - 1;
         for y in 0..dh {
-            let fy = ((y as f64 + 0.5) * alto as f64 / dh as f64 - 0.5)
-                .clamp(0.0, max_y as f64);
-            let y0 = fy.floor() as u32;
-            let y1 = (y0 + 1).min(max_y);
-            let ty = fy - f64::from(y0);
+            let fy0 = f64::from(y) * f64::from(alto) / f64::from(dh);
+            let fy1 = f64::from(y + 1) * f64::from(alto) / f64::from(dh);
+            let sy0 = (fy0.floor() as u32).min(alto - 1);
+            let sy1 = (fy1.ceil() as u32).max(sy0 + 1).min(alto);
             for x in 0..dw {
-                let fx = ((x as f64 + 0.5) * ancho as f64 / dw as f64 - 0.5)
-                    .clamp(0.0, max_x as f64);
-                let x0 = fx.floor() as u32;
-                let x1 = (x0 + 1).min(max_x);
-                let tx = fx - f64::from(x0);
+                let fx0 = f64::from(x) * f64::from(ancho) / f64::from(dw);
+                let fx1 = f64::from(x + 1) * f64::from(ancho) / f64::from(dw);
+                let sx0 = (fx0.floor() as u32).min(ancho - 1);
+                let sx1 = (fx1.ceil() as u32).max(sx0 + 1).min(ancho);
 
-                let i00 = ((y0 * ancho + x0) * 4) as usize;
-                let i10 = ((y0 * ancho + x1) * 4) as usize;
-                let i01 = ((y1 * ancho + x0) * 4) as usize;
-                let i11 = ((y1 * ancho + x1) * 4) as usize;
-
-                let w00 = (1.0 - tx) * (1.0 - ty);
-                let w10 = tx * (1.0 - ty);
-                let w01 = (1.0 - tx) * ty;
-                let w11 = tx * ty;
-
+                let mut acc = [0.0f64; 4];
+                let mut w_total = 0.0f64;
+                for sy in sy0..sy1 {
+                    let wy = (f64::from(sy + 1).min(fy1) - f64::from(sy).max(fy0)).max(0.0);
+                    for sx in sx0..sx1 {
+                        let wx = (f64::from(sx + 1).min(fx1) - f64::from(sx).max(fx0)).max(0.0);
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let idx = ((sy * ancho + sx) * 4) as usize;
+                        for c in 0..4 {
+                            acc[c] += f64::from(rgba[idx + c]) * w;
+                        }
+                        w_total += w;
+                    }
+                }
+                let inv = if w_total > 0.0 { 1.0 / w_total } else { 0.0 };
                 for c in 0..4 {
-                    let v = f64::from(rgba[i00 + c]) * w00
-                        + f64::from(rgba[i10 + c]) * w10
-                        + f64::from(rgba[i01 + c]) * w01
-                        + f64::from(rgba[i11 + c]) * w11;
-                    out.push(v.round().clamp(0.0, 255.0) as u8);
+                    out.push((acc[c] * inv).round().clamp(0.0, 255.0) as u8);
                 }
             }
         }
@@ -789,6 +789,11 @@ fn reducir_rgba_dto(ancho: u32, alto: u32, rgba: &[u8], max_lado: u32) -> Option
 }
 
 fn enviar_notificaciones(state: &mut BookosComp) {
+    let escala = geometria_tactil(state)
+        .map_or(1.0, |(_, _, e)| e)
+        .clamp(1.0, 3.0);
+    let max_lado_captura = ((52.0 * escala).ceil() as u32).clamp(104, 160);
+    let max_lado_icono = ((36.0 * escala).ceil() as u32).clamp(72, 128);
     let (lista, no_molestar) = state
         .shell
         .as_mut()
@@ -798,7 +803,11 @@ fn enviar_notificaciones(state: &mut BookosComp) {
                 .iter()
                 .map(|n| {
                     let tiene_default = n.acciones.iter().any(|a| a.clave == "default");
-                    let max_lado = if n.ruta.is_some() { 104 } else { 72 };
+                    let max_lado = if n.ruta.is_some() {
+                        max_lado_captura
+                    } else {
+                        max_lado_icono
+                    };
                     let imagen = n
                         .icono
                         .as_ref()
@@ -1573,16 +1582,33 @@ mod tests {
     }
 
     #[test]
-    fn reducir_rgba_dto_interpola_bilinealmente_sin_perder_nitidez() {
-        let rgba = [
+    fn reducir_rgba_dto_promedia_area_sin_perder_nitidez() {
+        let rgba_2x2 = [
             0u8, 0, 0, 255, 255, 255, 255, 255, // fila 0
             0, 0, 0, 255, 255, 255, 255, 255, // fila 1
         ];
-        let dto = reducir_rgba_dto(2, 2, &rgba, 1).unwrap();
+        let dto = reducir_rgba_dto(2, 2, &rgba_2x2, 1).unwrap();
         assert_eq!((dto.ancho, dto.alto), (1, 1));
-        assert!(!dto.rgba_b64.is_empty());
+        assert_eq!(dto.rgba_b64, encode_base64(&[128, 128, 128, 255]));
+
+        // 4x4 -> 1x1 promedia los 16 píxeles (12 negros + 4 blancos => 255/4 ≈ 64).
+        let mut rgba_4x4 = vec![0u8; 4 * 4 * 4];
+        for px in rgba_4x4.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for i in 0..4 {
+            let idx = i * 4;
+            rgba_4x4[idx] = 255;
+            rgba_4x4[idx + 1] = 255;
+            rgba_4x4[idx + 2] = 255;
+        }
+        let dto4 = reducir_rgba_dto(4, 4, &rgba_4x4, 1).unwrap();
+        assert_eq!((dto4.ancho, dto4.alto), (1, 1));
+        assert_eq!(dto4.rgba_b64, encode_base64(&[64, 64, 64, 255]));
+
         // A tamaño menor o igual al tope mantiene el original exacto.
-        let mismo = reducir_rgba_dto(2, 2, &rgba, 72).unwrap();
+        let mismo = reducir_rgba_dto(2, 2, &rgba_2x2, 72).unwrap();
         assert_eq!((mismo.ancho, mismo.alto), (2, 2));
+        assert_eq!(mismo.rgba_b64, encode_base64(&rgba_2x2));
     }
 }

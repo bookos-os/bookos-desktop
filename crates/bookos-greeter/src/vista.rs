@@ -597,6 +597,7 @@ impl Acceso {
                     weight: bloqueo::grosor(config.reloj_grosor),
                     ..Font::DEFAULT
                 })
+                .shaping(iced::widget::text::Shaping::Advanced)
                 .color(tinta)
                 .width(Fill)
                 .align_x(Center),
@@ -610,6 +611,7 @@ impl Acceso {
                         weight: Weight::Medium,
                         ..Font::DEFAULT
                     })
+                    .shaping(iced::widget::text::Shaping::Advanced)
                     .color(blanco(0.75 * alfa))
                     .width(Fill)
                     .align_x(Center),

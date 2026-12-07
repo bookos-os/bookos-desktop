@@ -4,6 +4,7 @@ description = "Compositor Wayland de BookOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 # Por defecto solo el backend anidado: se desarrolla dentro de la sesión Plasma

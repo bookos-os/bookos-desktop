@@ -246,9 +246,9 @@ impl Escritorios {
             }
             if Self::contiene(self.nombre_rect(i), x, y) {
                 let ahora = std::time::Instant::now();
-                let doble = self
-                    .ultimo_nombre
-                    .is_some_and(|(j, t)| j == i && ahora.saturating_duration_since(t) <= DOBLE_CLIC);
+                let doble = self.ultimo_nombre.is_some_and(|(j, t)| {
+                    j == i && ahora.saturating_duration_since(t) <= DOBLE_CLIC
+                });
                 self.ultimo_nombre = Some((i, ahora));
                 if doble {
                     self.editando = Some((i, self.nombres[i].clone()));
@@ -337,16 +337,31 @@ impl Escritorios {
                 .height(Length::Fixed(CERRAR))
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
-                .style(move |_| container::Style {
-                    // Círculo oscuro con el aspa blanca, no rojo: cerrar un
-                    // escritorio no cierra nada —las ventanas se van al de
-                    // al lado— y pintarlo de peligro promete lo que no es.
-                    background: Some(tema::alfa(tema::card(), 0.85 * hover).into()),
-                    border: Border {
-                        radius: tema::R_PILL.into(),
+                .style(move |_| {
+                    if tema::cristal() {
+                        let a_fondo = if tema::es_claro() { 0.08 } else { 0.14 };
+                        let b = tema::cristal_borde();
+                        return container::Style {
+                            background: Some(tema::alfa(tema::tinta(), a_fondo * hover).into()),
+                            border: Border {
+                                radius: tema::R_PILL.into(),
+                                width: 1.0,
+                                color: tema::alfa(b, b.a * hover),
+                            },
+                            ..Default::default()
+                        };
+                    }
+                    container::Style {
+                        // Círculo oscuro con el aspa blanca, no rojo: cerrar un
+                        // escritorio no cierra nada —las ventanas se van al de
+                        // al lado— y pintarlo de peligro promete lo que no es.
+                        background: Some(tema::alfa(tema::card(), 0.85 * hover).into()),
+                        border: Border {
+                            radius: tema::R_PILL.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
+                    }
                 })
                 .into()
             } else {
@@ -453,19 +468,38 @@ impl Escritorios {
                 .height(Length::Fixed(MAS))
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
-                .style(|_| container::Style {
-                    background: Some(
-                        Color {
-                            a: 0.85,
-                            ..tema::card()
-                        }
-                        .into(),
-                    ),
-                    border: Border {
-                        radius: tema::R_PILL.into(),
+                .style(|_| {
+                    if tema::cristal() {
+                        return container::Style {
+                            background: Some(
+                                tema::alfa(
+                                    tema::tinta(),
+                                    if tema::es_claro() { 0.08 } else { 0.14 },
+                                )
+                                .into(),
+                            ),
+                            border: Border {
+                                radius: tema::R_PILL.into(),
+                                width: 1.0,
+                                color: tema::cristal_borde(),
+                            },
+                            ..Default::default()
+                        };
+                    }
+                    container::Style {
+                        background: Some(
+                            Color {
+                                a: 0.85,
+                                ..tema::card()
+                            }
+                            .into(),
+                        ),
+                        border: Border {
+                            radius: tema::R_PILL.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
+                    }
                 }),
             )
             .height(Length::Fixed(alto))
@@ -487,26 +521,47 @@ impl Escritorios {
         // La franja va de lado a lado y sin radio: está pegada al borde de
         // arriba, y redondearla dejaría dos triángulos de escritorio en las
         // esquinas que no significan nada.
-        container(linea)
+        let cuerpo = container(linea)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced_core::Padding {
                 top: AIRE_SUPERIOR,
                 ..iced_core::Padding::ZERO
             })
-            .align_y(Vertical::Top)
+            .align_y(Vertical::Top);
+        if tema::cristal() {
+            let filo = container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(|_| container::Style {
+                    background: Some(tema::cristal_borde().into()),
+                    ..Default::default()
+                });
+            iced_widget::stack![
+                cuerpo,
+                column![Space::new().height(Length::Fill), filo]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            ]
             .into()
+        } else {
+            cuerpo.into()
+        }
     }
 
     /// El fondo de la franja. No lo pinta el contenedor de fuera de
     /// [`Self::view`] sino la limpieza del buffer: medido, el repintado pasó
     /// de 31 a 14 ms.
     ///
-    /// 0,80 y no 0,62: sin el cristal que iba debajo, con menos opacidad los
-    /// nombres de los escritorios se mezclan con la barra de herramientas de
-    /// la ventana que pase por detrás.
+    /// 0,80 y no 0,62 en opaco: sin el cristal que iba debajo, con menos opacidad
+    /// los nombres de los escritorios se mezclan con la barra de herramientas de
+    /// la ventana que pase por detrás. En modo cristal el compositor añade el
+    /// desenfoque por detrás y la franja usa [`tema::cristal_superficie`].
     // 0.1.0
     pub fn fondo(&self) -> Color {
+        if tema::cristal() {
+            return tema::cristal_superficie();
+        }
         Color {
             a: 0.80,
             ..tema::bg()
@@ -561,7 +616,9 @@ mod tests {
             Tecla::Consumida
         ));
         assert!(matches!(
-            e.tecla(TeclaPulsada::Pegar("Trabajo,\x07 2026_1234567890123456789012345".into())),
+            e.tecla(TeclaPulsada::Pegar(
+                "Trabajo,\x07 2026_1234567890123456789012345".into()
+            )),
             Tecla::Consumida
         ));
         assert!(matches!(

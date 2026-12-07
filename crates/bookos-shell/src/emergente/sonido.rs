@@ -598,7 +598,7 @@ impl Sonido {
             right: PAD_H,
         })
         .style(|_: &iced_widget::Theme| container::Style {
-            background: Some(tema::superficie_en_tarjeta().into()),
+            background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 ..Default::default()

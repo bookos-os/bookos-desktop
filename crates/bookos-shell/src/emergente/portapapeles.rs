@@ -87,7 +87,11 @@ pub fn miniatura_de_imagen(bytes: &[u8]) -> Option<MiniaturaPortapapeles> {
         return None;
     }
     let escalada = if ancho_original > MINI_MAX_W || alto_original > MINI_MAX_H {
-        img.resize(MINI_MAX_W, MINI_MAX_H, image::imageops::FilterType::Triangle)
+        img.resize(
+            MINI_MAX_W,
+            MINI_MAX_H,
+            image::imageops::FilterType::Triangle,
+        )
     } else {
         img
     };
@@ -97,7 +101,9 @@ pub fn miniatura_de_imagen(bytes: &[u8]) -> Option<MiniaturaPortapapeles> {
     if ancho == 0 || alto == 0 {
         return None;
     }
-    let escala_visual = (ancho as f32 / (INTERIOR - 16.0)).max(alto as f32 / MINI_CAJA_H).max(1.0);
+    let escala_visual = (ancho as f32 / (INTERIOR - 16.0))
+        .max(alto as f32 / MINI_CAJA_H)
+        .max(1.0);
     let radio = (tema::R_BOTON_PEQUENO * escala_visual).min(ancho.min(alto) as f32 / 2.0);
     let mut rgba = rgba_img.as_mut();
     crate::redondear_esquinas(&mut rgba, ancho, alto, radio, crate::Alfa::Recto);
@@ -263,7 +269,7 @@ impl Portapapeles {
 
     pub fn arrastre_en(&self, x: f32, y: f32) -> bool {
         let limite_x = self.limite_arrastre_x();
-        (MARGEN..limite_x).contains(&x) && (CAB_Y..CAB_Y + CAB_H).contains(&y)
+        (0.0..limite_x).contains(&x) && (0.0..BUSCAR_Y).contains(&y)
     }
 
     fn limite_arrastre_x(&self) -> f32 {
@@ -299,11 +305,7 @@ impl Portapapeles {
             }
             let base = match &el.contenido {
                 ContenidoPortapapeles::Texto(tx) => {
-                    format!(
-                        "{} {}",
-                        tx,
-                        el.origen.as_deref().unwrap_or_default()
-                    )
+                    format!("{} {}", tx, el.origen.as_deref().unwrap_or_default())
                 }
                 ContenidoPortapapeles::Imagen { formato, miniatura } => format!(
                     "imagen foto captura image photo picture screenshot {} {}x{} {}",
@@ -453,9 +455,10 @@ impl Portapapeles {
         if let (Some((ax, ay)), Some((px, py)), Ancla::Punto { x, y }) =
             (self.agarre, punto, &mut self.ancla)
         {
+            let antes = (*x, *y);
             *x += px - ax;
             *y += py - ay;
-            return px != ax || py != ay;
+            return (*x, *y) != antes;
         }
         let zona = punto.and_then(|(x, y)| self.zona_en(x, y));
         let (tarjeta, fijar, eliminar, tab, cerrar, vaciar) = match zona {
@@ -796,11 +799,7 @@ impl Portapapeles {
             let activo = self.filtro == *filtro;
             let hover = self.tab_senalada.intensidad(i);
             let (fondo, color, peso) = if activo {
-                (
-                    Some(tema::acento()),
-                    tema::sobre_acento(),
-                    Weight::Semibold,
-                )
+                (Some(tema::acento()), tema::sobre_acento(), Weight::Semibold)
             } else if hover > 0.0 {
                 (
                     Some(tema::mezclar(
@@ -989,11 +988,8 @@ impl Portapapeles {
                 }
                 container(
                     column![
-                        row![
-                            container(bloque).width(Length::Fill),
-                            botones,
-                        ]
-                        .align_y(Vertical::Top),
+                        row![container(bloque).width(Length::Fill), botones,]
+                            .align_y(Vertical::Top),
                         Space::new().height(Length::Fill),
                         meta,
                     ]
@@ -1036,18 +1032,13 @@ impl Portapapeles {
                     },
                     ..Default::default()
                 });
-                container(
-                    column![
-                        caja_img,
-                        Space::new().height(4),
-                        row![
-                            container(meta).width(Length::Fill).padding([0, 4]),
-                            botones,
-                        ]
+                container(column![
+                    caja_img,
+                    Space::new().height(4),
+                    row![container(meta).width(Length::Fill).padding([0, 4]), botones,]
                         .height(BTN_LADO)
                         .align_y(Vertical::Center),
-                    ],
-                )
+                ])
                 .padding(Padding {
                     top: 8.0,
                     right: 6.0,
@@ -1107,8 +1098,13 @@ impl Portapapeles {
         let hover_del = self.eliminar_senalado.intensidad(vis_i);
         let fondo_pin = (hover_pin > 0.0)
             .then(|| tema::mezclar(fondo_tarjeta, tema::tinta(), 0.08 * hover_pin));
-        let fondo_del = (hover_del > 0.0)
-            .then(|| tema::mezclar(fondo_tarjeta, tema::rojo_en(fondo_tarjeta), 0.14 * hover_del));
+        let fondo_del = (hover_del > 0.0).then(|| {
+            tema::mezclar(
+                fondo_tarjeta,
+                tema::rojo_en(fondo_tarjeta),
+                0.14 * hover_del,
+            )
+        });
         let nombre_pin = if fijada { "fijar-anclado" } else { "fijar" };
         let color_pin = if fijada {
             tema::acento_en(fondo_tarjeta)
@@ -1210,10 +1206,7 @@ impl Portapapeles {
 }
 
 fn preview_texto(texto: &str) -> String {
-    texto
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    texto.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn normalizar(texto: &str) -> String {
@@ -1347,7 +1340,10 @@ mod tests {
 
     #[test]
     fn clics_en_botones_tarjeta_y_arrastre() {
-        let items = vec![item_texto(1, "Texto", false), item_imagen(2, 200, 120, false)];
+        let items = vec![
+            item_texto(1, "Texto", false),
+            item_imagen(2, 200, 120, false),
+        ];
         let mut p = Portapapeles::new(100.0, 100.0, items);
 
         // Clic en cerrar.
@@ -1381,6 +1377,13 @@ mod tests {
             Some(Accion::PortapapelesPegar(2))
         );
 
+        // Zona de arrastre: margen superior y cabecera libres, sin pisar Vaciar/Cerrar/buscador.
+        assert!(p.arrastre_en(4.0, 4.0));
+        assert!(p.arrastre_en(MARGEN + 20.0, CAB_Y + 10.0));
+        assert!(!p.arrastre_en(vaciar_x, CAB_Y + 10.0));
+        assert!(!p.arrastre_en(ANCHO - MARGEN - 10.0, CAB_Y + 10.0));
+        assert!(!p.arrastre_en(MARGEN + 20.0, BUSCAR_Y + 4.0));
+
         // Arrastre por título.
         assert_eq!(p.pulsar(MARGEN + 20.0, CAB_Y + 10.0), None);
         assert!(p.agarrado());
@@ -1397,7 +1400,11 @@ mod tests {
         let p = Portapapeles::new(0.0, 0.0, items);
         let nodos = p.accesible();
         assert!(nodos.iter().any(|n| n.id == "portapapeles:buscar"));
-        assert!(nodos.iter().any(|n| n.id == "portapapeles:item:7" && n.seleccionada));
+        assert!(
+            nodos
+                .iter()
+                .any(|n| n.id == "portapapeles:item:7" && n.seleccionada)
+        );
         assert!(nodos.iter().any(|n| n.id == "portapapeles:vaciar"));
         assert!(nodos.iter().any(|n| n.id == "portapapeles:cerrar"));
     }

@@ -1,20 +1,22 @@
-//! Lo que el compositor guarda de cada pantalla que se está compartiendo.
+//! Lo que el compositor guarda de cada pantalla o ventana que se está compartiendo.
 //!
-//! El vídeo sale por [`crate::pw`], que vive en otro hilo. Aquí solo está la
-//! parte que el bucle de frames necesita saber: qué salida va a qué sesión, a
-//! qué ritmo como mucho, y de dónde salen los `Vec` en los que se copia.
+//! El vídeo y el aislamiento de audio salen por [`crate::pw`], que vive en otro
+//! hilo. Aquí solo está la parte que el bucle de frames necesita saber: qué
+//! fuente va a qué sesión, a qué ritmo como mucho, cuándo necesita un nuevo
+//! fotograma y de dónde salen los `Vec` en los que se copia.
 //!
-//! El puntero **siempre** sale en la imagen: `escena()` lo pinta como un
-//! elemento más y no hay forma de componer la salida sin él sin dibujarla dos
-//! veces. Por eso el portal anuncia solo el modo de cursor «incrustado».
+//! El puntero **siempre** sale en la imagen cuando pasa por encima: en pantallas
+//! porque `escena()` lo pinta como un elemento más, y en ventanas individuales
+//! cuando el cursor está sobre su superficie. Por eso el portal anuncia solo el
+//! modo de cursor «incrustado».
 //!
 //! ## El ritmo lo marca el escritorio, no un temporizador
 //!
 //! No hay ningún reloj que pida fotogramas. Se emite en `servir_capturas`, o
-//! sea justo después de que la salida se haya dibujado de verdad, y solo si ha
-//! pasado el periodo del ritmo negociado. Con el escritorio quieto no sale
-//! ninguno y el proceso no despierta, que es la regla de la casa; el consumidor
-//! lo ve como un stream de ritmo variable, que es lo que se le anunció.
+//! sea justo después del ciclo de dibujo, y solo si ha pasado el periodo del
+//! ritmo negociado. En ventanas sueltas solo se compone un fotograma nuevo si la
+//! ventana hizo `commit` o si el cursor entró, salió o se movió sobre ella: con
+//! la app quieta no hay gasto de GPU ni copias a PipeWire.
 //!
 //! ## Los buffers dan la vuelta
 //!
@@ -27,23 +29,38 @@ use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use smithay::desktop::{Space, Window};
 use smithay::output::Output;
-use smithay::utils::{Buffer as BufferCoord, Size};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Buffer as BufferCoord, IsAlive, Logical, Point, Rectangle, Size};
+use smithay::wayland::seat::WaylandFocus;
 
 use crate::pw::{Emisor, Orden};
 
-/// Una pantalla compartida.
+/// Qué se está compartiendo en una sesión de PipeWire.
+#[derive(Clone)]
+pub enum ObjetivoEmision {
+    Pantalla(Output),
+    Ventana { window: Window, output: Output },
+}
+
+/// Una pantalla o ventana compartida.
 pub struct Emision {
     /// El identificador de la sesión del portal. Es el que conoce el hilo.
     pub sesion: u32,
     pub ruta: zbus::zvariant::OwnedObjectPath,
-    pub output: Output,
-    /// El tamaño que se negoció con PipeWire. Si la salida cambia de modo deja
-    /// de cuadrar y la emisión se para: renegociar el formato es otra tanda, y
-    /// mandar píxeles de un tamaño que no es enseña basura.
+    pub app: String,
+    pub app_id: String,
+    pub objetivo: ObjetivoEmision,
+    /// El último tamaño negociado con PipeWire. En pantallas si cambia de modo
+    /// se corta; en ventanas se actualiza al vuelo mediante `Orden::Marco`.
     pub tamano: Size<i32, BufferCoord>,
     pub periodo: Duration,
     pub ultimo: Instant,
+    /// En ventanas individuales: si hubo un commit o cambio de cursor desde la
+    /// última captura.
+    pub sucia: bool,
+    pub ultimo_cursor_rel: Option<Point<i32, Logical>>,
 }
 
 /// Todas las emisiones vivas más el hilo que las sirve.
@@ -122,7 +139,21 @@ impl Emisiones {
         !self.activas.is_empty()
     }
 
-    /// Las emisiones de esta salida a las que ya les toca fotograma.
+    pub fn activas(&self) -> &[Emision] {
+        &self.activas
+    }
+
+    pub fn quitar_con_ruta(&mut self, sesion: u32) -> Option<zbus::zvariant::OwnedObjectPath> {
+        let ruta = self
+            .activas
+            .iter()
+            .find(|e| e.sesion == sesion)
+            .map(|e| e.ruta.clone())?;
+        self.quitar(sesion);
+        Some(ruta)
+    }
+
+    /// Las emisiones de pantalla completa de esta salida a las que ya les toca fotograma.
     // 0.1.0
     pub fn tocan(&mut self, output: &Output, ahora: Instant) -> Vec<usize> {
         self.recoger();
@@ -130,7 +161,7 @@ impl Emisiones {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                e.output == *output
+                matches!(&e.objetivo, ObjetivoEmision::Pantalla(o) if *o == *output)
                     && !self.pendientes.contains(&e.sesion)
                     && emision_lista(ahora, e.ultimo, e.periodo)
             })
@@ -138,12 +169,138 @@ impl Emisiones {
             .collect()
     }
 
-    /// Manda un fotograma ya en BGRx. `indice` sale de [`Self::tocan`].
+    /// Las emisiones de ventana individual a las que toca capturar en esta salida.
     ///
-    /// `invertida` sale de [`crate::captura::hay_que_voltear`], que mira el
-    /// `Transform` de la salida. Antes salía de `TextureMapping::flipped`, que
-    /// es una constante, y por eso quien miraba la pantalla compartida desde una
-    /// sesión de verdad la veía espejada en vertical.
+    /// Si la ventana está mapeada, se atiende en su salida actual (por si cambió de
+    /// monitor). Si está minimizada o en otro escritorio, se atiende en `es_principal`.
+    pub fn tocan_ventanas(
+        &mut self,
+        output: &Output,
+        es_principal: bool,
+        space: &Space<Window>,
+        puntero: Point<f64, Logical>,
+        ahora: Instant,
+    ) -> Vec<usize> {
+        self.recoger();
+        let mut indices = Vec::new();
+        for (i, e) in self.activas.iter_mut().enumerate() {
+            let ObjetivoEmision::Ventana {
+                window,
+                output: salida_win,
+            } = &mut e.objetivo
+            else {
+                continue;
+            };
+            if !window.alive() {
+                continue;
+            }
+            let geo_mapeada = space.element_geometry(window);
+            let pertenece_a_esta_salida = if geo_mapeada.is_some() {
+                let mut salidas = space.outputs_for_element(window);
+                if salidas.iter().any(|o| *o == *output) {
+                    if *salida_win != *output {
+                        *salida_win = output.clone();
+                    }
+                    true
+                } else if salidas.is_empty() {
+                    es_principal
+                } else {
+                    if !salidas.iter().any(|o| *o == *salida_win) {
+                        *salida_win = salidas.remove(0);
+                    }
+                    *salida_win == *output
+                }
+            } else {
+                es_principal
+            };
+            if !pertenece_a_esta_salida
+                || self.pendientes.contains(&e.sesion)
+                || !emision_lista(ahora, e.ultimo, e.periodo)
+            {
+                continue;
+            }
+
+            let cursor_rel = cursor_relativo_a_ventana(geo_mapeada, puntero);
+            if actualizar_sucia_cursor(&mut e.sucia, &mut e.ultimo_cursor_rel, cursor_rel)
+                || e.sucia
+            {
+                indices.push(i);
+            }
+        }
+        indices
+    }
+
+    /// Devuelve un clone de la ventana asociada a `indice`, si es una emisión de ventana.
+    pub fn ventana_en(&self, indice: usize) -> Option<Window> {
+        match &self.activas.get(indice)?.objetivo {
+            ObjetivoEmision::Ventana { window, .. } => Some(window.clone()),
+            ObjetivoEmision::Pantalla(_) => None,
+        }
+    }
+
+    /// Todas las ventanas actualmente compartidas que siguen vivas.
+    pub fn ventanas_activas(&self) -> Vec<Window> {
+        self.activas
+            .iter()
+            .filter_map(|e| match &e.objetivo {
+                ObjetivoEmision::Ventana { window, .. } if window.alive() => Some(window.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Busca si `surface` corresponde a la raíz de una ventana compartida.
+    pub fn ventana_para_superficie(&self, surface: &WlSurface) -> Option<Window> {
+        self.activas.iter().find_map(|e| match &e.objetivo {
+            ObjetivoEmision::Ventana { window, .. }
+                if window.alive() && window.wl_surface().is_some_and(|s| s.as_ref() == surface) =>
+            {
+                Some(window.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// Marca como sucias las emisiones de la ventana con raíz `surface`.
+    pub fn marcar_ventana_sucia(&mut self, surface: &WlSurface) {
+        for e in &mut self.activas {
+            if let ObjetivoEmision::Ventana { window, .. } = &e.objetivo
+                && window.wl_surface().is_some_and(|s| s.as_ref() == surface)
+            {
+                e.sucia = true;
+            }
+        }
+    }
+
+    /// Marca sucias todas las emisiones de ventana (p. ej. tras commit de un popup).
+    pub fn marcar_todas_ventanas_sucias(&mut self) {
+        for e in &mut self.activas {
+            if matches!(e.objetivo, ObjetivoEmision::Ventana { .. }) {
+                e.sucia = true;
+            }
+        }
+    }
+
+    /// Elimina emisiones cuya ventana objetivo haya muerto y devuelve sus rutas de sesión.
+    pub fn purgar_muertas(&mut self) -> Vec<zbus::zvariant::OwnedObjectPath> {
+        let mut cerradas = Vec::new();
+        let mut muertas = Vec::new();
+        for e in &self.activas {
+            if let ObjetivoEmision::Ventana { window, .. } = &e.objetivo
+                && !window.alive()
+            {
+                muertas.push((e.sesion, e.ruta.clone()));
+            }
+        }
+        for (sesion, ruta) in muertas {
+            tracing::info!(sesion, "la ventana compartida se cerró; se detiene la emisión");
+            self.quitar(sesion);
+            cerradas.push(ruta);
+        }
+        cerradas
+    }
+
+    /// Manda un fotograma de pantalla completa ya en BGRx. `indice` sale de [`Self::tocan`].
     // 0.1.0
     pub fn emitir(
         &mut self,
@@ -164,6 +321,39 @@ impl Emisiones {
             return Some(ruta);
         }
 
+        self.enviar_pixeles(indice, pixeles, tamano, invertida, ahora);
+        None
+    }
+
+    /// Manda un fotograma de ventana individual ya compuesto con `Transform::Normal`.
+    /// Si cambió de tamaño, actualiza `emision.tamano` para que [`crate::pw`] renegocie.
+    pub fn emitir_ventana(
+        &mut self,
+        indice: usize,
+        pixeles: &[u8],
+        tamano: Size<i32, BufferCoord>,
+        ahora: Instant,
+    ) {
+        let Some(emision) = self.activas.get_mut(indice) else {
+            return;
+        };
+        emision.tamano = tamano;
+        emision.sucia = false;
+        self.enviar_pixeles(indice, pixeles, tamano, false, ahora);
+    }
+
+    fn enviar_pixeles(
+        &mut self,
+        indice: usize,
+        pixeles: &[u8],
+        tamano: Size<i32, BufferCoord>,
+        invertida: bool,
+        ahora: Instant,
+    ) {
+        let Some(emision) = self.activas.get_mut(indice) else {
+            return;
+        };
+        let sesion = emision.sesion;
         let Some((stride, alto, necesarios)) = marco_necesario(tamano, pixeles.len()) else {
             tracing::warn!(
                 sesion,
@@ -171,9 +361,9 @@ impl Emisiones {
                 pixeles = pixeles.len(),
                 "el readback tiene tamaño inválido o insuficientes píxeles"
             );
-            return None;
+            return;
         };
-        self.activas[indice].ultimo = ahora;
+        emision.ultimo = ahora;
 
         self.recoger();
         let mut datos = self.libres.pop().unwrap_or_default();
@@ -189,9 +379,13 @@ impl Emisiones {
 
         if let Some(emisor) = self.emisor.as_ref() {
             self.pendientes.insert(sesion);
-            emisor.enviar(Orden::Marco { sesion, datos });
+            emisor.enviar(Orden::Marco {
+                sesion,
+                ancho: tamano.w as u32,
+                alto: tamano.h as u32,
+                datos,
+            });
         }
-        None
     }
 
     /// Recupera los `Vec` que el hilo ya ha soltado.
@@ -208,6 +402,38 @@ impl Emisiones {
                 self.libres.push(v);
             }
         }
+    }
+}
+
+fn cursor_relativo_a_ventana(
+    geo: Option<Rectangle<i32, Logical>>,
+    puntero: Point<f64, Logical>,
+) -> Option<Point<i32, Logical>> {
+    let g = geo?;
+    let dentro = puntero.x >= g.loc.x as f64
+        && puntero.y >= g.loc.y as f64
+        && puntero.x < (g.loc.x + g.size.w) as f64
+        && puntero.y < (g.loc.y + g.size.h) as f64;
+    dentro.then(|| {
+        (
+            (puntero.x - g.loc.x as f64).round() as i32,
+            (puntero.y - g.loc.y as f64).round() as i32,
+        )
+            .into()
+    })
+}
+
+fn actualizar_sucia_cursor(
+    sucia: &mut bool,
+    ultimo: &mut Option<Point<i32, Logical>>,
+    nuevo: Option<Point<i32, Logical>>,
+) -> bool {
+    if *ultimo != nuevo {
+        *ultimo = nuevo;
+        *sucia = true;
+        true
+    } else {
+        false
     }
 }
 
@@ -246,10 +472,57 @@ mod tests {
         let ahora = Instant::now();
         let futuro = ahora + Duration::from_secs(5);
         assert!(!emision_lista(ahora, futuro, Duration::from_millis(16)));
-        assert!(emision_lista(
-            futuro,
-            ahora,
-            Duration::from_millis(16)
+        assert!(emision_lista(futuro, ahora, Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn cursor_relativo_marca_sucia_solo_al_entrar_mover_o_salir() {
+        let geo = Some(Rectangle::new((100, 50).into(), (400, 300).into()));
+        let mut sucia = false;
+        let mut ultimo = None;
+
+        // Fuera sigue fuera: no ensucia.
+        assert!(!actualizar_sucia_cursor(
+            &mut sucia,
+            &mut ultimo,
+            cursor_relativo_a_ventana(geo, (10.0, 10.0).into()),
         ));
+        assert!(!sucia);
+
+        // Entra en la ventana: ensucia.
+        assert!(actualizar_sucia_cursor(
+            &mut sucia,
+            &mut ultimo,
+            cursor_relativo_a_ventana(geo, (150.0, 80.0).into()),
+        ));
+        assert!(sucia);
+        assert_eq!(ultimo, Some((50, 30).into()));
+
+        sucia = false;
+        // Mismo punto redondeado: no ensucia.
+        assert!(!actualizar_sucia_cursor(
+            &mut sucia,
+            &mut ultimo,
+            cursor_relativo_a_ventana(geo, (150.2, 80.1).into()),
+        ));
+        assert!(!sucia);
+
+        // Se mueve dentro: ensucia.
+        assert!(actualizar_sucia_cursor(
+            &mut sucia,
+            &mut ultimo,
+            cursor_relativo_a_ventana(geo, (165.0, 90.0).into()),
+        ));
+        assert!(sucia);
+
+        sucia = false;
+        // Sale de la ventana: ensucia una última vez para quitar el cursor.
+        assert!(actualizar_sucia_cursor(
+            &mut sucia,
+            &mut ultimo,
+            cursor_relativo_a_ventana(geo, (50.0, 50.0).into()),
+        ));
+        assert!(sucia);
+        assert_eq!(ultimo, None);
     }
 }

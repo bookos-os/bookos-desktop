@@ -226,9 +226,7 @@ impl Notificaciones {
 
     // añadido en la 0.2.4
     fn app_silenciada(&self, app: &str) -> bool {
-        self.silenciadas
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(app))
+        self.silenciadas.iter().any(|s| s.eq_ignore_ascii_case(app))
     }
 
     /// La tarjeta con el silencio que ya hubiera puesto el shell.
@@ -581,7 +579,10 @@ impl Notificaciones {
         };
         let mut items = Vec::new();
         if self.con_default_de(app).is_some() {
-            items.push((Opcion::Abrir, format!("{} {app}", super::t("Abrir", "Open"))));
+            items.push((
+                Opcion::Abrir,
+                format!("{} {app}", super::t("Abrir", "Open")),
+            ));
         }
         if !app.is_empty() {
             let texto = if self.app_silenciada(app) {
@@ -1384,7 +1385,8 @@ impl Notificaciones {
         ];
         for linea in Self::lineas(notif, abierta) {
             textos = textos.push(
-                container(text(linea).size(12.0).color(tema::texto2())).height(Length::Fixed(LINEA)),
+                container(text(linea).size(12.0).color(tema::texto2()))
+                    .height(Length::Fixed(LINEA)),
             );
         }
         if Self::con_progreso(notif) {
@@ -1434,8 +1436,6 @@ impl Notificaciones {
                     .height(Length::Fixed(ACCIONES)),
             );
         }
-        // Opaco: un relleno translúcido en tiny-skia cuesta ~17× más y la
-        // tarjeta se repinta en cada paso del realce.
         let fondo = tema::mezclar(tema::superficie_en_tarjeta(), tema::elevado(), señalada);
         let cuerpo = container(
             row![
@@ -1449,7 +1449,7 @@ impl Notificaciones {
         .height(Length::Fixed(alto))
         .padding(PAD)
         .style(move |_: &iced_widget::Theme| container::Style {
-            background: Some(fondo.into()),
+            background: Some(tema::material_relleno(fondo)),
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 ..Default::default()
@@ -1468,7 +1468,7 @@ impl Notificaciones {
                     .width(Length::Fixed(ANCHO_TARJETA - sangria * 2.0))
                     .height(Length::Fixed(alto))
                     .style(move |_: &iced_widget::Theme| container::Style {
-                        background: Some(color.into()),
+                        background: Some(tema::material_fondo(color).into()),
                         border: Border {
                             radius: tema::R_TARJETA.into(),
                             ..Default::default()
@@ -1698,7 +1698,10 @@ impl Notificaciones {
         // el título. Con la lista vacía se apaga en vez de desaparecer.
         let borrar = {
             let (fondo, tinta) = if vacia {
-                (tema::superficie_en_tarjeta(), tema::alfa(tema::texto2(), 0.6))
+                (
+                    tema::superficie_en_tarjeta(),
+                    tema::alfa(tema::texto2(), 0.6),
+                )
             } else {
                 (
                     tema::mezclar(
@@ -2346,16 +2349,23 @@ mod tests {
         let mut notif = Notificaciones::new();
         let menu = Menu::Pila("Discord".into());
         let antes = notif.items_menu(&menu);
-        assert!(antes.iter().any(|(op, t)| *op == Opcion::Silenciar && t.contains("Discord")));
-        assert!(antes.iter().any(|(_, t)| t.starts_with("Silenciar") || t.starts_with("Mute")));
+        assert!(
+            antes
+                .iter()
+                .any(|(op, t)| *op == Opcion::Silenciar && t.contains("Discord"))
+        );
+        assert!(
+            antes
+                .iter()
+                .any(|(_, t)| t.starts_with("Silenciar") || t.starts_with("Mute"))
+        );
 
         notif.poner_silenciadas(vec!["discord".into()]);
         assert!(notif.app_silenciada("Discord"));
         let despues = notif.items_menu(&menu);
         assert!(
-            despues
-                .iter()
-                .any(|(op, t)| *op == Opcion::Silenciar && (t.contains("Activar") || t.contains("Unmute")))
+            despues.iter().any(|(op, t)| *op == Opcion::Silenciar
+                && (t.contains("Activar") || t.contains("Unmute")))
         );
     }
 
@@ -2374,9 +2384,15 @@ mod tests {
         notif.todos.push("Discord".into());
         notif.menu = Some(Menu::Aviso(7));
 
-        assert!(matches!(notif.tecla(crate::TeclaPulsada::Escape), Tecla::Consumida));
+        assert!(matches!(
+            notif.tecla(crate::TeclaPulsada::Escape),
+            Tecla::Consumida
+        ));
         assert!(notif.menu.is_none());
-        assert!(matches!(notif.tecla(crate::TeclaPulsada::Escape), Tecla::Cerrar));
+        assert!(matches!(
+            notif.tecla(crate::TeclaPulsada::Escape),
+            Tecla::Cerrar
+        ));
 
         notif.actualizar(Vec::new());
         assert!(notif.todos.is_empty());

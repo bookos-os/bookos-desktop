@@ -29,7 +29,7 @@
 use std::io::Write;
 use std::os::fd::OwnedFd;
 
-use smithay::utils::{Logical, Rectangle};
+use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
@@ -304,6 +304,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         }
         self.revisar_barras();
         crate::escritorios::purgar(self);
+        crate::portal::purgar_emisiones_muertas(self);
         crate::keybinds::refocalizar(self);
         crate::handlers::sincronizar_inhibicion(self, era_inhibido);
         self.needs_redraw = true;
@@ -328,6 +329,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         }
         self.revisar_barras();
         crate::escritorios::purgar(self);
+        crate::portal::purgar_emisiones_muertas(self);
         crate::keybinds::refocalizar(self);
         self.needs_redraw = true;
         self.actualizar_dock();
@@ -356,20 +358,42 @@ impl smithay::xwayland::XwmHandler for BookosComp {
                 || (crate::multitarea::agrupada(self, elemento)
                     && crate::multitarea::raiz(self, elemento) == *elemento))
         {
-            let geo = window.geometry();
-            let _ = window.configure(geo);
+            let rect = if crate::ventanas::completa(elemento) {
+                self.pantalla()
+            } else if let Some(zona) = crate::ventanas::zona_de(elemento) {
+                zona.rect(crate::decoracion::area_util(self, elemento))
+            } else {
+                self.space
+                    .element_geometry(elemento)
+                    .unwrap_or_else(|| window.geometry())
+            };
+            let _ = window.configure(rect);
             return;
         }
         let anterior = window.geometry();
-        let destino = Rectangle::new(
-            (x.unwrap_or(anterior.loc.x), y.unwrap_or(anterior.loc.y)).into(),
-            (
-                w.map(|v| v as i32).unwrap_or(anterior.size.w).max(1),
-                h.map(|v| v as i32).unwrap_or(anterior.size.h).max(1),
-            )
-                .into(),
-        );
-        let _ = window.configure(destino);
+        let base_loc = elemento
+            .as_ref()
+            .filter(|e| crate::ventanas::colocada(e))
+            .and_then(|e| self.space.element_location(e))
+            .unwrap_or(anterior.loc);
+        let tam: Size<i32, Logical> = (
+            w.map(|v| v as i32).unwrap_or(anterior.size.w).max(1),
+            h.map(|v| v as i32).unwrap_or(anterior.size.h).max(1),
+        )
+            .into();
+        let loc = if let Some(el) = &elemento
+            && crate::ventanas::colocada(el)
+            && crate::ventanas::recien_nacida(el)
+            && ((x == Some(0) && y == Some(0))
+                || (x.is_none() && y.is_none() && tam != anterior.size))
+        {
+            // Electron/Chromium al arrancar suele pedir `(0, 0)` con el nuevo tamaño:
+            // mantenemos centrada la ventana recién nacida en lugar de llevarla arriba a la izquierda.
+            crate::ventanas::centrar_en(tam, crate::decoracion::area_util(self, el))
+        } else {
+            (x.unwrap_or(base_loc.x), y.unwrap_or(base_loc.y)).into()
+        };
+        let _ = window.configure(Rectangle::new(loc, tam));
     }
 
     /// El cliente ya se movió o cambió de tamaño. Para las override-redirect
@@ -387,18 +411,32 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         let Some(elemento) = self.window_de_x11(&window) else {
             return;
         };
+        if !crate::ventanas::colocada(&elemento) {
+            self.colocar_si_es_nueva(&elemento);
+            self.needs_redraw = true;
+            return;
+        }
         let nuevo_tamano = crate::ventanas::tamano_nuevo(&elemento);
+        if crate::ventanas::maximizada(&elemento) || crate::ventanas::completa(&elemento) {
+            self.alinear_maximizada(&elemento);
+            if nuevo_tamano {
+                self.revisar_barras();
+            }
+            self.needs_redraw = true;
+            return;
+        }
         if self.space.element_location(&elemento) != Some(geometry.loc) {
             // Confirmar la posición no cambia el orden de las ventanas: un
             // ConfigureNotify atrasado no puede tapar un diálogo ya enfocado.
             let pila: Vec<_> = self.space.elements().cloned().collect();
-            self.space.map_element(elemento, geometry.loc, false);
+            self.space.map_element(elemento.clone(), geometry.loc, false);
             for w in pila {
                 self.space.raise_element(&w, false);
             }
         }
         // Un cliente X11 confirma aquí su tamaño nuevo: ver `tamano_nuevo`.
         if nuevo_tamano {
+            self.recolocar_si_creció(&elemento);
             self.revisar_barras();
         }
         self.needs_redraw = true;
@@ -406,9 +444,19 @@ impl smithay::xwayland::XwmHandler for BookosComp {
 
     // 0.1.0
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(elemento) = self.window_de_x11(&window)
-            && !crate::ventanas::maximizada(&elemento)
-        {
+        let Some(elemento) = self.window_de_x11(&window) else {
+            return;
+        };
+        if !crate::ventanas::colocada(&elemento) {
+            self.preparar_maximizada_antes_de_mapear(&elemento);
+            return;
+        }
+        if crate::ventanas::maximizada(&elemento) {
+            let area = crate::decoracion::area_util(self, &elemento);
+            let _ = window.set_maximized(true);
+            let _ = window.configure(area);
+            self.alinear_maximizada(&elemento);
+        } else {
             self.alternar_maximizada(&elemento);
         }
     }

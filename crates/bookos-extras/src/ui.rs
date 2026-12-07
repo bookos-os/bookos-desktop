@@ -576,14 +576,20 @@ impl UiState {
 
     /// Calcula ancho y alto adaptados al contenido (HIG §16: el diseño sirve al contenido).
     fn medidas_cortina(&self) -> (u32, u32) {
-        let w = alinear_logico(
+        let w = alinear_en_rango(
             (self.pantalla_ancho as i32 - 48).clamp(360, 680) as u32,
+            360,
+            680,
             self.escala,
-        )
-        .clamp(360, 680);
+        );
         let max_h = ((self.pantalla_alto as f32 * 0.78) as u32).clamp(320, 700);
         if self.notificaciones.is_empty() {
-            let h = alinear_logico((276 + ALTO_PIE as u32).min(max_h), self.escala).clamp(240, max_h);
+            let h = alinear_en_rango(
+                (276 + ALTO_PIE as u32).min(max_h),
+                240,
+                max_h,
+                self.escala,
+            );
             return (w, h);
         }
         let mut h = LISTA_Y + MARGEN_FONDO_LISTA;
@@ -593,7 +599,7 @@ impl UiState {
             }
             h += alto_tarjeta(n, self.expandidas.contains(&n.id), es_espanol());
         }
-        let h = alinear_logico((h as u32).clamp(300, max_h), self.escala).clamp(300, max_h);
+        let h = alinear_en_rango((h as u32).clamp(300, max_h), 300, max_h, self.escala);
         (w, h)
     }
 
@@ -1620,6 +1626,21 @@ fn alinear_logico(v: u32, escala: f64) -> u32 {
     redondeado.max(paso)
 }
 
+fn alinear_en_rango(v: u32, min: u32, max: u32, escala: f64) -> u32 {
+    let paso = paso_logico(escala);
+    if paso <= 1 {
+        return v.clamp(min, max).max(1);
+    }
+    let min_a = min.div_ceil(paso) * paso;
+    let max_a = (max / paso) * paso;
+    if min_a <= max_a {
+        let redondeado = ((v + paso / 2) / paso) * paso;
+        redondeado.clamp(min_a, max_a)
+    } else {
+        alinear_logico(v.clamp(min, max), escala)
+    }
+}
+
 fn tamano_buffer(ancho: u32, alto: u32, escala: f64, con_viewport: bool) -> (u32, u32, i32, f32, f32) {
     if con_viewport {
         let buf_w = (f64::from(ancho) * escala).round().max(1.0) as u32;
@@ -1832,9 +1853,26 @@ fn dibujar_imagen_notif(
         return false;
     };
     fill_rounded_rect(pixmap, tx, clip_mask, x, y, w, h, radius, bg);
-    let sx = w / img.ancho as f32;
-    let sy = h / img.alto as f32;
-    let img_tx = tx.pre_translate(x, y).pre_scale(sx, sy);
+    let s = (w / img.ancho as f32).max(h / img.alto as f32);
+    let dx = x + (w - img.ancho as f32 * s) * 0.5;
+    let dy = y + (h - img.alto as f32 * s) * 0.5;
+    let img_tx = tx.pre_translate(dx, dy).pre_scale(s, s);
+    let round_mask = (|| {
+        let mut rm = Mask::new(pixmap.width(), pixmap.height())?;
+        let path = rounded_rect_path(x, y, w, h, radius)?;
+        rm.fill_path(&path, FillRule::Winding, true, tx);
+        if let Some(cm) = clip_mask {
+            let dst = rm.data_mut();
+            let src_mask = cm.data();
+            if dst.len() == src_mask.len() {
+                for (a, &b) in dst.iter_mut().zip(src_mask.iter()) {
+                    *a = ((*a as u16 * b as u16 + 127) / 255) as u8;
+                }
+            }
+        }
+        Some(rm)
+    })();
+    let effective_mask = round_mask.as_ref().or(clip_mask);
     pixmap.draw_pixmap(
         0,
         0,
@@ -1844,7 +1882,7 @@ fn dibujar_imagen_notif(
             ..Default::default()
         },
         img_tx,
-        clip_mask,
+        effective_mask,
     );
     true
 }
@@ -2188,21 +2226,28 @@ fn draw_text(
         if c.a() == 0 || w == 0 || h == 0 {
             return;
         }
-        let px = ox + gx;
-        let py = oy + gy;
-        if px < 0 || py < min_py || px >= pw || py >= max_py {
-            return;
-        }
         let sa = c.a() as u32;
         let inv = 255 - sa;
-        let idx = ((py * pw + px) * 4) as usize;
         let sr = (c.r() as u32 * sa + 127) / 255;
         let sg = (c.g() as u32 * sa + 127) / 255;
         let sb = (c.b() as u32 * sa + 127) / 255;
-        data[idx] = (sr + (data[idx] as u32 * inv + 127) / 255).min(255) as u8;
-        data[idx + 1] = (sg + (data[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
-        data[idx + 2] = (sb + (data[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
-        data[idx + 3] = (sa + (data[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
+        for dy in 0..h as i32 {
+            let py = oy + gy + dy;
+            if py < min_py || py >= max_py {
+                continue;
+            }
+            for dx in 0..w as i32 {
+                let px = ox + gx + dx;
+                if px < 0 || px >= pw {
+                    continue;
+                }
+                let idx = ((py * pw + px) * 4) as usize;
+                data[idx] = (sr + (data[idx] as u32 * inv + 127) / 255).min(255) as u8;
+                data[idx + 1] = (sg + (data[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                data[idx + 2] = (sb + (data[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                data[idx + 3] = (sa + (data[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
     });
 }
 
@@ -2652,6 +2697,20 @@ mod tests {
             let phys_h = (f64::from(alto) * 1.75 + loc).round() - loc;
             assert_eq!(phys_h as u32, buf_h);
         }
+    }
+
+    #[test]
+    fn alinear_en_rango_mantiene_pixel_entero_con_topes_no_alineados() {
+        let h = alinear_en_rango(599, 300, 599, 1.75);
+        assert!(h <= 599 && h >= 300);
+        let ph = f64::from(h) * 1.75;
+        assert!((ph - ph.round()).abs() < 1e-4, "h={h}, ph={ph}");
+
+        let escala_tercios = 4.0 / 3.0;
+        let w = alinear_en_rango(680, 360, 680, escala_tercios);
+        assert!(w <= 680 && w >= 360);
+        let pw = f64::from(w) * escala_tercios;
+        assert!((pw - pw.round()).abs() < 1e-4, "w={w}, pw={pw}");
     }
 
     #[test]

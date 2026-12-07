@@ -442,9 +442,7 @@ impl Dialogo {
                     for d in datos {
                         let h = alto_dato(d);
                         if let Dato::Interruptor {
-                            titulo,
-                            encendido,
-                            ..
+                            titulo, encendido, ..
                         } = d
                         {
                             out.push(FilaAccesible {
@@ -1087,11 +1085,11 @@ impl Dialogo {
             .width(self.ancho)
             .height(self.alto)
             .style(|_| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: tema::borde(),
+                    color: tema::material_borde(tema::borde()),
                 },
                 ..Default::default()
             });
@@ -1271,7 +1269,10 @@ mod tests {
             None,
             "Cancelar".into(),
         );
-        assert!(matches!(vacio.tecla(TeclaPulsada::Arriba), Tecla::Consumida));
+        assert!(matches!(
+            vacio.tecla(TeclaPulsada::Arriba),
+            Tecla::Consumida
+        ));
         assert!(matches!(vacio.tecla(TeclaPulsada::Intro), Tecla::Consumida));
     }
 }

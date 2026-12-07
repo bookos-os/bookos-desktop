@@ -1859,15 +1859,15 @@ impl Launchpad {
 
     /// Desplazamiento del touchpad o de la rueda, en píxeles lógicos.
     ///
-    /// Devuelve `true` si ha cambiado de página. **Una página por gesto**: tras
-    /// el salto se traga todo hasta que pasan 180 ms sin eventos, que es
-    /// levantar los dedos. Antes la espera contaba desde el salto, y un gesto
-    /// largo —dura más de 180 ms— pasaba dos o tres páginas. libinput no tiene
-    /// inercia (esa la simulan los clientes), así que mientras llegan eventos
-    /// seguidos es el mismo gesto. Con la rueda cada muesca va separada y pasa
-    /// su página, como antes.
-    // 0.1.0
-    pub fn desplazar(&mut self, dx: f32, dy: f32) -> bool {
+    /// Con dedos, una pausa larga puede ser parte del mismo gesto. Solo el
+    /// evento de fin permite volver a pasar de página. Los dispositivos sin
+    /// ese evento siguen usando el intervalo de 180 ms.
+    pub fn desplazar_con_origen(&mut self, dx: f32, dy: f32, dedos: bool) -> bool {
+        if dedos && dx == 0.0 && dy == 0.0 {
+            self.gesto_gastado = None;
+            self.acumulado = 0.0;
+            return false;
+        }
         if self.paleta_abierta || self.renombrando.is_some() || self.paginas() <= 1 {
             return false;
         }
@@ -1880,7 +1880,7 @@ impl Launchpad {
         let delta = if dx.abs() >= dy.abs() { dx } else { dy };
         let ahora = std::time::Instant::now();
         if let Some(anterior) = self.gesto_gastado {
-            if anterior.elapsed() < ESPERA {
+            if dedos || anterior.elapsed() < ESPERA {
                 self.gesto_gastado = Some(ahora);
                 self.acumulado = 0.0;
                 return false;
@@ -2041,7 +2041,11 @@ impl Launchpad {
         if destino < 0 || destino >= self.paginas() as isize {
             return Tecla::Consumida;
         }
-        let hacia_f = if destino > self.pagina as isize { 1.0 } else { -1.0 };
+        let hacia_f = if destino > self.pagina as isize {
+            1.0
+        } else {
+            -1.0
+        };
         self.pagina = destino as usize;
         self.animar(Transicion::Pagina(hacia_f));
         if self.seleccion.is_some() {
@@ -2064,7 +2068,11 @@ impl Launchpad {
         // al revés.
         let nueva_pagina = nuevo / self.por_pagina();
         if nueva_pagina != self.pagina {
-            let hacia = if nueva_pagina > self.pagina { 1.0 } else { -1.0 };
+            let hacia = if nueva_pagina > self.pagina {
+                1.0
+            } else {
+                -1.0
+            };
             self.pagina = nueva_pagina;
             self.animar(Transicion::Pagina(hacia));
         }
@@ -2365,11 +2373,11 @@ impl Launchpad {
             .height(Length::Fixed(panel.height))
             .padding(PANEL_PAD)
             .style(move |_theme| container::Style {
-                background: Some(fondo.into()),
+                background: Some(tema::material_fondo(fondo).into()),
                 border: Border {
                     radius: tema::R_DIALOGO.into(),
                     width: 1.0,
-                    color: borde,
+                    color: tema::material_borde(borde),
                 },
                 // La sombra de modal de §2.5. Es la única que se dibuja en todo
                 // el launchpad: en oscuro las tarjetas no llevan, pero esto no
@@ -2553,11 +2561,11 @@ impl Launchpad {
             .height(Length::Fixed(rect.height))
             .padding(PALETA_PAD)
             .style(|_theme| container::Style {
-                background: Some(tema::card().into()),
+                background: Some(tema::material_fondo(tema::card()).into()),
                 border: Border {
                     radius: tema::R_POPOVER.into(),
                     width: 1.0,
-                    color: tema::alfa(tema::tinta(), 0.09),
+                    color: tema::material_borde(tema::alfa(tema::tinta(), 0.09)),
                 },
                 shadow: tema::sombra_popover(),
                 ..Default::default()
@@ -3363,11 +3371,11 @@ mod tests {
         assert_eq!(l.paginas(), 2);
 
         // Por debajo del umbral no pasa nada, pero se acumula.
-        assert!(!l.desplazar(8.0, 0.0));
-        assert!(!l.desplazar(8.0, 0.0));
+        assert!(!l.desplazar_con_origen(8.0, 0.0, false));
+        assert!(!l.desplazar_con_origen(8.0, 0.0, false));
         assert_eq!(l.pagina, 0);
         // Al superar los 20 px acumulados, cambia.
-        assert!(l.desplazar(8.0, 0.0));
+        assert!(l.desplazar_con_origen(8.0, 0.0, false));
         assert_eq!(l.pagina, 1);
         assert!(
             !l.animando(),
@@ -3376,28 +3384,45 @@ mod tests {
 
         // Y justo después no encadena otro salto: un gesto de touchpad manda
         // decenas de eventos y sin la espera se recorrerían cinco páginas.
-        assert!(!l.desplazar(40.0, 0.0));
+        assert!(!l.desplazar_con_origen(40.0, 0.0, false));
         assert_eq!(l.pagina, 1);
 
         // Un gesto largo sigue siendo uno: cada evento alarga la espera, y
         // aunque el salto quede lejos, 100 ms desde el último evento no bastan.
         let hace = |ms| Some(std::time::Instant::now() - std::time::Duration::from_millis(ms));
         l.gesto_gastado = hace(100);
-        assert!(!l.desplazar(-40.0, 0.0));
+        assert!(!l.desplazar_con_origen(-40.0, 0.0, false));
         assert_eq!(l.pagina, 1);
 
         // Tras levantar los dedos, el gesto siguiente pasa su página.
         l.gesto_gastado = hace(200);
-        assert!(l.desplazar(-40.0, 0.0));
+        assert!(l.desplazar_con_origen(-40.0, 0.0, false));
         assert_eq!(l.pagina, 0);
+    }
+
+    #[test]
+    fn una_pausa_con_los_dedos_apoyados_no_salta_a_la_tercera_pagina() {
+        let nombres: Vec<String> = (0..90).map(|i| format!("App{i:02}")).collect();
+        let refs: Vec<&str> = nombres.iter().map(String::as_str).collect();
+        let mut l = con_apps(&refs);
+
+        assert!(l.desplazar_con_origen(40.0, 0.0, true));
+        assert_eq!(l.pagina(), 1);
+        l.gesto_gastado = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!l.desplazar_con_origen(40.0, 0.0, true));
+        assert_eq!(l.pagina(), 1);
+
+        assert!(!l.desplazar_con_origen(0.0, 0.0, true));
+        assert!(l.desplazar_con_origen(40.0, 0.0, true));
+        assert_eq!(l.pagina(), 2);
     }
 
     #[test]
     fn el_gesto_no_se_sale_por_los_extremos() {
         let mut l = con_apps(&["A", "B"]);
         // Una sola página: no hay a dónde ir ni hacia adelante ni hacia atrás.
-        assert!(!l.desplazar(100.0, 0.0));
-        assert!(!l.desplazar(-100.0, 0.0));
+        assert!(!l.desplazar_con_origen(100.0, 0.0, false));
+        assert!(!l.desplazar_con_origen(-100.0, 0.0, false));
         assert_eq!(l.pagina, 0);
     }
 
@@ -3423,7 +3448,7 @@ mod tests {
         let mut l = con_apps(&refs);
         let tam_inicial = l.size();
 
-        assert!(l.desplazar(40.0, 0.0));
+        assert!(l.desplazar_con_origen(40.0, 0.0, false));
         assert_eq!(l.tomar_transicion(), Some(Transicion::Pagina(1.0)));
         assert_eq!(l.size(), tam_inicial);
 
@@ -3448,12 +3473,12 @@ mod tests {
         assert!(l.paginas() >= 2);
 
         l.paleta_abierta = true;
-        assert!(!l.desplazar(40.0, 0.0));
+        assert!(!l.desplazar_con_origen(40.0, 0.0, false));
         assert_eq!(l.pagina, 0);
         l.paleta_abierta = false;
 
         l.renombrando = Some("Carpeta".into());
-        assert!(!l.desplazar(40.0, 0.0));
+        assert!(!l.desplazar_con_origen(40.0, 0.0, false));
         assert_eq!(l.pagina, 0);
         l.renombrando = None;
 

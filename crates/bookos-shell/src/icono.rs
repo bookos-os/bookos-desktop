@@ -28,7 +28,9 @@ pub fn desde_rgba(ancho: u32, alto: u32, rgba: Vec<u8>) -> Option<Icono> {
     if ancho == 0 || alto == 0 {
         return None;
     }
-    let esperado = (ancho as usize).checked_mul(alto as usize)?.checked_mul(4)?;
+    let esperado = (ancho as usize)
+        .checked_mul(alto as usize)?
+        .checked_mul(4)?;
     if rgba.len() != esperado {
         return None;
     }
@@ -183,10 +185,22 @@ const PROPIOS: &[(&str, &[u8])] = &[
     // lo mismo que las teclas de arriba: ⌘ ⌃ ⌥ ⌦ no están en la fuente del
     // shell y salían de otra, de otro tamaño.
     // añadido en la 0.2.0
-    ("tecla-cmd", include_bytes!("../assets/iconos/tecla-cmd.svg")),
-    ("tecla-ctrl", include_bytes!("../assets/iconos/tecla-ctrl.svg")),
-    ("tecla-alt", include_bytes!("../assets/iconos/tecla-alt.svg")),
-    ("tecla-supr", include_bytes!("../assets/iconos/tecla-supr.svg")),
+    (
+        "tecla-cmd",
+        include_bytes!("../assets/iconos/tecla-cmd.svg"),
+    ),
+    (
+        "tecla-ctrl",
+        include_bytes!("../assets/iconos/tecla-ctrl.svg"),
+    ),
+    (
+        "tecla-alt",
+        include_bytes!("../assets/iconos/tecla-alt.svg"),
+    ),
+    (
+        "tecla-supr",
+        include_bytes!("../assets/iconos/tecla-supr.svg"),
+    ),
     (
         "chevron-abajo",
         include_bytes!("../assets/iconos/chevron-abajo.svg"),
@@ -256,7 +270,10 @@ const PROPIOS: &[(&str, &[u8])] = &[
     ("touchpad", include_bytes!("../assets/iconos/touchpad.svg")),
     ("camara", include_bytes!("../assets/iconos/camara.svg")),
     // La barra de capturas. Antes eran caracteres sin fuente en la ISO.
-    ("seleccion", include_bytes!("../assets/iconos/seleccion.svg")),
+    (
+        "seleccion",
+        include_bytes!("../assets/iconos/seleccion.svg"),
+    ),
     ("copiar", include_bytes!("../assets/iconos/copiar.svg")),
     ("guardar", include_bytes!("../assets/iconos/guardar.svg")),
     ("cursor", include_bytes!("../assets/iconos/cursor.svg")),
@@ -308,13 +325,19 @@ const PROPIOS: &[(&str, &[u8])] = &[
         "informacion",
         include_bytes!("../assets/iconos/informacion.svg"),
     ),
-    ("comprimir", include_bytes!("../assets/iconos/comprimir.svg")),
+    (
+        "comprimir",
+        include_bytes!("../assets/iconos/comprimir.svg"),
+    ),
     ("enlace", include_bytes!("../assets/iconos/enlace.svg")),
     ("pegar", include_bytes!("../assets/iconos/pegar.svg")),
     ("ordenar", include_bytes!("../assets/iconos/ordenar.svg")),
     ("rejilla", include_bytes!("../assets/iconos/rejilla.svg")),
     ("ventana", include_bytes!("../assets/iconos/ventana.svg")),
-    ("documento", include_bytes!("../assets/iconos/documento.svg")),
+    (
+        "documento",
+        include_bytes!("../assets/iconos/documento.svg"),
+    ),
     ("carpeta", include_bytes!("../assets/iconos/carpeta.svg")),
     ("mas", include_bytes!("../assets/iconos/mas.svg")),
     (
@@ -433,6 +456,136 @@ const PROPIOS: &[(&str, &[u8])] = &[
     (
         "chevron-izquierda",
         include_bytes!("../assets/iconos/chevron-izquierda.svg"),
+    ),
+    // 0.2.4 -- capas de los iconos del panel (estilo de la batería); cada widget
+    // anima la opacidad de cada capa por separado. Ver `widget::Capas`.
+    (
+        "panel/altavoz",
+        include_bytes!("../assets/iconos/panel/altavoz.svg"),
+    ),
+    (
+        "panel/bluetooth",
+        include_bytes!("../assets/iconos/panel/bluetooth.svg"),
+    ),
+    (
+        "panel/bluetooth-enlace",
+        include_bytes!("../assets/iconos/panel/bluetooth-enlace.svg"),
+    ),
+    (
+        "panel/cable",
+        include_bytes!("../assets/iconos/panel/cable.svg"),
+    ),
+    (
+        "panel/campana",
+        include_bytes!("../assets/iconos/panel/campana.svg"),
+    ),
+    (
+        "panel/control",
+        include_bytes!("../assets/iconos/panel/control.svg"),
+    ),
+    (
+        "panel/onda-1",
+        include_bytes!("../assets/iconos/panel/onda-1.svg"),
+    ),
+    (
+        "panel/onda-2",
+        include_bytes!("../assets/iconos/panel/onda-2.svg"),
+    ),
+    (
+        "panel/onda-3",
+        include_bytes!("../assets/iconos/panel/onda-3.svg"),
+    ),
+    (
+        "panel/rayos",
+        include_bytes!("../assets/iconos/panel/rayos.svg"),
+    ),
+    (
+        "panel/silencio",
+        include_bytes!("../assets/iconos/panel/silencio.svg"),
+    ),
+    (
+        "panel/sol",
+        include_bytes!("../assets/iconos/panel/sol.svg"),
+    ),
+    (
+        "panel/sol-auto",
+        include_bytes!("../assets/iconos/panel/sol-auto.svg"),
+    ),
+    (
+        "panel/tachado",
+        include_bytes!("../assets/iconos/panel/tachado.svg"),
+    ),
+    (
+        "panel/usuario",
+        include_bytes!("../assets/iconos/panel/usuario.svg"),
+    ),
+    (
+        "panel/wifi-arco-1",
+        include_bytes!("../assets/iconos/panel/wifi-arco-1.svg"),
+    ),
+    (
+        "panel/wifi-arco-2",
+        include_bytes!("../assets/iconos/panel/wifi-arco-2.svg"),
+    ),
+    (
+        "panel/wifi-arco-3",
+        include_bytes!("../assets/iconos/panel/wifi-arco-3.svg"),
+    ),
+    (
+        "panel/chip-patas",
+        include_bytes!("../assets/iconos/panel/chip-patas.svg"),
+    ),
+    (
+        "panel/chip",
+        include_bytes!("../assets/iconos/panel/chip.svg"),
+    ),
+    (
+        "panel/chip-1",
+        include_bytes!("../assets/iconos/panel/chip-1.svg"),
+    ),
+    (
+        "panel/chip-2",
+        include_bytes!("../assets/iconos/panel/chip-2.svg"),
+    ),
+    (
+        "panel/chip-3",
+        include_bytes!("../assets/iconos/panel/chip-3.svg"),
+    ),
+    (
+        "panel/chip-4",
+        include_bytes!("../assets/iconos/panel/chip-4.svg"),
+    ),
+    (
+        "panel/rayo",
+        include_bytes!("../assets/iconos/panel/rayo.svg"),
+    ),
+    (
+        "panel/rayo-1",
+        include_bytes!("../assets/iconos/panel/rayo-1.svg"),
+    ),
+    (
+        "panel/rayo-2",
+        include_bytes!("../assets/iconos/panel/rayo-2.svg"),
+    ),
+    (
+        "panel/rayo-3",
+        include_bytes!("../assets/iconos/panel/rayo-3.svg"),
+    ),
+    (
+        "panel/rayo-4",
+        include_bytes!("../assets/iconos/panel/rayo-4.svg"),
+    ),
+    (
+        "panel/flecha-baja",
+        include_bytes!("../assets/iconos/panel/flecha-baja.svg"),
+    ),
+    (
+        "panel/flecha-sube",
+        include_bytes!("../assets/iconos/panel/flecha-sube.svg"),
+    ),
+    (
+        "panel/wifi-punto",
+        include_bytes!("../assets/iconos/panel/wifi-punto.svg"),
     ),
 ];
 

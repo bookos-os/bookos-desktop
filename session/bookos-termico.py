@@ -3,10 +3,11 @@
 
 Cuando el usuario está en modo `balanced`, observa temperatura de CPU y carga
 media. En reposo o baja carga prolongada sostiene `power-saver` mediante
-`HoldProfile` de `power-profiles-daemon` (y en corriente alterna selecciona el
-perfil hardware `quiet` de `samsung-galaxybook` junto con `balance_power` si está
-disponible), de modo que el ventilador permanezca apagado o silencioso sin
-reducir las prestaciones ni la refrigeración bajo carga real.
+`HoldProfile` de `power-profiles-daemon` (manteniendo el perfil hardware
+`low-power` de `samsung-galaxybook`, que es el modo silencioso del EC, junto con
+`balance_power` en corriente alterna o `power` en batería), de modo que el
+ventilador permanezca apagado o silencioso sin reducir las prestaciones ni la
+refrigeración bajo carga real.
 """
 
 from __future__ import annotations
@@ -120,9 +121,10 @@ class ControlTermico:
 
     @staticmethod
     def _objetivo_hw(ac: bool, choices: tuple[str, ...]) -> tuple[str, str]:
-        if ac and "quiet" in choices:
-            return ("quiet", "balance_power")
-        return ("low-power", "power")
+        perfil_hw = "low-power" if "low-power" in choices or not choices else "quiet"
+        if ac:
+            return (perfil_hw, "balance_power")
+        return (perfil_hw, "power")
 
     def _reset_salidas(self) -> None:
         self.desde_calor = None
@@ -389,6 +391,10 @@ class SysfsHardware:
             pass
 
 
+def _log(msg: str) -> None:
+    print(f"[bookos-termico] {msg}", flush=True)
+
+
 class ServicioTermico:
     """Conecta `ControlTermico` con systemd-logind y power-profiles-daemon."""
 
@@ -406,6 +412,9 @@ class ServicioTermico:
 
     def iniciar(self) -> None:
         self.hw.escribir_estado("normal")
+        _log(
+            f"iniciado (zona={self.hw._zona_temp}, choices={self.hw.leer_choices()})"
+        )
 
         node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECCION_XML)
         self._reg_id = self.bus.register_object(
@@ -565,6 +574,7 @@ class ServicioTermico:
             ahora = GLib.get_monotonic_time() / 1_000_000.0
             self.control.al_soltar_externo(ahora)
             self.hw.escribir_estado("normal")
+            _log(f"ProfileReleased externo (cookie={cookie_soltada})")
 
     def _on_prepare_for_sleep(
         self,
@@ -578,6 +588,7 @@ class ServicioTermico:
     ) -> None:
         durmiendo = bool(parameters.unpack()[0])
         ahora = GLib.get_monotonic_time() / 1_000_000.0
+        _log(f"PrepareForSleep durmiendo={durmiendo}")
         if self.control.al_sueno(durmiendo, ahora):
             self._liberar_hold()
 
@@ -605,13 +616,23 @@ class ServicioTermico:
             self.hw.escribir_estado("balanced-quiet")
             if self._tomar_hold():
                 self._aplicar_perfil_silencioso(accion.perfil_hw, accion.epp)
+                _log(
+                    f"ActivarSilencio hw={accion.perfil_hw} epp={accion.epp} "
+                    f"(temp={lectura.temp_c:.1f}C cpu={lectura.cpu_pct:.1f}% ac={lectura.ac})"
+                )
             else:
                 self.control.al_soltar_externo(ahora)
                 self.hw.escribir_estado("normal")
+                _log("ActivarSilencio fallido al pedir HoldProfile")
         elif isinstance(accion, AjustarSilencio):
             self._aplicar_perfil_silencioso(accion.perfil_hw, accion.epp)
+            _log(f"AjustarSilencio hw={accion.perfil_hw} epp={accion.epp} (ac={lectura.ac})")
         elif isinstance(accion, SoltarSilencio):
             self._liberar_hold()
+            _log(
+                f"SoltarSilencio motivo='{accion.motivo}' "
+                f"(temp={lectura.temp_c:.1f}C cpu={lectura.cpu_pct:.1f}%)"
+            )
 
         return True
 

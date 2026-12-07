@@ -106,6 +106,7 @@ pub struct Vista {
     flotante: EtiquetaTactil,
     velo: Id,
     indicador: Id,
+    cristal: Id,
 }
 
 fn emergente_permitido(nombre: Option<&str>) -> bool {
@@ -231,6 +232,7 @@ fn vista_nueva(state: &mut BookosComp, salida: Output, pantalla: Rect) -> Option
         flotante: EtiquetaTactil::texto(bookos_shell::t("Ventana flotante", "Floating window")),
         velo: Id::new(),
         indicador: Id::new(),
+        cristal: Id::new(),
     })
 }
 
@@ -438,6 +440,11 @@ impl Vista {
                 .map_or(self.entrada.destino() > 0.0, |b| {
                     b.escritorio || b.destino_anterior > 0.0
                 })
+    }
+
+    pub(crate) fn alfa_cristal(&self) -> f32 {
+        (self.entrada.valor().clamp(0.0, 1.0) * (1.0 - self.escritorio.valor().clamp(0.0, 1.0)))
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -1188,12 +1195,49 @@ pub fn dibujar(
             }
         }
     }
+    let pantalla_fisica = local(v.pantalla).to_physical_precise_round(escala);
+    let velo_id = v.velo.clone();
+    let indicador_id = v.indicador.clone();
+    let cristal_id = v.cristal.clone();
+    let ancho_indicador = (v.pantalla.size.w * 0.22).clamp(44.0, 128.0);
+    let rect_indicador = Rectangle::new(
+        (
+            (v.pantalla.size.w - ancho_indicador) / 2.0,
+            v.pantalla.size.h - 10.0,
+        )
+            .into(),
+        (ancho_indicador, 4.0).into(),
+    )
+    .to_physical_precise_round(escala);
+
+    let cristal_modo = tema::cristal();
     let tema_fondo = tema::card();
-    let a = entrada * alfa * if tema::alto_contraste() { 1.0 } else { 0.45 };
+    let factor_velo = if tema::alto_contraste() {
+        1.0
+    } else if cristal_modo {
+        if tema::es_claro() { 0.16 } else { 0.28 }
+    } else {
+        0.45
+    };
+    let a = entrada * alfa * factor_velo;
+    if mandos > 0.0 {
+        let c = if tema::alto_contraste() {
+            tema::texto()
+        } else {
+            tema::tinta_sobre(tema::alfa(tema::texto2(), 1.0))
+        };
+        elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
+            indicador_id,
+            rect_indicador,
+            0,
+            [c.r * mandos, c.g * mandos, c.b * mandos, mandos],
+            Kind::Unspecified,
+        )));
+    }
     if a > 0.0 {
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
-            v.velo.clone(),
-            local(v.pantalla).to_physical_precise_round(escala),
+            velo_id,
+            pantalla_fisica,
             0,
             if tema::alto_contraste() {
                 [tema_fondo.r * a, tema_fondo.g * a, tema_fondo.b * a, a]
@@ -1203,27 +1247,24 @@ pub fn dibujar(
             Kind::Unspecified,
         )));
     }
-    if mandos > 0.0 {
-        let ancho = (v.pantalla.size.w * 0.22).clamp(44.0, 128.0);
-        let r = Rectangle::new(
-            ((v.pantalla.size.w - ancho) / 2.0, v.pantalla.size.h - 10.0).into(),
-            (ancho, 4.0).into(),
-        );
-        let c = if tema::alto_contraste() {
-            tema::texto()
-        } else {
-            tema::tinta_sobre(tema::alfa(tema::texto2(), 1.0))
-        };
-        // Por delante del velo para que el borde inferior siga siendo reconocible.
-        elementos.insert(
-            elementos.len() - usize::from(a > 0.0),
-            OverlayElement::Color(SolidColorRenderElement::new(
-                v.indicador.clone(),
-                r.to_physical_precise_round(escala),
-                0,
-                [c.r * mandos, c.g * mandos, c.b * mandos, mandos],
-                Kind::Unspecified,
-            )),
+    if cristal_modo && let Some(cristal) = state.cristal.as_ref() {
+        let pantalla_tam = salida
+            .current_mode()
+            .map_or((pantalla_fisica.size.w, pantalla_fisica.size.h), |m| {
+                (m.size.w, m.size.h)
+            });
+        crate::backend::emitir_desenfoque(
+            elementos,
+            cristal_id,
+            state.cristal_commit,
+            cristal,
+            state.fondo.as_ref(),
+            pantalla_tam,
+            pantalla_fisica,
+            0.0,
+            3.0,
+            (entrada * alfa).clamp(0.0, 1.0),
+            crate::desenfoque::PerfilCristal::Fondo,
         );
     }
 }

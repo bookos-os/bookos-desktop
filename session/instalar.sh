@@ -144,7 +144,9 @@ install -Dm644 "$aqui/org.bookos.Termico.conf" /etc/dbus-1/system.d/org.bookos.T
 install -Dm644 "$aqui/bookos-termico.service" /etc/systemd/system/bookos-termico.service
 systemctl reload dbus-broker.service 2>/dev/null || systemctl reload dbus.service 2>/dev/null || true
 systemctl daemon-reload || true
-systemctl enable --now bookos-termico.service || true
+systemctl disable bookos-termico.service 2>/dev/null || true
+systemctl enable bookos-termico.service || true
+systemctl restart bookos-termico.service || true
 
 echo "Instalado. En la pantalla de login ya sale 'BookOS' en la lista de sesiones."
 echo "El registro de cada arranque queda en \$XDG_RUNTIME_DIR/bookos-session.log"

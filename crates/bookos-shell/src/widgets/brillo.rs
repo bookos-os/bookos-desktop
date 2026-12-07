@@ -5,11 +5,10 @@
 //! lleva una «A» en lugar del núcleo, que es como se dice «brillo automático»
 //! en los sistemas móviles.
 
-use crate::icono::{self, Icono};
 use crate::state::read_brightness;
 use crate::tema;
 use crate::view::{PanelElement, TEXT};
-use crate::widget::{Cruce, Widget};
+use crate::widget::{Capas, Entrada, Widget};
 
 pub struct Brillo {
     /// Si se puede leer el brillo. El nivel en sí no se guarda: no se dibuja.
@@ -20,8 +19,9 @@ pub struct Brillo {
     /// Se mira una vez: un sensor de luz no aparece ni desaparece con la
     /// sesión abierta, y mirarlo es recorrer `/sys/bus/iio/devices`.
     sensor: bool,
-    icono: Option<Icono>,
-    cruce: Cruce,
+    /// Rayos, sol macizo y sol con la «A» calada.
+    // 0.2.4
+    capas: Option<Capas>,
 }
 
 impl Brillo {
@@ -31,13 +31,20 @@ impl Brillo {
         let automatico = sensor && crate::retroiluminacion::automatico().pantalla;
         let nivel = read_brightness();
         let tercio = tercio(nivel);
+        let mut capas = Capas::nuevas(&[
+            ("panel/rayos", Entrada::Funde),
+            ("panel/sol", Entrada::Funde),
+            ("panel/sol-auto", Entrada::Funde),
+        ]);
+        if let Some(c) = &mut capas {
+            c.ir_a(&destinos(automatico, tercio), false);
+        }
         Self {
             legible: nivel.is_some(),
             tercio,
             automatico,
             sensor,
-            icono: icono::propio(nombre_icono(automatico, tercio)),
-            cruce: Cruce::default(),
+            capas,
         }
     }
 
@@ -47,16 +54,16 @@ impl Brillo {
     }
 }
 
-/// Los rayos que sobran quedan atenuados, no ausentes: el sol mide siempre lo
-/// mismo. Con el automático, la «A» manda: dice más que el nivel, que ya cambia
-/// solo.
-// modified 0.2.0 -- rayos según el nivel
-fn nombre_icono(automatico: bool, tercio: u8) -> &'static str {
-    match (automatico, tercio) {
-        (true, _) => "brillo-automatico",
-        (_, 0) => "brillo-bajo",
-        (_, 1) => "brillo-medio",
-        _ => "brillo",
+/// Opacidad de rayos, sol y sol con «A». Los rayos dicen el nivel, de tenue a
+/// enteros: el sol mide siempre lo mismo. Con el automático la «A» sustituye al
+/// núcleo; el nivel sigue en los rayos, que ahora cambian solos.
+// modified 0.2.4 -- capas; los rayos siguen al nivel también en automático
+fn destinos(automatico: bool, tercio: u8) -> [f32; 3] {
+    let rayos = [crate::widget::TENUE, 0.64, 1.0][tercio.min(2) as usize];
+    if automatico {
+        [rayos, 0.0, 1.0]
+    } else {
+        [rayos, 1.0, 0.0]
     }
 }
 
@@ -76,7 +83,9 @@ impl Widget for Brillo {
 
     fn accesible(&self) -> (&'static str, String) {
         let valor = match crate::state::read_brightness() {
-            Some(p) if self.automatico => format!("{p} %, {}", crate::emergente::t("automático", "automatic")),
+            Some(p) if self.automatico => {
+                format!("{p} %, {}", crate::emergente::t("automático", "automatic"))
+            }
             Some(p) => format!("{p} %"),
             None => "—".into(),
         };
@@ -100,24 +109,18 @@ impl Widget for Brillo {
         if (legible, automatico, tercio) == (self.legible, self.automatico, self.tercio) {
             return false;
         }
-        let color_previo = self.color();
-        let antes = nombre_icono(self.automatico, self.tercio);
         self.legible = legible;
         self.automatico = automatico;
         self.tercio = tercio;
-        if nombre_icono(automatico, tercio) != antes {
-            let previo = std::mem::replace(
-                &mut self.icono,
-                icono::propio(nombre_icono(automatico, tercio)),
-            );
-            self.cruce.empezar(previo, color_previo);
+        if let Some(c) = &mut self.capas {
+            c.ir_a(&destinos(automatico, tercio), true);
         }
         true
     }
 
     // 0.1.0
     fn animando(&self) -> bool {
-        self.cruce.animando()
+        self.capas.as_ref().is_some_and(Capas::animando)
     }
 
     // 0.1.0
@@ -127,9 +130,9 @@ impl Widget for Brillo {
 
     // 0.1.0
     fn ver(&self) -> PanelElement<'_> {
-        self.icono
+        self.capas
             .as_ref()
-            .map(|ic| self.cruce.ver(ic, self.color()))
+            .map(|c| c.ver(self.color()))
             .unwrap_or_else(crate::widget::vacio)
     }
 }

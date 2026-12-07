@@ -755,7 +755,7 @@ impl Brillo {
                 right: PAD_H,
             })
             .style(|_: &iced_widget::Theme| container::Style {
-                background: Some(tema::superficie_en_tarjeta().into()),
+                background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
                 border: Border {
                     radius: tema::R_TARJETA.into(),
                     ..Default::default()
@@ -909,7 +909,9 @@ impl Brillo {
                         .size(14.0)
                         .font(control::peso(Weight::Medium))
                         .color(tema::texto()),
-                    text(self.estado_nocturna()).size(12.0).color(tema::texto2()),
+                    text(self.estado_nocturna())
+                        .size(12.0)
+                        .color(tema::texto2()),
                 ],
                 Space::new().width(Length::Fill),
                 lista::interruptor(self.interruptores[2].valor()),
@@ -921,7 +923,7 @@ impl Brillo {
         .center_y(Length::Fixed(NOCTURNA))
         .padding([0, PAD_H as u16])
         .style(|_theme: &iced_widget::Theme| container::Style {
-            background: Some(tema::superficie_en_tarjeta().into()),
+            background: Some(control::fondo_bloque(tema::superficie_en_tarjeta()).into()),
             border: Border {
                 radius: tema::R_TARJETA.into(),
                 ..Default::default()
