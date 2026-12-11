@@ -937,6 +937,13 @@ pub struct BookosComp {
     /// X11 con su `wl_surface`. Sin él las ventanas X11 nunca se emparejan con
     /// un buffer y se ven como huecos negros.
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
+    /// Impide volver a dibujar mientras `--greeter` cede el framebuffer KMS.
+    pub congelar_relevo: bool,
+    /// Fichero marcador que `bookos-greeter` escribe tras presentar su último
+    /// fotograma limpio antes de entregar el relevo KMS.
+    pub greeter_listo_ruta: Option<std::path::PathBuf>,
+    /// Disposición de pantallas publicada para `--greeter`.
+    pub pantallas_greeter: Vec<crate::pantallas::Peticion>,
 }
 
 /// Para qué se ha arrancado el compositor.
@@ -953,6 +960,8 @@ pub enum Modo {
     Kiosko {
         /// El código de salida del programa, cuando ya ha terminado.
         salida: Option<i32>,
+        /// Modo específico del greeter: hereda apariencia/pantallas publicadas y releva KMS.
+        greeter: bool,
     },
 }
 
@@ -960,6 +969,10 @@ impl Modo {
     // 0.1.1
     pub fn kiosko(&self) -> bool {
         matches!(self, Modo::Kiosko { .. })
+    }
+
+    pub fn es_greeter(&self) -> bool {
+        matches!(self, Modo::Kiosko { greeter: true, .. })
     }
 }
 
@@ -1177,22 +1190,47 @@ impl BookosComp {
         // ahí si el fichero la dice. El kiosko corre como root antes de que
         // exista ninguna cuenta: el `panel.conf` que encontrara sería el de
         // /root o, al probarlo, el de quien lo lanza, y ninguno es del sistema.
-        let mut config = match modo {
-            Modo::Escritorio => bookos_shell::Config::cargar(),
-            Modo::Kiosko { .. } => bookos_shell::Config::default(),
+        let (mut config, pantallas_greeter) = match modo {
+            Modo::Escritorio => (bookos_shell::Config::cargar(), Vec::new()),
+            Modo::Kiosko { greeter: true, .. } => {
+                if let Some(apariencia) = crate::publicar::leer_para_greeter() {
+                    (apariencia.config, apariencia.pantallas)
+                } else {
+                    (bookos_shell::Config::default(), Vec::new())
+                }
+            }
+            Modo::Kiosko { greeter: false, .. } => (bookos_shell::Config::default(), Vec::new()),
         };
         let teclado_config = config.teclado.clone();
-        let locale = modo.kiosko().then(crate::locale1::actual).flatten();
+        let teclado_entorno = std::env::var("XKB_DEFAULT_LAYOUT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let locale = (modo.kiosko() && !(modo.es_greeter() && teclado_entorno.is_some()))
+            .then(crate::locale1::actual)
+            .flatten();
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "bookos");
         let teclado_repeticion = (config.teclado_retardo, config.teclado_velocidad);
         let pasos = config.pasos;
-        seat.add_keyboard(
+        let xkb = if modo.es_greeter() {
+            if let Some(layout) = teclado_entorno.as_deref() {
+                distribucion_teclado(Some(layout))
+            } else if let Some(layout) = teclado_config.as_deref() {
+                distribucion_teclado(Some(layout))
+            } else if let Some(distribucion) = &locale {
+                distribucion.xkb()
+            } else {
+                distribucion_teclado(None)
+            }
+        } else {
             match &locale {
                 Some(distribucion) => distribucion.xkb(),
                 None => distribucion_teclado(teclado_config.as_deref()),
-            },
+            }
+        };
+        seat.add_keyboard(
+            xkb,
             teclado_repeticion.0 as i32,
             teclado_repeticion.1 as i32,
         )?;
@@ -1674,6 +1712,9 @@ impl BookosComp {
             input_method_state,
             layer_shell_state,
             xwayland_shell_state,
+            congelar_relevo: false,
+            greeter_listo_ruta: None,
+            pantallas_greeter,
         })
     }
 
@@ -1869,6 +1910,7 @@ impl BookosComp {
         // no, el último fotograma sería la ventana entera cortada de golpe.
         if let Modo::Kiosko {
             salida: Some(codigo),
+            ..
         } = self.modo
             && self.cierres.is_empty()
             && self.space.elements().next().is_none()

@@ -97,8 +97,8 @@ pub struct Acerca {
     /// letras. `None` al abrir: los puntos salen quietos.
     serie_desde: Option<Instant>,
     copiado_desde: Option<Instant>,
-    /// Se crea una vez: `Handle::from_memory` estrena identificador en cada
-    /// llamada y resvg volvería a rasterizar el dibujo en cada fotograma.
+    /// Retener el dibujo evita volver a decodificar el PNG o calcular el hash
+    /// de los bytes del SVG durante la animación.
     portatil: Dibujo,
     señalada: Option<Zona>,
 }

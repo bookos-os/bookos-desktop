@@ -70,6 +70,7 @@ pub fn tecla(state: &mut BookosComp, codigo: Keycode, estado: KeyState, time: u3
 
 /// La tecla que ya pasó por las teclas lentas y las especiales.
 // añadido en la 0.2.3
+// modified 0.2.4 -- el foco de barra no se refleja en el teclado de Wayland
 pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: KeyState, time: u32) {
     let Some(kbd) = state.seat.get_keyboard() else {
         return;
@@ -448,7 +449,12 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                     }
                     keysyms::KEY_c | keysyms::KEY_C if ctrl && hay => Some(A::EscritorioCopiar),
                     keysyms::KEY_v | keysyms::KEY_V
-                        if ctrl && crate::archivos::hay_archivos(state) =>
+                        if ctrl
+                            && !alt
+                            && !modifiers.shift
+                            && !modifiers.logo
+                            && !state.shell.as_ref().is_some_and(|s| s.teclado_en_barra())
+                            && crate::archivos::hay_archivos(state) =>
                     {
                         Some(A::EscritorioPegar)
                     }
@@ -1083,6 +1089,21 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
         InputEvent::GestureSwipeBegin { event } => {
             if !gestos_touchpad_permitidos(state) {
                 return;
+            }
+            // La tarjeta abierta de la isla se pinta por encima de la exposición
+            // y viaja con el cambio de escritorio: quedaba flotando sobre las
+            // miniaturas. Un gesto de varios dedos es irse a otra cosa, como
+            // pulsar fuera.
+            if matches!(event.fingers(), 3 | 4)
+                && state.shell.as_mut().is_some_and(|s| s.recoger_actividad())
+            {
+                state.needs_redraw = true;
+            }
+            // La exposición de tres dedos se pinta por encima de todo: si sigue
+            // abierta, la vista de escritorios o el cambio de escritorio salían
+            // debajo de sus tarjetas. Cuatro dedos son otra intención; se cierra.
+            if event.fingers() == 4 && state.conmutador_pegado {
+                crate::keybinds::ejecutar(state, crate::keybinds::Accion::ConmutarCancelar);
             }
             // añadido en la 0.2.0 -- agarrar no espera al primer desplazamiento reconocido.
             match event.fingers() {

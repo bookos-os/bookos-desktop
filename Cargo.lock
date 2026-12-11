@@ -472,6 +472,7 @@ dependencies = [
  "accesskit_unix",
  "anyhow",
  "base64 0.23.1",
+ "bookos-relevo",
  "bookos-shell",
  "bookos-system",
  "image",
@@ -528,6 +529,13 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "zbus",
+]
+
+[[package]]
+name = "bookos-relevo"
+version = "0.2.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

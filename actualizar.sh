@@ -26,7 +26,7 @@ paquetes=(-p bookos-comp -p bookos-system -p bookos-budsd)
 greeter=0
 if [ -x /usr/local/libexec/bookos-greeter ]; then
     greeter=1
-    paquetes+=(-p bookos-greeter -p bookos-pam-huella)
+    paquetes+=(-p bookos-greeter -p bookos-pam-huella -p bookos-relevo)
 fi
 
 echo "==> Compilando en release: ${paquetes[*]}"
@@ -53,6 +53,7 @@ comprobar bookos-system /usr/local/libexec/bookos-system
 comprobar bookos-budsd /usr/local/libexec/bookos-budsd
 if [ "$greeter" -eq 1 ]; then
     comprobar bookos-greeter /usr/local/libexec/bookos-greeter
+    comprobar bookos-relevo /usr/local/libexec/bookos-relevo
 fi
 
 # El servicio de los Buds vive en el gestor de usuario y sobrevive a cerrar

@@ -38,8 +38,9 @@ fn la_apariencia_elige_acento_y_repinta_el_shell() {
     // Pulsar el tercer color pide cambiarlo; el shell no lo aplica solo, eso
     // es cosa del compositor, que es quien además lo guarda.
     // Centro del tercer círculo de la primera fila de la rejilla de seis
-    // columnas: 21 de margen, dos pasos de 50,2 y media casilla de 42.
-    let accion = shell.emergente_pulsar(142.0, 207.0);
+    // columnas: 21 de margen, dos pasos de 50,2 y media casilla de 42. La
+    // rejilla subió 37 px; con 207 se pulsaba la segunda fila por casualidad.
+    let accion = shell.emergente_pulsar(142.0, 175.0);
     let Some(bookos_shell::Accion::Apariencia { modo, acento }) = accion else {
         panic!("pulsar en la rejilla tiene que pedir un cambio: {accion:?}");
     };
@@ -68,7 +69,8 @@ fn la_apariencia_elige_acento_y_repinta_el_shell() {
     volcar("BOOKOS_APARIENCIA_CLARO_PNG", &claro, w, h);
     assert_ne!(buf, claro, "la tarjeta se pinta igual con la otra paleta");
 
-    let accion = shell.emergente_pulsar(293.0, 249.0);
+    // «Automático»: último círculo de la segunda fila.
+    let accion = shell.emergente_pulsar(293.0, 212.0);
     assert!(matches!(
         accion,
         Some(bookos_shell::Accion::Apariencia {

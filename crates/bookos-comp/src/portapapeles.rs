@@ -44,10 +44,11 @@ struct Entrada {
 }
 
 enum Contenido {
-    Texto(String),
+    Texto(Arc<str>),
     Imagen {
         mime: String,
         formato: String,
+        hash: u64,
         bytes: Arc<Vec<u8>>,
         miniatura: MiniaturaPortapapeles,
     },
@@ -56,17 +57,27 @@ enum Contenido {
 enum Lectura {
     Texto {
         generacion: u64,
-        texto: String,
+        texto: Arc<str>,
         origen: Option<String>,
     },
     Imagen {
         generacion: u64,
         mime: String,
         formato: String,
+        hash: u64,
         bytes: Arc<Vec<u8>>,
         miniatura: MiniaturaPortapapeles,
         origen: Option<String>,
     },
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +168,7 @@ fn recibir_lectura(state: &mut BookosComp, lectura: Lectura) {
             generacion,
             mime,
             formato,
+            hash,
             bytes,
             miniatura,
             origen,
@@ -164,12 +176,13 @@ fn recibir_lectura(state: &mut BookosComp, lectura: Lectura) {
             if generacion != state.portapapeles.generacion {
                 return;
             }
-            insertar_imagen(state, mime, formato, bytes, miniatura, origen);
+            insertar_imagen(state, mime, formato, hash, bytes, miniatura, origen);
         }
     }
 }
 
-fn leer_pipe_con_timeout(
+// modified 0.2.4 -- el escritorio también necesita soltar el pipe si el cliente no contesta
+pub(crate) fn leer_pipe_con_timeout(
     fd: OwnedFd,
     max_bytes: usize,
     permitir_truncar: bool,
@@ -255,6 +268,7 @@ fn lanzar_lectura_pipe(
                 let Some(miniatura) = bookos_shell::miniatura_de_imagen(&bytes) else {
                     return;
                 };
+                let hash = hash_bytes(&bytes);
                 let mime = if elegido.mime == "PNG" {
                     "image/png".to_string()
                 } else {
@@ -264,6 +278,7 @@ fn lanzar_lectura_pipe(
                     generacion,
                     mime,
                     formato: elegido.formato,
+                    hash,
                     bytes: Arc::new(bytes),
                     miniatura,
                     origen,
@@ -275,7 +290,7 @@ fn lanzar_lectura_pipe(
                 }
                 let _ = tx.send(Lectura::Texto {
                     generacion,
-                    texto,
+                    texto: Arc::from(texto),
                     origen,
                 });
             }
@@ -417,10 +432,12 @@ pub(crate) fn registrar_propia(
                 let Some(miniatura) = bookos_shell::miniatura_de_imagen(&bytes) else {
                     return;
                 };
+                let hash = hash_bytes(&bytes);
                 let _ = tx.send(Lectura::Imagen {
                     generacion,
                     mime,
                     formato,
+                    hash,
                     bytes,
                     miniatura,
                     origen,
@@ -428,11 +445,14 @@ pub(crate) fn registrar_propia(
             });
     } else {
         let texto = recortar_texto_utf8(&bytes);
-        insertar_texto(state, texto, origen);
+        if texto.trim().is_empty() {
+            return;
+        }
+        insertar_texto(state, Arc::from(texto), origen);
     }
 }
 
-fn insertar_texto(state: &mut BookosComp, texto: String, origen: Option<String>) {
+fn insertar_texto(state: &mut BookosComp, texto: Arc<str>, origen: Option<String>) {
     if texto.trim().is_empty() {
         return;
     }
@@ -447,6 +467,7 @@ fn insertar_imagen(
     state: &mut BookosComp,
     mime: String,
     formato: String,
+    hash: u64,
     bytes: Arc<Vec<u8>>,
     miniatura: MiniaturaPortapapeles,
     origen: Option<String>,
@@ -454,7 +475,7 @@ fn insertar_imagen(
     let hora = hora_actual();
     state
         .portapapeles
-        .insertar_imagen_interno(mime, formato, bytes, miniatura, hora, origen);
+        .insertar_imagen_con_hash(mime, formato, hash, bytes, miniatura, hora, origen);
     sincronizar_vista(state);
 }
 
@@ -464,14 +485,14 @@ impl Estado {
         self.siguiente_id
     }
 
-    fn insertar_texto_interno(&mut self, texto: String, hora: String, origen: Option<String>) {
+    fn insertar_texto_interno(&mut self, texto: Arc<str>, hora: String, origen: Option<String>) {
         if texto.trim().is_empty() {
             return;
         }
         let fijada = self
             .entradas
             .iter()
-            .position(|e| matches!(&e.contenido, Contenido::Texto(t) if t == &texto))
+            .position(|e| matches!(&e.contenido, Contenido::Texto(t) if t.as_ref() == texto.as_ref()))
             .map(|pos| self.entradas.remove(pos).fijada)
             .unwrap_or(false);
         let id = self.nuevo_id();
@@ -488,6 +509,7 @@ impl Estado {
         self.recortar_limites();
     }
 
+    #[cfg(test)]
     fn insertar_imagen_interno(
         &mut self,
         mime: String,
@@ -497,10 +519,31 @@ impl Estado {
         hora: String,
         origen: Option<String>,
     ) {
+        let hash = hash_bytes(&bytes);
+        self.insertar_imagen_con_hash(mime, formato, hash, bytes, miniatura, hora, origen);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insertar_imagen_con_hash(
+        &mut self,
+        mime: String,
+        formato: String,
+        hash: u64,
+        bytes: Arc<Vec<u8>>,
+        miniatura: MiniaturaPortapapeles,
+        hora: String,
+        origen: Option<String>,
+    ) {
         let fijada = self
             .entradas
             .iter()
-            .position(|e| matches!(&e.contenido, Contenido::Imagen { bytes: b, .. } if b.as_slice() == bytes.as_slice()))
+            .position(|e| {
+                matches!(
+                    &e.contenido,
+                    Contenido::Imagen { hash: h, bytes: b, .. }
+                        if *h == hash && b.len() == bytes.len() && b.as_slice() == bytes.as_slice()
+                )
+            })
             .map(|pos| self.entradas.remove(pos).fijada)
             .unwrap_or(false);
         let id = self.nuevo_id();
@@ -514,6 +557,7 @@ impl Estado {
                 contenido: Contenido::Imagen {
                     mime,
                     formato,
+                    hash,
                     bytes,
                     miniatura,
                 },
@@ -563,7 +607,7 @@ impl Estado {
                 hora: e.hora.clone(),
                 origen: e.origen.clone(),
                 contenido: match &e.contenido {
-                    Contenido::Texto(tx) => ContenidoPortapapeles::Texto(tx.clone()),
+                    Contenido::Texto(tx) => ContenidoPortapapeles::Texto(Arc::clone(tx)),
                     Contenido::Imagen {
                         formato, miniatura, ..
                     } => ContenidoPortapapeles::Imagen {
@@ -626,6 +670,18 @@ fn sincronizar_vista(state: &mut BookosComp) {
 
 /// Abre o cierra la tarjeta del historial (`Meta+,`).
 pub fn alternar(state: &mut BookosComp) {
+    if state
+        .shell
+        .as_ref()
+        .is_some_and(|s| s.emergente_nombre() == Some("portapapeles"))
+    {
+        if let Some(shell) = state.shell.as_mut() {
+            shell.alternar_portapapeles(0.0, 0.0, Vec::new());
+        }
+        state.portapapeles.destino = None;
+        state.needs_redraw = true;
+        return;
+    }
     state.portapapeles.destino = state.seat.get_keyboard().and_then(|k| k.current_focus());
     let campo = state.seat.text_input().campo_activo();
     let punto = campo
@@ -736,13 +792,7 @@ mod tests {
     use super::*;
 
     fn mini_prueba(w: u32, h: u32) -> MiniaturaPortapapeles {
-        MiniaturaPortapapeles {
-            ancho_original: w,
-            alto_original: h,
-            ancho: 10,
-            alto: 10,
-            rgba: Arc::new(vec![255; 10 * 10 * 4]),
-        }
+        MiniaturaPortapapeles::nueva(w, h, 10, 10, vec![255; 10 * 10 * 4])
     }
 
     #[test]
@@ -785,7 +835,7 @@ mod tests {
         let snap = estado.snapshot();
         assert_eq!(snap.len(), 2);
         assert!(snap[0].fijada);
-        assert!(matches!(&snap[0].contenido, ContenidoPortapapeles::Texto(t) if t == "uno"));
+        assert!(matches!(&snap[0].contenido, ContenidoPortapapeles::Texto(t) if t.as_ref() == "uno"));
     }
 
     #[test]
@@ -796,7 +846,7 @@ mod tests {
         estado.fijar_id(id_fija);
 
         for i in 0..50 {
-            estado.insertar_texto_interno(format!("txt-{i}"), "09:01".into(), None);
+            estado.insertar_texto_interno(Arc::from(format!("txt-{i}")), "09:01".into(), None);
         }
         assert_eq!(estado.entradas.len(), MAX_ENTRADAS);
         assert!(estado.entradas.iter().any(|e| e.id == id_fija));
@@ -827,5 +877,60 @@ mod tests {
         }
         assert!(estado.total_bytes_imagenes() <= MAX_IMAGENES_TOTAL_BYTES);
         assert_eq!(estado.entradas.len(), 4);
+    }
+
+    #[test]
+    fn snapshot_comparte_texto_sin_copiar_y_dedup_imagen_con_hash() {
+        let mut estado = Estado::default();
+        let texto: Arc<str> = Arc::from("x".repeat(MAX_TEXTO_BYTES));
+        estado.insertar_texto_interno(Arc::clone(&texto), "10:00".into(), Some("Notas".into()));
+
+        let snap1 = estado.snapshot();
+        let snap2 = estado.snapshot();
+        match (&snap1[0].contenido, &snap2[0].contenido) {
+            (ContenidoPortapapeles::Texto(a), ContenidoPortapapeles::Texto(b)) => {
+                assert!(Arc::ptr_eq(a, b), "snapshot debe compartir el Arc<str>");
+            }
+            _ => panic!("se esperaba texto"),
+        }
+
+        let img_a = Arc::new(vec![7u8; 1024 * 1024]);
+        let mut img_b_vec = vec![7u8; 1024 * 1024];
+        img_b_vec[500_000] = 8;
+        let img_b = Arc::new(img_b_vec);
+
+        estado.insertar_imagen_interno(
+            "image/png".into(),
+            "PNG".into(),
+            Arc::clone(&img_a),
+            mini_prueba(200, 200),
+            "10:01".into(),
+            None,
+        );
+        let id_img_a = estado.entradas[0].id;
+        assert!(estado.fijar_id(id_img_a));
+
+        // Un byte distinto no deduplica aunque el tamaño coincida.
+        estado.insertar_imagen_interno(
+            "image/png".into(),
+            "PNG".into(),
+            img_b,
+            mini_prueba(200, 200),
+            "10:02".into(),
+            None,
+        );
+        assert_eq!(estado.entradas.len(), 3);
+
+        // Copiar de nuevo `img_a` deduplica por hash + bytes y conserva `fijada`.
+        estado.insertar_imagen_interno(
+            "image/png".into(),
+            "PNG".into(),
+            img_a,
+            mini_prueba(200, 200),
+            "10:03".into(),
+            None,
+        );
+        assert_eq!(estado.entradas.len(), 3);
+        assert!(estado.entradas[0].fijada);
     }
 }

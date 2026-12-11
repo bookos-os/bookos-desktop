@@ -64,6 +64,28 @@ const ALTO_HECHO: f32 = 36.0;
 // añadido en la 0.2.2
 const QUIETO_HECHO: Duration = Duration::from_millis(1200);
 const QUIETO_HECHO_ENVIADO: Duration = Duration::from_millis(1600);
+/// Desconectar los Buds no confirma al instante: antes, como en el diseño, un
+/// halo, la luz que recorre las piezas y el paso a gris. El último aro acaba
+/// a los 1080 ms (180 de desfase y 900 de secuencia); el resto es margen.
+// añadido en la 0.2.4
+const DESCONEXION: Duration = Duration::from_millis(1250);
+/// Lo que se lee «Auriculares desconectados» antes de irse.
+// añadido en la 0.2.4
+const QUIETO_DESCONECTADO: Duration = Duration::from_millis(1400);
+/// Desfase entre la cabecera y cada aro: Izq., Dcha. y Estuche van uno tras
+/// otro, como una cuenta que baja.
+// añadido en la 0.2.4
+const DESFASE_ARO: Duration = Duration::from_millis(90);
+/// El muelle corto del sello y de la insignia de enlace cortado
+/// (`cubic-bezier(.3,1.5,.5,1)` del diseño).
+// añadido en la 0.2.4
+const C_SELLO: tema::Curva = tema::Curva::new(0.3, 1.5, 0.5, 1.0);
+/// Cómo se vacían los aros: arranca despacio y frena al final.
+// añadido en la 0.2.4
+const C_VACIAR: tema::Curva = tema::Curva::new(0.5, 0.0, 0.3, 1.0);
+/// Hasta cuándo se mueve algo en la confirmación: la onda acaba a los 740 ms.
+// añadido en la 0.2.4
+const ANIMACION_HECHO: Duration = Duration::from_millis(740);
 const HUECO_BOTONES: f32 = 6.0;
 /// Los aros de los Buds: el aro, 5 de aire y el porcentaje, más el aire que
 /// los separa de la cabecera.
@@ -147,7 +169,29 @@ pub struct Toast {
     /// tarda en leerse, como en el diseño: sin esto el aviso desaparecía de
     /// golpe y no se sabía si la acción había salido.
     // añadido en la 0.2.2
-    hecho: Option<(String, Option<String>)>,
+    // modified 0.2.4 -- con su momento y su color: el sello entra animado y el de desconectar es gris
+    hecho: Option<Hecho>,
+    /// Cuándo se pulsó «Desconectar» en el de los Buds. Durante
+    /// [`DESCONEXION`] se sigue viendo el aviso, animándose, y después la
+    /// confirmación.
+    // añadido en la 0.2.4
+    desconexion: Option<Instant>,
+    /// El tamaño con el que se colocó por última vez. Al acabar la
+    /// desconexión el aviso encoge sin moverse de la pila, y sin esto su
+    /// lienzo se quedaba del alto de los aros.
+    // añadido en la 0.2.4
+    tamano_colocado: (f32, f32),
+}
+
+/// Lo que se hizo desde el aviso, y desde cuándo se enseña.
+// añadido en la 0.2.4
+struct Hecho {
+    texto: String,
+    /// Lo enviado, si fue una respuesta.
+    enviado: Option<String>,
+    desde: Instant,
+    /// Gris en vez de verde: desconectar no es un logro, es lo que pediste.
+    neutro: bool,
 }
 
 /// El campo de respuesta y su botón de enviar, que son circulares.
@@ -252,6 +296,8 @@ impl Toast {
             arrastre: None,
             respuesta: None,
             hecho: None,
+            desconexion: None,
+            tamano_colocado: (0.0, 0.0),
         }
     }
 
@@ -378,10 +424,14 @@ impl Toast {
 
     /// Pone el sitio en la pila. `true` si con eso hay que volver a pintarlo.
     // 0.1.0
+    // modified 0.2.4 -- también cuando cambia de tamaño sin moverse, al acabar la desconexión
     pub fn colocar(&mut self, profundidad: usize, fijo: Option<f32>) -> bool {
-        let cambia = self.profundidad != profundidad || self.fijo != fijo;
+        let mut cambia = self.profundidad != profundidad || self.fijo != fijo;
         self.profundidad = profundidad;
         self.fijo = fijo;
+        let tamano = self.size();
+        cambia |= tamano != self.tamano_colocado;
+        self.tamano_colocado = tamano;
         cambia
     }
 
@@ -391,7 +441,7 @@ impl Toast {
     pub fn alto_propio(&self) -> f32 {
         let n = &self.notificacion;
         let lineas = self.cuerpo.lines().count() as f32;
-        if self.hecho.is_some() {
+        if self.hecho_visible().is_some() {
             return MARGEN * 2.0 + ICONO.max(LINEA_APP + 1.0 + ALTO_HECHO);
         }
         let mut alto = MARGEN * 2.0 + ICONO.max(ALTO_TITULOS + LINEA_CUERPO * lineas);
@@ -410,7 +460,7 @@ impl Toast {
     /// Lo que ocupan los botones desplegados del todo; 0 si no hay.
     // añadido en la 0.2.2
     fn alto_botones(&self) -> f32 {
-        if self.hecho.is_some() {
+        if self.hecho_visible().is_some() {
             0.0
         } else if self.respuesta.is_some() {
             SEPARACION_BOTONES + ALTO_CAMPO
@@ -480,15 +530,34 @@ impl Toast {
             .iter()
             .find(|a| a.clave == clave)
             .map_or_else(|| clave.to_string(), |a| a.etiqueta.clone());
+        let desconecta =
+            clave == "desconectar" && matches!(self.notificacion.forma, Forma::Auriculares(_));
+        if !desconecta {
+            self.confirmar(etiqueta, None, false);
+            return;
+        }
         // «Desconectar» como confirmación no dice qué pasó; el diseño pone lo ocurrido.
-        let texto = if clave == "desconectar"
-            && matches!(self.notificacion.forma, Forma::Auriculares(_))
-        {
-            crate::emergente::t("Auriculares desconectados", "Headphones disconnected").to_string()
-        } else {
-            etiqueta
-        };
-        self.confirmar(texto, None);
+        let texto =
+            crate::emergente::t("Auriculares desconectados", "Headphones disconnected").to_string();
+        // modificado en la 0.2.4 -- primero la animación de desconectar, después el sello gris
+        if tema::efectos_reducidos() || self.saliendo() {
+            self.confirmar(texto, None, true);
+            // Ya desconectado, sin animación: la cabecera sale en gris directamente.
+            self.desconexion = Instant::now().checked_sub(DESCONEXION);
+            return;
+        }
+        let ahora = Instant::now();
+        self.desconexion = Some(ahora);
+        self.quieto = self.desde.elapsed() + DESCONEXION + QUIETO_DESCONECTADO;
+        self.hecho = Some(Hecho {
+            texto,
+            enviado: None,
+            desde: ahora + DESCONEXION,
+            neutro: true,
+        });
+        self.desplegar_a = None;
+        // Los botones se recogen con su animación: ya no hay nada que pulsar.
+        self.desplegado.ir_a(0.0);
     }
 
     /// Pasa a la confirmación de una respuesta, con lo que se mandó debajo.
@@ -497,12 +566,14 @@ impl Toast {
         self.confirmar(
             crate::emergente::t("Respuesta enviada", "Reply sent").into(),
             Some(texto.to_string()),
+            false,
         );
     }
 
     /// El aviso se queda lo justo para leer la confirmación y se va con su
     /// salida de siempre: no se llama a `descartar`, que lo echaría ya.
-    fn confirmar(&mut self, texto: String, enviado: Option<String>) {
+    // modified 0.2.4 -- apunta el momento para animar el sello, y si va en gris
+    fn confirmar(&mut self, texto: String, enviado: Option<String>, neutro: bool) {
         if self.saliendo() {
             return;
         }
@@ -512,7 +583,12 @@ impl Toast {
             } else {
                 QUIETO_HECHO
             };
-        self.hecho = Some((texto, enviado));
+        self.hecho = Some(Hecho {
+            texto,
+            enviado,
+            desde: Instant::now(),
+            neutro,
+        });
         self.respuesta = None;
         self.desplegar_a = None;
         self.desplegado.fijar(0.0);
@@ -574,11 +650,34 @@ impl Toast {
 
     /// El alto cambia mientras se despliega: hay que repintar cada fotograma.
     // añadido en la 0.2.2
+    // modified 0.2.4 -- también durante la desconexión y la entrada del sello
     pub fn redibujando(&self) -> bool {
         self.desplegado.animando()
             || self.cierre.animando()
             || self.desplegar_a.is_some()
             || self.realce.animando()
+            || self.en_desconexion().is_some()
+            || self
+                .hecho
+                .as_ref()
+                .is_some_and(|h| h.desde.elapsed() < ANIMACION_HECHO && !tema::efectos_reducidos())
+    }
+
+    /// Cuánto lleva desconectándose, mientras dura la animación.
+    // añadido en la 0.2.4
+    fn en_desconexion(&self) -> Option<Duration> {
+        self.desconexion
+            .map(|desde| desde.elapsed())
+            .filter(|t| *t < DESCONEXION)
+    }
+
+    /// La confirmación, una vez acabada la desconexión si la hubo. Lo que se
+    /// pulsa mira `hecho` a secas: durante la animación ya no hay botones.
+    // añadido en la 0.2.4
+    fn hecho_visible(&self) -> Option<&Hecho> {
+        self.hecho
+            .as_ref()
+            .filter(|_| self.en_desconexion().is_none())
     }
 
     /// Cuánto más abajo asoma que el de delante, en lógicos. El zoom del
@@ -765,8 +864,15 @@ impl Toast {
             return self.vista_de_atras();
         }
         let n = &self.notificacion;
+        let desconectando = self.en_desconexion();
+        let hecho = self.hecho_visible();
         // modificado en la 0.2.2 -- los Buds y la batería baja llevan su propio icono
         let dibujo: PanelElement<'_> = match (&n.forma, &n.icono) {
+            // modificado en la 0.2.4 -- halo, luz, gris e insignia al desconectar, y
+            // así se queda en la confirmación: volver a la foto en color era un salto.
+            (Forma::Auriculares(_), _) if self.desconexion.is_some() => {
+                cabecera_desconectando(desconectando.unwrap_or(DESCONEXION))
+            }
             (Forma::Auriculares(_), _) => baldosa(
                 iced_widget::image(crate::actividad::FOTOS_BUDS[3].clone())
                     .width(Length::Fixed(ICONO - 4.0))
@@ -815,8 +921,8 @@ impl Toast {
             .width(Length::Fixed(ANCHO_CUERPO)),
             Space::new().height(Length::Fixed(1.0)),
         ];
-        if let Some((texto, enviado)) = &self.hecho {
-            titulos = titulos.push(Self::confirmacion(texto, enviado.as_deref()));
+        if let Some(hecho) = hecho {
+            titulos = titulos.push(Self::confirmacion(hecho));
         } else {
             titulos = titulos.push(
                 text(crate::emergente::recortar_texto(
@@ -843,7 +949,7 @@ impl Toast {
         // Debajo del resumen y no de toda la cabecera: colgado del margen
         // empezaba bajo el icono, desalineado del título, y además sumaba un
         // respiro y un renglón de alto que el aviso no necesita.
-        if self.hecho.is_none() && !self.cuerpo.is_empty() {
+        if hecho.is_none() && !self.cuerpo.is_empty() {
             // Hasta dos líneas y no una: en una sola, un aviso normal de
             // «Descarga completada» se quedaba en el nombre del archivo
             // cortado a la mitad.
@@ -861,7 +967,7 @@ impl Toast {
         let mut contenido = column![cabecera];
         // añadido en la 0.2.2 -- aros de los Buds y barra de batería baja
         // La confirmación no lleva aros, barra ni progreso: sustituye a todo.
-        let forma = if self.hecho.is_some() {
+        let forma = if hecho.is_some() {
             &Forma::Normal
         } else {
             &n.forma
@@ -873,8 +979,10 @@ impl Toast {
                         .iter()
                         .enumerate()
                         .fold(row![], |fila, (i, (etiqueta, valor))| {
+                            let retraso = DESFASE_ARO * i as u32;
+                            let pieza = desconectando.map(|t| t.saturating_sub(retraso));
                             fila.push(
-                                container(aro(*valor, i.min(2), etiqueta))
+                                container(aro(*valor, i.min(2), etiqueta, pieza))
                                     .width(Length::Fill)
                                     .center_x(Length::Fill),
                             )
@@ -925,7 +1033,7 @@ impl Toast {
             }
             Forma::Normal => {}
         }
-        let progreso = n.progreso.filter(|_| self.hecho.is_none());
+        let progreso = n.progreso.filter(|_| hecho.is_none());
         if let Some(valor) = progreso {
             let lleno = (ancho_texto * valor as f32 / 100.0).max(2.0);
             contenido = contenido
@@ -951,13 +1059,17 @@ impl Toast {
                         ..Default::default()
                     }),
                 );
-        } else if n.progreso_indeterminado && self.hecho.is_none() {
+        } else if n.progreso_indeterminado && hecho.is_none() {
             // Ocupa lo mismo que la barra: `alto()` reserva ese hueco.
             contenido = contenido
                 .push(Space::new().height(Length::Fixed(RESPIRO - 4.0)))
-                .push(text("En curso…").size(10.0).color(tema::aviso_texto2()));
+                .push(
+                    text(crate::emergente::t("En curso…", "In progress…"))
+                        .size(10.0)
+                        .color(tema::aviso_texto2()),
+                );
         }
-        let acciones = if self.hecho.is_some() {
+        let acciones = if hecho.is_some() {
             Vec::new()
         } else {
             self.botones()
@@ -1147,19 +1259,55 @@ impl Toast {
 
     /// El sello verde con el ✓, el texto de lo hecho y, debajo, lo enviado.
     // añadido en la 0.2.2
-    fn confirmacion<'a>(texto: &'a str, enviado: Option<&'a str>) -> PanelElement<'a> {
+    // modified 0.2.4 -- el sello entra con muelle, el ✓ se traza y una onda se abre detrás; gris al desconectar
+    fn confirmacion(hecho: &Hecho) -> PanelElement<'_> {
+        let t = hecho.desde.elapsed();
+        let desde = |retraso: u64, dura: u64| {
+            tema::avance(
+                t.saturating_sub(Duration::from_millis(retraso)),
+                Duration::from_millis(dura),
+            )
+        };
+        let color = if hecho.neutro {
+            tema::aviso_texto2()
+        } else {
+            tema::verde()
+        };
+        let fondo = tema::aviso_fondo();
+        let escala = C_SELLO.eval(desde(0, 380));
+        // La onda va a la mitad de lo que crece en el diseño (2,1×): el sello
+        // vive en una caja de 36, el alto de la fila, y más allá se cortaría.
+        let onda = desde(120, 620);
+        let onda = if onda > 0.0 && onda < 1.0 {
+            format!(
+                r#"<circle cx="18" cy="18" r="{r:.2}" stroke="{c}" stroke-width="2"/>"#,
+                r = 12.0 + 5.0 * onda,
+                c = css(tema::mezclar(color, fondo, onda)),
+            )
+        } else {
+            String::new()
+        };
+        // Largo del trazo del ✓ en unidades de su caja de 24.
+        const LARGO: f32 = 14.2;
         let sello = svg(
             &format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="12" fill="{verde}"/><path d="M7 12.5l3.2 3.2L17 8.8" stroke="{blanco}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
-                verde = css(tema::verde()),
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">{onda}<circle cx="18" cy="18" r="{r:.2}" fill="{c}"/><path transform="translate(18 18) scale({e:.3}) translate(-12 -12)" d="M7 12.5l3.2 3.2L17 8.8" stroke="{blanco}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="{LARGO}" stroke-dashoffset="{d:.2}"/></svg>"#,
+                r = 12.0 * escala,
+                c = css(color),
+                e = escala,
                 blanco = css(tema::sobre_acento()),
+                d = LARGO * (1.0 - desde(180, 260)),
             ),
-            24.0,
+            ALTO_HECHO,
         );
-        let mut lineas = column![
+        // El texto entra desde 6 px a la izquierda, fundiéndose desde el fondo.
+        let entra = |retraso: u64| tema::C_SUAVE.eval(desde(retraso, 260));
+        let titulo = entra(200);
+        let mut lineas = column![row![
+            Space::new().width(Length::Fixed(6.0 * (1.0 - titulo))),
             text(crate::emergente::recortar_texto(
-                texto,
-                ANCHO_CUERPO - 34.0,
+                &hecho.texto,
+                ANCHO_CUERPO - 46.0,
                 13.0
             ))
             .size(13.0)
@@ -1167,19 +1315,21 @@ impl Toast {
                 weight: Weight::Semibold,
                 ..Font::DEFAULT
             })
-            .color(tema::texto())
-        ];
-        if let Some(enviado) = enviado {
-            lineas = lineas.push(
+            .color(tema::mezclar(fondo, tema::texto(), titulo))
+        ]];
+        if let Some(enviado) = &hecho.enviado {
+            let linea = entra(260);
+            lineas = lineas.push(row![
+                Space::new().width(Length::Fixed(6.0 * (1.0 - linea))),
                 text(format!(
                     "«{}»",
-                    crate::emergente::recortar_texto(enviado, ANCHO_CUERPO - 50.0, 12.0)
+                    crate::emergente::recortar_texto(enviado, ANCHO_CUERPO - 62.0, 12.0)
                 ))
                 .size(12.0)
-                .color(tema::aviso_texto2()),
-            );
+                .color(tema::mezclar(fondo, tema::aviso_texto2(), linea)),
+            ]);
         }
-        row![sello, Space::new().width(Length::Fixed(10.0)), lineas]
+        row![sello, Space::new().width(Length::Fixed(4.0)), lineas]
             .height(Length::Fixed(ALTO_HECHO))
             .align_y(Vertical::Center)
             .into()
@@ -1246,10 +1396,13 @@ impl Toast {
 
 /// La edad del aviso como la enseña el diseño: «ahora» o «hace N min».
 // añadido en la 0.2.2
+// modified 0.2.4 -- en inglés con LANG en inglés
 fn hace(edad: Duration) -> String {
     match edad.as_secs() / 60 {
-        0 => "ahora".into(),
-        m => format!("hace {m} min"),
+        0 => crate::emergente::t("ahora", "now").into(),
+        // El orden cambia con el idioma, así que no basta con traducir una palabra.
+        m if crate::emergente::t("es", "en") == "es" => format!("hace {m} min"),
+        m => format!("{m} min ago"),
     }
 }
 
@@ -1299,31 +1452,59 @@ fn pila_svg(nivel: u8) -> String {
 
 /// Un aro de los Buds: el surco, el arco de lo que queda (verde, ámbar por
 /// debajo del 20 %) con la foto de la pieza dentro, y debajo el porcentaje y
-/// su etiqueta.
+/// su etiqueta. `desconectando` es lo que lleva esta pieza de su animación,
+/// ya descontado su desfase.
 // añadido en la 0.2.2
-fn aro(valor: u8, foto: usize, etiqueta: &str) -> PanelElement<'static> {
+// modified 0.2.4 -- al desconectar: halo, luz, gris, el aro se vacía y la cifra se apaga
+fn aro(
+    valor: u8,
+    foto: usize,
+    etiqueta: &str,
+    desconectando: Option<Duration>,
+) -> PanelElement<'static> {
     let largo = 2.0 * std::f32::consts::PI * 23.0;
     let color = if valor <= 20 {
         tema::amarillo()
     } else {
         tema::verde()
     };
+    let t = desconectando.unwrap_or_default();
+    let vaciado = desconectando.map_or(0.0, |t| {
+        C_VACIAR.eval(tema::avance(t, Duration::from_millis(480)))
+    });
+    let fondo = tema::aviso_fondo();
+    // El halo, dentro del surco: en el diseño se sale del aro, pero aquí
+    // pintarlo debajo del surco evita tener que agrandar la caja del aro.
+    let halo = desconectando
+        .map(|t| halo_svg(26.0, 21.0, t, fondo))
+        .unwrap_or_default();
+    // Vacío del todo no se pinta: el remate redondo dejaría un punto.
+    let arco = if vaciado >= 1.0 {
+        "none".to_string()
+    } else {
+        css(color)
+    };
     let dibujo = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" fill="none"><circle cx="26" cy="26" r="23" stroke="{surco}" stroke-width="4"/><circle cx="26" cy="26" r="23" stroke="{color}" stroke-width="4" stroke-linecap="round" stroke-dasharray="{lleno:.1} {largo:.1}" transform="rotate(-90 26 26)"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" fill="none">{halo}<circle cx="26" cy="26" r="23" stroke="{surco}" stroke-width="4"/><circle cx="26" cy="26" r="23" stroke="{arco}" stroke-width="4" stroke-linecap="round" stroke-dasharray="{lleno:.1} {largo:.1}" transform="rotate(-90 26 26)"/></svg>"#,
         surco = css(tema::aviso_relieve()),
-        color = css(color),
-        lleno = largo * f32::from(valor) / 100.0,
+        lleno = largo * f32::from(valor) / 100.0 * (1.0 - vaciado),
     );
+    let apagado = desconectando.map_or(0.0, |t| {
+        0.55 * tema::C_SUAVE.eval(tema::avance(t, Duration::from_millis(280)))
+    });
+    let foto: PanelElement<'static> = match desconectando {
+        Some(_) => foto_desconectando(foto, 30.0, t),
+        None => iced_widget::image(crate::actividad::FOTOS_BUDS[foto].clone())
+            .width(Length::Fixed(30.0))
+            .height(Length::Fixed(30.0))
+            .into(),
+    };
     column![
         stack![
             svg(&dibujo, ARO),
-            container(
-                iced_widget::image(crate::actividad::FOTOS_BUDS[foto].clone())
-                    .width(Length::Fixed(30.0))
-                    .height(Length::Fixed(30.0))
-            )
-            .center_x(Length::Fixed(ARO))
-            .center_y(Length::Fixed(ARO)),
+            container(foto)
+                .center_x(Length::Fixed(ARO))
+                .center_y(Length::Fixed(ARO)),
         ],
         Space::new().height(Length::Fixed(5.0)),
         row![
@@ -1333,15 +1514,184 @@ fn aro(valor: u8, foto: usize, etiqueta: &str) -> PanelElement<'static> {
                     weight: Weight::Semibold,
                     ..Font::DEFAULT
                 })
-                .color(tema::texto()),
-            text(format!(" {etiqueta}"))
-                .size(11.0)
-                .color(tema::aviso_texto2()),
+                .color(tema::mezclar(tema::texto(), fondo, apagado)),
+            text(format!(" {etiqueta}")).size(11.0).color(tema::mezclar(
+                tema::aviso_texto2(),
+                fondo,
+                apagado
+            )),
         ]
         .align_y(Vertical::Bottom),
     ]
     .align_x(iced_core::alignment::Horizontal::Center)
     .into()
+}
+
+/// Las fotos de los Buds en gris y en blanco, para la desconexión. Un
+/// `Handle` por foto para todo el proceso, como [`crate::actividad::FOTOS_BUDS`]:
+/// crearlos en la vista volvería a decodificar el PNG en cada fotograma.
+// añadido en la 0.2.4
+static FOTOS_GRISES: std::sync::LazyLock<[iced_widget::image::Handle; 5]> =
+    std::sync::LazyLock::new(|| {
+        derivar_fotos(|[r, g, b, a]| {
+            let l = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round()
+                as u8;
+            [l, l, l, a]
+        })
+    });
+/// La luz de las varillas: la foto casi en blanco, con un punto de azul. Se
+/// enseña por una franja que baja por la pieza, y como conserva el alfa de la
+/// foto solo brilla sobre los auriculares, que es lo que hacía la máscara del
+/// diseño.
+// añadido en la 0.2.4
+static FOTOS_LUZ: std::sync::LazyLock<[iced_widget::image::Handle; 5]> =
+    std::sync::LazyLock::new(|| {
+        const LUZ: [f32; 3] = [235.0, 243.0, 255.0];
+        derivar_fotos(|[r, g, b, a]| {
+            let hacia = |c: u8, l: f32| (f32::from(c) + (l - f32::from(c)) * 0.85).round() as u8;
+            [hacia(r, LUZ[0]), hacia(g, LUZ[1]), hacia(b, LUZ[2]), a]
+        })
+    });
+
+// añadido en la 0.2.4
+fn derivar_fotos(pixel: impl Fn([u8; 4]) -> [u8; 4]) -> [iced_widget::image::Handle; 5] {
+    crate::actividad::PNG_BUDS.map(|png| {
+        let foto = image::load_from_memory(png)
+            .expect("los PNG de los Buds van dentro del binario y se decodifican")
+            .to_rgba8();
+        let (ancho, alto) = foto.dimensions();
+        let pixeles: Vec<u8> = foto.pixels().flat_map(|p| pixel(p.0)).collect();
+        iced_widget::image::Handle::from_rgba(ancho, alto, pixeles)
+    })
+}
+
+/// El halo de acento que se enciende detrás de una pieza: un disco que va
+/// del acento al `fondo` sobre el que se pinta, sin transparencias. Sigue los
+/// fotogramas clave del diseño (900 ms): se enciende hasta el 22 %, baja al
+/// 80 % en el 62 % y se apaga creciendo hasta 1,15.
+// añadido en la 0.2.4
+fn halo_svg(centro: f32, radio: f32, t: Duration, fondo: Color) -> String {
+    let p = tema::avance(t, Duration::from_millis(900));
+    let (brillo, escala) = if p < 0.22 {
+        (p / 0.22, 0.7 + 0.3 * p / 0.22)
+    } else if p < 0.62 {
+        (1.0 - 0.2 * (p - 0.22) / 0.4, 1.0 + 0.15 * (p - 0.22) / 0.78)
+    } else {
+        (
+            0.8 * (1.0 - (p - 0.62) / 0.38),
+            1.0 + 0.15 * (p - 0.22) / 0.78,
+        )
+    };
+    if brillo <= 0.0 {
+        return String::new();
+    }
+    format!(
+        r#"<defs><radialGradient id="halo"><stop offset="0" stop-color="{c}"/><stop offset=".68" stop-color="{f}"/></radialGradient></defs><circle cx="{centro}" cy="{centro}" r="{r:.2}" fill="url(#halo)"/>"#,
+        c = css(tema::mezclar(fondo, tema::acento(), 0.55 * brillo)),
+        f = css(fondo),
+        r = radio * escala,
+    )
+}
+
+/// La foto de una pieza mientras se desconecta, en una caja de `lado`: la luz
+/// que baja dos veces por ella (de 120 a 620 ms) y, desde los 560, el paso a
+/// gris apagado mientras encoge al 94 %.
+// añadido en la 0.2.4
+fn foto_desconectando(foto: usize, lado: f32, t: Duration) -> PanelElement<'static> {
+    let gris = tema::C_SUAVE.eval(tema::avance(
+        t.saturating_sub(Duration::from_millis(560)),
+        Duration::from_millis(340),
+    ));
+    let tamano = lado * (1.0 - 0.06 * gris);
+    let imagen = |handle: &iced_widget::image::Handle, opacidad: f32| {
+        container(
+            iced_widget::image(handle.clone())
+                .width(Length::Fixed(tamano))
+                .height(Length::Fixed(tamano))
+                .opacity(opacidad),
+        )
+        .center_x(Length::Fixed(lado))
+        .center_y(Length::Fixed(lado))
+    };
+    // Fundido cruzado: color que se va y gris que llega al 45 %, que es como
+    // queda la pieza en el diseño. Es una transición, no una superficie
+    // translúcida permanente.
+    let mut capas = stack![
+        imagen(&crate::actividad::FOTOS_BUDS[foto], 1.0 - gris),
+        imagen(&FOTOS_GRISES[foto], 0.45 * gris),
+    ];
+    // La varilla: 500 ms lineales, dos pasadas de abajo arriba con un salto
+    // en medio, y apagada al final.
+    let p = tema::avance(
+        t.saturating_sub(Duration::from_millis(120)),
+        Duration::from_millis(500),
+    );
+    let pasada = if p > 0.0 && p < 0.48 {
+        Some(p / 0.48)
+    } else if (0.52..0.96).contains(&p) {
+        Some((p - 0.52) / 0.44)
+    } else {
+        None
+    };
+    if let Some(pasada) = pasada {
+        let banda = (lado * 0.18).max(3.0);
+        let y = ((lado + banda) * (1.0 - pasada) - banda).clamp(0.0, lado - banda);
+        capas = capas.push(column![
+            Space::new().height(Length::Fixed(y)),
+            crate::recorte::Recorte::new(imagen(&FOTOS_LUZ[foto], 1.0), lado, banda, y),
+        ]);
+    }
+    capas
+        .width(Length::Fixed(lado))
+        .height(Length::Fixed(lado))
+        .into()
+}
+
+/// La cabecera de los Buds al desconectarse: la baldosa con su halo, la foto
+/// de la pareja animándose y, en la esquina, la insignia del enlace cortado,
+/// que entra con el muelle del sello a los 160 ms.
+// añadido en la 0.2.4
+fn cabecera_desconectando(t: Duration) -> PanelElement<'static> {
+    let relieve = tema::aviso_relieve();
+    let fondo = svg(
+        &format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none"><defs><clipPath id="b"><rect width="36" height="36" rx="9"/></clipPath></defs><rect width="36" height="36" rx="9" fill="{r}"/><g clip-path="url(#b)">{halo}</g></svg>"#,
+            r = css(relieve),
+            halo = halo_svg(18.0, 18.0, t, relieve),
+        ),
+        ICONO,
+    );
+    let foto = container(foto_desconectando(3, ICONO - 4.0, t))
+        .center_x(Length::Fixed(ICONO))
+        .center_y(Length::Fixed(ICONO));
+    let mut capas = stack![fondo, foto];
+    let entra = C_SELLO.eval(tema::avance(
+        t.saturating_sub(Duration::from_millis(160)),
+        Duration::from_millis(320),
+    ));
+    if entra > 0.0 {
+        // Centrada a 8 de la esquina: 16 px a tamaño final, sin salirse de la
+        // baldosa aunque el muelle la pase de largo.
+        let lado = (16.0 * entra).min(16.0 * 1.1);
+        let insignia = svg(
+            &format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="10" fill="{borde}"/><circle cx="10" cy="10" r="8.5" fill="{c}"/><g transform="translate(4.5 4.5) scale(.46)" stroke="{f}" stroke-width="3" stroke-linecap="round"><path d="M9 15l-2 2a3 3 0 0 1-4-4l2-2M15 9l2-2a3 3 0 0 1 4 4l-2 2M4 4l16 16"/></g></svg>"#,
+                borde = css(tema::aviso_fondo()),
+                c = css(tema::aviso_texto2()),
+                f = css(tema::aviso_fondo()),
+            ),
+            lado,
+        );
+        let hueco = (ICONO - 8.0 - lado / 2.0).max(0.0);
+        capas = capas.push(column![
+            Space::new().height(Length::Fixed(hueco)),
+            row![Space::new().width(Length::Fixed(hueco)), insignia],
+        ]);
+    }
+    capas
+        .width(Length::Fixed(ICONO))
+        .height(Length::Fixed(ICONO))
+        .into()
 }
 
 #[cfg(test)]
@@ -1368,6 +1718,41 @@ mod tests {
             "",
             critica,
         )
+    }
+
+    /// Desconectar los Buds anima antes de confirmar: mientras tanto no hay
+    /// nada que pulsar y el aviso conserva su alto; al acabar sale el sello
+    /// gris, el aviso encoge y `colocar` pide rehacer su lienzo.
+    #[test]
+    fn desconectar_los_buds_anima_y_despues_confirma_en_gris() {
+        let mut n = notif(false);
+        n.acciones = vec![boton_accion("desconectar", "Desconectar")];
+        n.forma = Forma::parsear("auriculares", "Izq.=80;Dcha.=76;Estuche=18");
+        let mut t = Toast::new(n, -1);
+        t.colocar(0, None);
+        let antes = t.size();
+
+        t.confirmar_boton("desconectar");
+        assert!(t.en_desconexion().is_some());
+        assert!(t.hecho_visible().is_none());
+        assert!(t.redibujando());
+        assert!(
+            !t.colocar(0, None),
+            "durante la animación no cambia de tamaño"
+        );
+        assert_eq!(t.size(), antes);
+        assert_eq!(
+            t.accion_en(ANCHO / 2.0, t.alto_tarjeta() - MARGEN - 2.0),
+            None
+        );
+
+        t.desconexion = Instant::now().checked_sub(DESCONEXION);
+        let hecho = t
+            .hecho_visible()
+            .expect("acabada la animación, la confirmación");
+        assert!(hecho.neutro);
+        assert!(t.colocar(0, None), "encoge al alto de la confirmación");
+        assert!(t.size().1 < antes.1);
     }
 
     /// La caducidad que pide la aplicación se respeta, pero acotada: hay

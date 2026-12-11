@@ -35,6 +35,16 @@ use bookos_shell::diagnostico::Datos;
 const VENTANA: Duration = Duration::from_secs(1);
 /// Cada cuánto se vuelca el resumen a la traza.
 const INFORME: Duration = Duration::from_secs(5);
+/// Una entrada sin fotograma en este plazo no provocó nada que dibujar.
+///
+/// Cada evento pisa la marca, también los que no cambian nada en pantalla: la
+/// suelta de una tecla o de un botón, un modificador a solas. Esa marca
+/// esperaba al siguiente fotograma, viniera cuando viniera, y el 09/12 dio
+/// tandas con `entrada_ms` de 0,5 a 7 s frente a una mediana de 12 ms. Cortar aquí no tapa bloqueos del bucle: la marca se toma
+/// al atender el evento, no cuando ocurrió, así que un bucle parado nunca ha
+/// salido en esta cifra. Lo que se pierde es la reacción de un cliente que
+/// tarde más de 250 ms (30 fotogramas a 120 Hz), que es lentitud de la app.
+const ENTRADA_SIN_EFECTO: Duration = Duration::from_millis(250);
 
 #[derive(Default, Clone, Copy)]
 struct Contadores {
@@ -233,8 +243,11 @@ impl Metricas {
     }
 
     // añadido en la 0.2.0 -- un render fallido o sin damage no puede consumir la latencia pendiente.
+    // modified 0.2.4 -- descarta la entrada que no provocó nada y esperaba a un fotograma ajeno
     pub fn encolado(&mut self, nombre: &str, emergente: Option<&'static str>) {
-        let entrada = self.entrada_pendiente;
+        let entrada = self
+            .entrada_pendiente
+            .filter(|t| t.elapsed() <= ENTRADA_SIN_EFECTO);
         let aperturas = if let Some(emergente) = emergente {
             std::mem::take(&mut self.aperturas_pendientes)
                 .into_iter()
@@ -630,6 +643,22 @@ mod tests {
         );
         assert_eq!(m.salida("eDP-1").ventana.perdidos, 1);
         assert_eq!(m.salida("eDP-1").ventana.n, 2);
+    }
+
+    /// Soltar una tecla no dibuja nada: un fotograma que llega segundos
+    /// después por otra causa no es la respuesta a esa suelta.
+    #[test]
+    fn una_entrada_sin_efecto_no_cuenta_como_latencia() {
+        let mut m = Metricas::new();
+        m.entrada(Instant::now() - Duration::from_secs(3));
+        m.encolado("eDP-1", None);
+        m.presentado("eDP-1");
+        assert_eq!(m.salida("eDP-1").ventana.entradas, 0);
+
+        m.entrada(Instant::now());
+        m.encolado("eDP-1", None);
+        m.presentado("eDP-1");
+        assert_eq!(m.salida("eDP-1").ventana.entradas, 1);
     }
 
     /// Sin modo conocido no se acusa a nadie: al arrancar todavía no hay

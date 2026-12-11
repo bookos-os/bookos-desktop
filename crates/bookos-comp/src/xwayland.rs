@@ -581,11 +581,13 @@ impl smithay::xwayland::XwmHandler for BookosComp {
     /// Un programa X11 copia: los clientes Wayland lo ven como selección del
     /// compositor, y al pegar se le pide a XWayland (`Seleccion::X11`).
     // 0.1.0
+    // modified 0.2.4 -- el escritorio necesita los tipos aunque Smithay no avise de la selección propia
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         use smithay::wayland::selection::data_device::set_data_device_selection;
         use smithay::wayland::selection::primary_selection::set_primary_selection;
         match selection {
             SelectionTarget::Clipboard => {
+                self.archivos.tipos.clone_from(&mime_types);
                 set_data_device_selection(
                     &self.display_handle,
                     &self.seat,
@@ -605,6 +607,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
     /// El programa X11 soltó su selección. Solo se borra la de Wayland si
     /// seguía siendo la suya: si entretanto copió un cliente Wayland, esa manda.
     // 0.1.0
+    // modified 0.2.4 -- evita ofrecer «Pegar» con tipos de una selección que ya se soltó
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
         use smithay::wayland::selection::data_device::{
             clear_data_device_selection, current_data_device_selection_userdata,
@@ -618,6 +621,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
                     current_data_device_selection_userdata(&self.seat).as_deref(),
                     Some(Seleccion::X11)
                 ) {
+                    self.archivos.tipos.clear();
                     clear_data_device_selection(&self.display_handle, &self.seat);
                 }
             }
@@ -636,6 +640,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
     /// órdenes —`enfocar` le pide subir ventanas en cada clic— y la sesión
     /// continúa sin X11, que es lo mismo que si nunca hubiera arrancado.
     // 0.1.0
+    // modified 0.2.4 -- no quedan formatos de pegado de un cliente desconectado
     fn disconnected(&mut self, _xwm: XwmId) {
         use smithay::wayland::selection::data_device::{
             clear_data_device_selection, current_data_device_selection_userdata,
@@ -669,6 +674,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
             current_data_device_selection_userdata(&self.seat).as_deref(),
             Some(Seleccion::X11)
         ) {
+            self.archivos.tipos.clear();
             clear_data_device_selection(&self.display_handle, &self.seat);
         }
         if matches!(

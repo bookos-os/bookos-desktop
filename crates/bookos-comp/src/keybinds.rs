@@ -2803,7 +2803,23 @@ pub fn lanzar_con(
 pub fn lanzar_kiosko(state: &mut BookosComp, cmd: &str) -> anyhow::Result<()> {
     use smithay::reexports::calloop::channel;
 
-    let mut hijo = orden(state, cmd)
+    let mut comando = orden(state, cmd);
+    if state.modo.es_greeter() {
+        comando.env("BOOKOS_COMPOSITOR_ESCALA", "1");
+        if bookos_relevo::disponible() {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let ruta = base.join(format!("bookos-greeter-listo-{}", std::process::id()));
+            let _ = std::fs::remove_file(&ruta);
+            comando
+                .env("BOOKOS_GREETER_RELEVO", "1")
+                .env("BOOKOS_GREETER_LISTO", &ruta);
+            state.greeter_listo_ruta = Some(ruta);
+        }
+    }
+    let mut hijo = comando
         .spawn()
         .map_err(|err| anyhow::anyhow!("no se pudo lanzar {cmd}: {err}"))?;
     tracing::info!(cmd, pid = hijo.id(), "programa del kiosko lanzado");
@@ -2811,10 +2827,10 @@ pub fn lanzar_kiosko(state: &mut BookosComp, cmd: &str) -> anyhow::Result<()> {
     state
         .loop_handle
         .insert_source(fuente, |evento, _, state| {
-            if let channel::Event::Msg(codigo) = evento {
-                state.modo = crate::state::Modo::Kiosko {
-                    salida: Some(codigo),
-                };
+            if let channel::Event::Msg(codigo) = evento
+                && let crate::state::Modo::Kiosko { salida, .. } = &mut state.modo
+            {
+                *salida = Some(codigo);
             }
         })
         .map_err(|err| anyhow::anyhow!("insert_source(kiosko): {err}"))?;

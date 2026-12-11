@@ -51,6 +51,7 @@ use crate::view::PanelElement;
 use crate::{Accion, PanelData, apps};
 
 use super::control::{self, ENTRE_BARRA, ICONO_BARRA};
+use super::intencion_buscador::{self, CambioNivel, Intencion, MotorWeb};
 use super::memoria_buscador::{ELECCIONES_MINIMAS, Memoria};
 use super::{Ancla, FilaAccesible, Tecla, t};
 
@@ -174,8 +175,12 @@ impl Ambito {
     // añadido en la 0.2.2
     fn por_palabra(palabra: &str) -> Option<Self> {
         // modificado en la 0.2.2 -- también con @ delante, como las menciones de Raycast
-        match palabra.trim_start_matches('@').to_lowercase().as_str() {
-            "zenith" => Some(Self::Zenith),
+        let bajo = palabra.to_lowercase();
+        if matches!(bajo.as_str(), "@z" | "@zen") {
+            return Some(Self::Zenith);
+        }
+        match bajo.trim_start_matches('@') {
+            "zenith" | "?" => Some(Self::Zenith),
             "archivos" | "archivo" | "explorador" | "files" => Some(Self::Archivos),
             _ => None,
         }
@@ -282,6 +287,13 @@ pub enum Resultado {
         copiar: Option<String>,
         icono: Option<Icono>,
     },
+    /// Una búsqueda web o URL directa que se abre en el navegador predeterminado.
+    Web {
+        titulo: String,
+        detalle: String,
+        url: String,
+        icono: Option<Icono>,
+    },
 }
 
 impl Resultado {
@@ -304,7 +316,9 @@ impl Resultado {
             Self::App { nombre, .. } => nombre,
             Self::Comando(orden) => orden,
             Self::Accion { nombre, .. } => nombre,
-            Self::Dato { titulo, .. } | Self::Respuesta { titulo, .. } => titulo,
+            Self::Dato { titulo, .. }
+            | Self::Respuesta { titulo, .. }
+            | Self::Web { titulo, .. } => titulo,
             Self::Archivo { ruta, .. } => ruta
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -330,6 +344,7 @@ impl Resultado {
     fn destino(&self) -> Option<&'static str> {
         match self {
             Self::Archivo { .. } => Some(t("Explorador", "Explorer")),
+            Self::Web { .. } => Some(t("Navegador", "Browser")),
             _ => None,
         }
     }
@@ -356,7 +371,7 @@ impl Resultado {
             } => desc.clone(),
             Self::App { detalle: None, .. } => t("Aplicación", "Application").to_string(),
             Self::Comando(_) => t("Ejecutar comando", "Run command").to_string(),
-            Self::Accion { detalle, .. } => detalle.clone(),
+            Self::Accion { detalle, .. } | Self::Web { detalle, .. } => detalle.clone(),
             Self::Dato { valor, .. } => valor.clone(),
             Self::Archivo { ruta, .. } => ruta.parent().map(con_tilde).unwrap_or_default(),
             Self::Respuesta { ruta, .. } => format!(
@@ -404,7 +419,8 @@ impl Resultado {
             | Self::Respuesta { icono, .. }
             | Self::Mencion { icono, .. }
             | Self::Nivel { icono, .. }
-            | Self::Ambito { icono, .. } => icono.as_ref(),
+            | Self::Ambito { icono, .. }
+            | Self::Web { icono, .. } => icono.as_ref(),
         }
     }
 
@@ -437,7 +453,15 @@ impl Resultado {
                 texto,
                 ..
             } => Some(preguntar_a_zenith(texto)),
-            Self::Ambito { .. } | Self::Mencion { .. } => None,
+            Self::Web { url, .. }
+                if url.starts_with("https://") || url.starts_with("http://") =>
+            {
+                Some(Accion::Lanzar(format!(
+                    "xdg-open {}",
+                    crate::escritorio::entrecomillar(std::path::Path::new(url))
+                )))
+            }
+            Self::Web { .. } | Self::Ambito { .. } | Self::Mencion { .. } => None,
             // Lo decide el buscador, que es quien guarda lo pendiente.
             Self::Nivel { .. } => None,
         }
@@ -660,6 +684,7 @@ impl Buscador {
             .flatten()
             .filter(|resto| !resto.contains(char::is_whitespace))
             .map(menciones);
+        let mut nombre_archivo: Option<String> = None;
         self.resultados = match self.ambito {
             _ if mencion.is_some() => mencion.unwrap_or_default(),
             Ambito::Todo => {
@@ -670,6 +695,7 @@ impl Buscador {
                     &self.abiertas,
                     &self.consulta,
                 );
+                self.promover_intencion_directa(&mut lista);
                 lista.extend(puertas(&self.consulta, lista.len()));
                 if let Some(nivel) = self.nivel_para() {
                     // El atajo que abre la tarjeta del mismo nombre sobra: la
@@ -683,12 +709,22 @@ impl Buscador {
                 }
                 lista
             }
-            Ambito::Zenith => en_zenith(&self.consulta),
+            Ambito::Zenith => {
+                let (lista, archivo) = en_zenith_completo(
+                    &self.consulta,
+                    &self.apps,
+                    &self.usos,
+                    &self.memoria,
+                    &self.abiertas,
+                );
+                nombre_archivo = archivo;
+                lista
+            }
             Ambito::Archivos => Vec::new(),
         };
         let nombre = match self.ambito {
             Ambito::Todo => None,
-            Ambito::Zenith => archivo_pedido(self.consulta.trim()).map(str::to_string),
+            Ambito::Zenith => nombre_archivo,
             Ambito::Archivos => Some(self.consulta.trim().to_string()),
         };
         self.en_curso = None;
@@ -702,24 +738,86 @@ impl Buscador {
                 {
                     nuevos.push(respuesta_zenith(ruta));
                 }
+                let cola_zenith = if self.ambito == Ambito::Zenith {
+                    self.resultados
+                        .iter()
+                        .filter(|r| {
+                            !matches!(r, Resultado::Archivo { .. } | Resultado::Respuesta { .. })
+                        })
+                        .count()
+                        .min(2)
+                } else {
+                    0
+                };
                 let hueco = MAXIMO
                     .saturating_sub(nuevos.len())
-                    .saturating_sub(usize::from(self.ambito == Ambito::Zenith));
+                    .saturating_sub(cola_zenith);
                 nuevos.extend(recientes.into_iter().take(hueco).map(resultado_archivo));
                 self.resultados.splice(0..0, nuevos);
                 self.resultados.truncate(MAXIMO);
             }
             (nombre, std::time::Instant::now())
         });
-        self.seleccion = 0;
+        let primera = self.primera_fila_accionable();
+        self.seleccion = primera;
         self.pendiente = None;
         self.agarrada = false;
         self.confirmando = None;
         // Las filas ya son otras: ni el realce ni la elegida vienen de la
         // anterior, así que no se deslizan desde ella.
         self.señalada = tema::Realce::nuevo();
-        self.elegida_y.fijar(0.0);
+        self.elegida_y.fijar(primera as f32);
         self.alto.ir_a(self.alto_objetivo());
+    }
+
+    fn primera_fila_accionable(&self) -> usize {
+        self.resultados
+            .iter()
+            .take(MAXIMO)
+            .position(Resultado::tiene_intro)
+            .unwrap_or(0)
+    }
+
+    fn promover_intencion_directa(&self, lista: &mut Vec<Resultado>) {
+        let consulta = self.consulta.trim();
+        let Some(intencion) = intencion_buscador::interpretar_directo(consulta) else {
+            return;
+        };
+        // Si es una sola palabra y ya hay una app que empieza exactamente por ella,
+        // no la tapamos con una promoción directa.
+        if !consulta.contains(char::is_whitespace) {
+            let q_norm = apps::normalizar(consulta);
+            let hay_app = matches!(
+                lista.first(),
+                Some(Resultado::App { nombre, .. }) if apps::normalizar(nombre).starts_with(&q_norm)
+            );
+            if hay_app {
+                return;
+            }
+        }
+        let (resueltos, _) = resolver_intencion(
+            intencion,
+            &self.apps,
+            &self.usos,
+            &self.memoria,
+            &self.abiertas,
+        );
+        let Some(primero) = resueltos.into_iter().next() else {
+            return;
+        };
+        let duplicado = match &primero {
+            Resultado::Accion { accion, .. } => lista
+                .iter()
+                .any(|r| matches!(r, Resultado::Accion { accion: a, .. } if a == accion)),
+            Resultado::Dato { titulo, .. } => lista
+                .iter()
+                .any(|r| matches!(r, Resultado::Dato { titulo: t, .. } if t == titulo)),
+            _ => false,
+        };
+        if !duplicado {
+            lista.insert(0, primero);
+            lista.truncate(MAXIMO);
+        }
     }
 
     /// La fila de brillo o volumen con su barra, si lo escrito es el principio
@@ -1054,7 +1152,7 @@ impl Buscador {
                 "Buscar apps, ajustes o acciones",
                 "Search apps, settings or actions",
             ),
-            Ambito::Zenith => t("Pide algo a Zenith", "Ask Zenith anything"),
+            Ambito::Zenith => t("Busca en la web o pide algo a Zenith", "Search the web or ask Zenith"),
             Ambito::Archivos => t("Nombre del archivo", "File name"),
         };
         nodos.push(FilaAccesible {
@@ -1401,19 +1499,29 @@ impl Buscador {
             .iter()
             .filter(|r| matches!(r, Resultado::Archivo { .. } | Resultado::Respuesta { .. }))
             .count();
+        let cola_zenith = if self.ambito == Ambito::Zenith {
+            self.resultados
+                .iter()
+                .filter(|r| !matches!(r, Resultado::Archivo { .. } | Resultado::Respuesta { .. }))
+                .count()
+                .min(2)
+        } else {
+            0
+        };
         let hueco = MAXIMO
             .saturating_sub(existentes)
             .saturating_sub(nuevos.len())
-            .saturating_sub(usize::from(self.ambito == Ambito::Zenith));
+            .saturating_sub(cola_zenith);
         nuevos.extend(rutas_nuevas.into_iter().take(hueco).map(resultado_archivo));
         if nuevos.is_empty() {
             return;
         }
         self.resultados.splice(existentes..existentes, nuevos);
         self.resultados.truncate(MAXIMO);
-        self.seleccion = 0;
+        let primera = self.primera_fila_accionable();
+        self.seleccion = primera;
         self.señalada = tema::Realce::nuevo();
-        self.elegida_y.fijar(0.0);
+        self.elegida_y.fijar(primera as f32);
         self.alto.ir_a(self.alto_objetivo());
     }
 
@@ -1555,7 +1663,7 @@ impl Buscador {
                     "Buscar apps, ajustes o acciones",
                     "Search apps, settings or actions",
                 ),
-                Ambito::Zenith => t("Pide algo a Zenith", "Ask Zenith anything"),
+                Ambito::Zenith => t("Busca en la web o pide algo a Zenith", "Search the web or ask Zenith"),
                 Ambito::Archivos => t("Nombre del archivo", "File name"),
             })
             .size(TEXTO_CAMPO)
@@ -2026,8 +2134,8 @@ fn menciones(prefijo: &str) -> Vec<Resultado> {
             Ambito::Zenith,
             &["zenith"],
             t(
-                "Pídele algo: busca un archivo, abre una app…",
-                "Ask for something: find a file, open an app…",
+                "Busca en la web, abre apps, cambia ajustes o pregunta",
+                "Search the web, open apps, change settings or ask",
             ),
             icono_zenith(),
         ),
@@ -2079,22 +2187,343 @@ fn puertas(consulta: &str, ocupadas: usize) -> Vec<Resultado> {
     lista
 }
 
-/// Con la píldora de Zenith, la fila de preguntarle. Si lo escrito pide un
-/// archivo por su nombre (`archivo_pedido`), los archivos llegan después y se
-/// ponen delante: es lo que Zenith haría y aquí se ve al momento.
-// añadido en la 0.2.2
-fn en_zenith(consulta: &str) -> Vec<Resultado> {
-    let texto = consulta.trim();
-    if texto.is_empty() {
-        return Vec::new();
-    }
+fn preguntar_a_zenith_fila(texto: &str) -> Resultado {
     // Ya dentro de Zenith no hay «Tab para seguir aquí»: es una acción más.
-    vec![Resultado::Accion {
+    Resultado::Accion {
         nombre: t("Preguntar a Zenith", "Ask Zenith").to_string(),
         detalle: format!("«{texto}»"),
         icono: icono_zenith(),
         accion: preguntar_a_zenith(texto),
-    }]
+    }
+}
+
+fn resultado_web(consulta: &str, motor: MotorWeb, idioma: Option<&'static str>) -> Resultado {
+    let titulo = if motor == MotorWeb::Traductor {
+        format!(
+            "{} «{consulta}» {} {}",
+            t("Traducir", "Translate"),
+            t("en", "with"),
+            motor.nombre()
+        )
+    } else {
+        format!(
+            "{} «{consulta}» {} {}",
+            t("Buscar", "Search"),
+            t("en", "on"),
+            motor.nombre()
+        )
+    };
+    Resultado::Web {
+        titulo,
+        detalle: motor.dominio().to_string(),
+        url: motor.url(consulta, idioma),
+        icono: icono::insignia_con("buscar", "#2F75FF"),
+    }
+}
+
+fn buscar_app_o_atajo(
+    nombre: &str,
+    apps: &[apps::App],
+    usos: &std::collections::HashMap<String, u32>,
+    memoria: &Memoria,
+    abiertas: &[(String, String)],
+) -> Option<Resultado> {
+    let peso = |clave: &str| usos.get(clave).copied().unwrap_or(0) * 10 + memoria.puntos(clave);
+    let app_id = |exec: &str| {
+        abiertas
+            .iter()
+            .find(|(e, _)| e.trim() == exec.trim())
+            .map(|(_, id)| id.clone())
+    };
+    let norm = apps::normalizar(nombre);
+    let candidatos: &[&str] = match norm.as_str() {
+        "navegador" | "browser" | "web" => &["firefox", "zen", "chromium", "navegador", "browser"],
+        "terminal" | "consola" => &["konsole", "terminal", "alacritty", "kitty"],
+        "archivos" | "explorador" | "files" => &["bookos-explorer", "archivos", "explorador", "files"],
+        "ajustes" | "configuracion" | "settings" => &["bookos-settings", "ajustes", "settings"],
+        "notas" | "notepad" => &["bookos-notepad", "notas", "notepad"],
+        _ => &[],
+    };
+    let mut encajan: Vec<(u32, bool, std::cmp::Reverse<u32>, Resultado)> = Vec::new();
+    for app in apps {
+        let mejor = if candidatos.is_empty() {
+            apps::puntuar(app, nombre).filter(|&p| p <= 3)
+        } else {
+            candidatos
+                .iter()
+                .filter_map(|alias| apps::puntuar(app, alias))
+                .filter(|&p| p <= 2)
+                .min()
+        };
+        if let Some(p) = mejor {
+            let n = peso(&app.exec);
+            let abierta = app_id(&app.exec);
+            encajan.push((
+                p,
+                abierta.is_none(),
+                std::cmp::Reverse(n),
+                resultado_app(app, abierta),
+            ));
+        }
+    }
+    if !encajan.is_empty() {
+        encajan.sort_by_key(|a| (a.0, a.1, a.2));
+        return encajan.into_iter().next().map(|(.., r)| r);
+    }
+    let mut atajos_encajan: Vec<(u32, Resultado)> = atajos()
+        .into_iter()
+        .filter_map(|a| {
+            let p = puntuar_atajo(&a, nombre).filter(|&p| p <= 2)?;
+            Some((p, resultado_atajo(a)))
+        })
+        .collect();
+    atajos_encajan.sort_by_key(|(p, _)| *p);
+    atajos_encajan.into_iter().next().map(|(_, r)| r)
+}
+
+fn resolver_intencion(
+    intencion: Intencion,
+    apps: &[apps::App],
+    usos: &std::collections::HashMap<String, u32>,
+    memoria: &Memoria,
+    abiertas: &[(String, String)],
+) -> (Vec<Resultado>, Option<String>) {
+    match intencion {
+        Intencion::BuscarWeb {
+            consulta,
+            motor,
+            idioma,
+        } => (vec![resultado_web(&consulta, motor, idioma)], None),
+        Intencion::AbrirUrl { titulo, url } => (
+            vec![Resultado::Web {
+                titulo: format!("{} {titulo}", t("Abrir", "Open")),
+                detalle: url.clone(),
+                url,
+                icono: icono::insignia_con("enlace", "#2F75FF"),
+            }],
+            None,
+        ),
+        Intencion::Brillo(cambio) => {
+            let nivel = match cambio {
+                CambioNivel::Absoluto(v) => Some(v.clamp(5, 100)),
+                CambioNivel::Relativo(delta) => PanelData::read()
+                    .brightness
+                    .map(|actual| (i16::from(actual) + delta).clamp(5, 100) as u8),
+            };
+            let lista = nivel
+                .map(|n| {
+                    vec![Resultado::Accion {
+                        nombre: format!("{} {n} %", t("Brillo al", "Brightness to")),
+                        detalle: t("Pantalla integrada", "Built-in display").to_string(),
+                        icono: insignia("brillo"),
+                        accion: Accion::Brillo(n),
+                    }]
+                })
+                .unwrap_or_default();
+            (lista, None)
+        }
+        Intencion::Volumen(cambio) => {
+            let nivel = match cambio {
+                CambioNivel::Absoluto(v) => Some(v.min(100)),
+                CambioNivel::Relativo(delta) => crate::widgets::volumen::consultar("@DEFAULT_AUDIO_SINK@")
+                    .map(|(actual, _)| (i16::from(actual) + delta).clamp(0, 100) as u8),
+            };
+            let lista = nivel
+                .map(|n| {
+                    let nombre = if n == 0 {
+                        t("Silenciar volumen", "Mute volume").to_string()
+                    } else {
+                        format!("{} {n} %", t("Volumen al", "Volume to"))
+                    };
+                    vec![Resultado::Accion {
+                        nombre,
+                        detalle: t("Altavoces", "Speakers").to_string(),
+                        icono: insignia("volumen-alto"),
+                        accion: Accion::Volumen(n),
+                    }]
+                })
+                .unwrap_or_default();
+            (lista, None)
+        }
+        Intencion::NoMolestar(activar) => (
+            vec![Resultado::Accion {
+                nombre: if activar {
+                    t("Activar No molestar", "Turn on Do Not Disturb")
+                } else {
+                    t("Desactivar No molestar", "Turn off Do Not Disturb")
+                }
+                .to_string(),
+                detalle: t("Avisos y notificaciones", "Alerts and notifications").to_string(),
+                icono: insignia("notificaciones"),
+                accion: Accion::NoMolestar(activar),
+            }],
+            None,
+        ),
+        Intencion::Tema(modo) => {
+            let (nombre, icono) = match modo {
+                crate::tema::ModoTema::Claro => (t("Modo claro", "Light mode"), "brillo"),
+                crate::tema::ModoTema::Oscuro => (t("Modo oscuro", "Dark mode"), "noche"),
+                crate::tema::ModoTema::Automatico => {
+                    (t("Tema automático", "Automatic theme"), "brillo-automatico")
+                }
+            };
+            (
+                vec![Resultado::Accion {
+                    nombre: nombre.to_string(),
+                    detalle: t("Apariencia del escritorio", "Desktop appearance").to_string(),
+                    icono: crate::icono::insignia_con(icono, COLOR_TEMAS),
+                    accion: Accion::Apariencia {
+                        modo,
+                        acento: crate::tema::acento_actual(),
+                    },
+                }],
+                None,
+            )
+        }
+        Intencion::LuzNocturna(encender) => (
+            vec![Resultado::Accion {
+                nombre: if encender {
+                    t("Encender luz nocturna", "Turn on night light")
+                } else {
+                    t("Apagar luz nocturna", "Turn off night light")
+                }
+                .to_string(),
+                detalle: t("Tono cálido en la pantalla", "Warm screen color temperature")
+                    .to_string(),
+                icono: insignia("noche"),
+                accion: Accion::LuzNocturna(encender),
+            }],
+            None,
+        ),
+        Intencion::MantenerDespierto => (
+            vec![Resultado::Accion {
+                nombre: t("Mantener despierto", "Keep awake").to_string(),
+                detalle: t("Que la pantalla no se apague sola", "Prevent display sleep")
+                    .to_string(),
+                icono: insignia("mantener"),
+                accion: Accion::MantenerDespierto,
+            }],
+            None,
+        ),
+        Intencion::Captura => (
+            vec![Resultado::Accion {
+                nombre: t("Captura de pantalla", "Screenshot").to_string(),
+                detalle: t(
+                    "Elegir zona, ventana o pantalla",
+                    "Select area, window or screen",
+                )
+                .to_string(),
+                icono: insignia("captura"),
+                accion: Accion::AbrirCaptura,
+            }],
+            None,
+        ),
+        Intencion::Bloquear => (
+            vec![Resultado::Accion {
+                nombre: t("Bloquear sesión", "Lock session").to_string(),
+                detalle: t("Pedir contraseña para volver", "Require password to unlock")
+                    .to_string(),
+                icono: insignia("bloquear"),
+                accion: Accion::Bloquear,
+            }],
+            None,
+        ),
+        Intencion::Apagar => (
+            vec![Resultado::Accion {
+                nombre: t("Apagar o reiniciar", "Shut down or restart").to_string(),
+                detalle: t("Abrir controles de energía", "Open power controls").to_string(),
+                icono: insignia("apagar"),
+                accion: Accion::Emergente("apagar"),
+            }],
+            None,
+        ),
+        Intencion::NuevoEscritorio => (
+            vec![Resultado::Accion {
+                nombre: t("Nuevo escritorio", "New desktop").to_string(),
+                detalle: t("Añadir un escritorio vacío", "Add an empty desktop").to_string(),
+                icono: insignia("vista-anadir"),
+                accion: Accion::CrearEscritorio,
+            }],
+            None,
+        ),
+        Intencion::VistaEscritorios => (
+            vec![Resultado::Accion {
+                nombre: t("Vista de escritorios", "Desktops overview").to_string(),
+                detalle: t(
+                    "Todos los escritorios y sus ventanas",
+                    "All desktops and open windows",
+                )
+                .to_string(),
+                icono: insignia("control"),
+                accion: Accion::VistaEscritorios,
+            }],
+            None,
+        ),
+        Intencion::Estado(clave) => (estado(clave).into_iter().collect(), None),
+        Intencion::Calcular(expr) => {
+            let lista = calcular(&expr)
+                .map(|valor| {
+                    let numero = formatear_numero(valor);
+                    vec![Resultado::Dato {
+                        titulo: format!("= {numero}"),
+                        valor: format!(
+                            "{} · {}",
+                            t("Resultado del cálculo", "Calculation result"),
+                            t("Intro copia el valor", "Enter copies the value")
+                        ),
+                        copiar: Some(numero),
+                        icono: insignia("control"),
+                    }]
+                })
+                .unwrap_or_default();
+            (lista, None)
+        }
+        Intencion::AbrirApp(nombre) => {
+            if let Some(resultado) = buscar_app_o_atajo(&nombre, apps, usos, memoria, abiertas) {
+                (vec![resultado], None)
+            } else if nombre.chars().count() >= 2 {
+                (Vec::new(), Some(nombre))
+            } else {
+                (Vec::new(), None)
+            }
+        }
+        Intencion::BuscarArchivo { nombre, explicito } => {
+            let lista = if explicito {
+                Vec::new()
+            } else {
+                vec![resultado_web(&nombre, MotorWeb::Google, None)]
+            };
+            (lista, Some(nombre))
+        }
+    }
+}
+
+/// Con la píldora de Zenith, resuelve la intención al instante si es posible
+/// (web, URL, ajuste, app, cálculo, estado o archivo) y deja «Preguntar a
+/// Zenith» como respaldo.
+// añadido en la 0.2.2
+fn en_zenith_completo(
+    consulta: &str,
+    apps: &[apps::App],
+    usos: &std::collections::HashMap<String, u32>,
+    memoria: &Memoria,
+    abiertas: &[(String, String)],
+) -> (Vec<Resultado>, Option<String>) {
+    let texto = consulta.trim();
+    if texto.is_empty() {
+        return (Vec::new(), None);
+    }
+    if let Some(intencion) = intencion_buscador::interpretar(texto) {
+        let (mut lista, archivo) = resolver_intencion(intencion, apps, usos, memoria, abiertas);
+        lista.push(preguntar_a_zenith_fila(texto));
+        lista.truncate(MAXIMO);
+        return (lista, archivo);
+    }
+    let mut lista = vec![preguntar_a_zenith_fila(texto)];
+    if texto.split_whitespace().nth(1).is_some() {
+        lista.push(resultado_web(texto, MotorWeb::Google, None));
+    }
+    (lista, None)
 }
 
 fn respuesta_zenith(ruta: &std::path::Path) -> Resultado {
@@ -2181,52 +2610,12 @@ fn prefijo_coincidente(nombre: &str, escrito: &str) -> usize {
 }
 
 /// El nombre en «busca un archivo llamado X», «abre la carpeta X», «encuentra
-/// X». Sin verbo de buscar o abrir no es una petición de archivo.
+/// X». Delegado en [`intencion_buscador::archivo_pedido`] para evitar falsos
+/// positivos con búsquedas web o controles del sistema.
 // añadido en la 0.2.2
+#[cfg(test)]
 fn archivo_pedido(texto: &str) -> Option<&str> {
-    let bajo = texto.to_lowercase();
-    if let Some(i) = bajo.find("llamad") {
-        let resto = bajo[i..].split_once(' ')?.1.trim();
-        if resto.is_empty() {
-            return None;
-        }
-        // Si las longitudes coinciden preservamos las mayúsculas originales.
-        if bajo.len() == texto.len() {
-            let offset = texto.len() - resto.len();
-            return Some(texto[offset..].trim());
-        }
-        return Some(texto.rsplit(' ').next()?.trim());
-    }
-    let verbos = [
-        "busca ",
-        "buscar ",
-        "encuentra ",
-        "abre ",
-        "abrir ",
-        "find ",
-        "open ",
-    ];
-    let verbo = verbos.iter().find(|v| bajo.starts_with(*v))?;
-    let mut nombre = if bajo.len() == texto.len() {
-        texto[verbo.len()..].trim()
-    } else {
-        texto.split_once(' ')?.1.trim()
-    };
-    for articulo in [
-        "el archivo ",
-        "un archivo ",
-        "la carpeta ",
-        "una carpeta ",
-        "the file ",
-        "a file ",
-        "de ",
-        "of ",
-    ] {
-        if nombre.to_lowercase().starts_with(articulo) {
-            nombre = nombre.get(articulo.len()..).unwrap_or(nombre).trim();
-        }
-    }
-    (!nombre.is_empty()).then_some(nombre)
+    intencion_buscador::archivo_pedido(texto)
 }
 
 /// Archivos y carpetas de la carpeta personal cuyo nombre contiene lo
@@ -3884,5 +4273,116 @@ mod pruebas {
         b.cursor = 999;
         b.mover_cursor_derecha();
         assert_eq!(b.cursor, b.consulta.len());
+    }
+
+    #[test]
+    fn zenith_busca_en_la_web_al_instante_sin_plocate() {
+        use crate::TeclaPulsada as T;
+        let mut b = buscador_con("@zenith busca rust async en la web");
+        assert_eq!(b.ambito, Ambito::Zenith);
+        assert!(b.pendiente_archivos.is_none(), "una búsqueda web no lanza plocate");
+        assert!(matches!(b.resultados.first(), Some(Resultado::Web { .. })));
+        assert_eq!(
+            b.resultados[0].destino(),
+            Some(t("Navegador", "Browser"))
+        );
+        assert_eq!(
+            b.resultados.get(1).map(Resultado::nombre),
+            Some(t("Preguntar a Zenith", "Ask Zenith"))
+        );
+        let Tecla::Hacer(accion) = b.tecla(T::Intro) else {
+            panic!("Intro sobre búsqueda web tiene que abrir el navegador");
+        };
+        assert_eq!(
+            accion,
+            Accion::Lanzar(
+                "xdg-open 'https://www.google.com/search?q=rust%20async'".into()
+            )
+        );
+    }
+
+    #[test]
+    fn atajos_rapidos_para_entrar_en_zenith_no_pisan_zen_browser() {
+        let interrogacion = buscador_con("? ");
+        assert_eq!(interrogacion.ambito, Ambito::Zenith);
+        let arroba_z = buscador_con("@z ");
+        assert_eq!(arroba_z.ambito, Ambito::Zenith);
+        let zen_suelto = buscador_con("zen ");
+        assert_eq!(zen_suelto.ambito, Ambito::Todo);
+    }
+
+    #[test]
+    fn zenith_resuelve_brillo_no_molestar_apps_y_calculos() {
+        use crate::TeclaPulsada as T;
+
+        let b = buscador_con("@zenith pon el brillo al 40");
+        assert!(b.pendiente_archivos.is_none());
+        assert_eq!(b.resultados[0].accion(), Some(Accion::Brillo(40)));
+
+        let b_dnd = buscador_con("@zenith activa no molestar");
+        assert_eq!(b_dnd.resultados[0].accion(), Some(Accion::NoMolestar(true)));
+
+        let mut b_calc = buscador_con("@zenith cuánto es 15% de 200");
+        let Tecla::Hacer(accion) = b_calc.tecla(T::Intro) else {
+            panic!("Intro sobre cálculo en Zenith tiene que copiarlo");
+        };
+        assert_eq!(accion, Accion::CopiarTexto("30".into()));
+
+        // Con apps simuladas (abierta y cerrada)
+        let mut b_app = Buscador::new(
+            (1440.0, 900.0),
+            vec![("firefox".into(), "org.mozilla.firefox".into())],
+        );
+        b_app.apps = vec![app("Firefox", "firefox")];
+        b_app.entrar(Ambito::Zenith, "abre firefox".into());
+        assert!(b_app.pendiente_archivos.is_none());
+        assert_eq!(
+            b_app.resultados[0].accion(),
+            Some(Accion::Mostrar {
+                app_id: "org.mozilla.firefox".into(),
+                exec: "firefox".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn ambito_todo_promueve_busqueda_web_y_ordenes_naturales() {
+        let b_web = buscador_con("busca rust async en la web");
+        assert_eq!(b_web.ambito, Ambito::Todo);
+        assert_eq!(
+            b_web.resultados[0].accion(),
+            Some(Accion::Lanzar(
+                "xdg-open 'https://www.google.com/search?q=rust%20async'".into()
+            ))
+        );
+
+        let b_brillo = buscador_con("pon el brillo al 40");
+        assert_eq!(b_brillo.resultados[0].accion(), Some(Accion::Brillo(40)));
+    }
+
+    #[test]
+    fn recoger_sin_archivos_en_zenith_mantiene_seleccion_accionable() {
+        use crate::TeclaPulsada as T;
+        let mut b = buscador_con("@zenith busca un archivo llamado inexistente_xyz");
+        let (emisor, receptor) = std::sync::mpsc::channel();
+        emisor.send(Vec::new()).unwrap();
+        b.pendiente_archivos = None;
+        b.en_curso = Some(("inexistente_xyz".into(), receptor));
+        b.recoger();
+
+        assert!(matches!(
+            b.resultados.first(),
+            Some(Resultado::Dato { copiar: None, .. })
+        ));
+        assert_eq!(b.seleccion, 1);
+        let Tecla::Hacer(accion) = b.tecla(T::Intro) else {
+            panic!("Intro tras no hallar archivos debe ejecutar la siguiente fila accionable");
+        };
+        assert_eq!(
+            accion,
+            Accion::Lanzar(
+                "bookos-assistant --preguntar 'busca un archivo llamado inexistente_xyz'".into()
+            )
+        );
     }
 }

@@ -1,10 +1,7 @@
 # Acceso de BookOS
 
-`bookos-greeter` es una aplicación iced 0.14 con renderizado por CPU. Cage
-muestra únicamente esta aplicación; greetd gestiona PAM y arranca
-`/usr/local/bin/bookos-session` con la identidad del usuario autenticado.
-Al recibir la confirmación de arranque, el greeter termina y Cage libera
-el asiento para el compositor de BookOS.
+`bookos-greeter` es una aplicación iced 0.14 con renderizado por CPU. Por defecto se aloja en `bookos-comp --greeter` (con `bookos-cage` / `cage` como respaldo si falta `bookos-comp` o se exporta `BOOKOS_GREETER_USAR_CAGE=1`); greetd gestiona PAM y arranca `/usr/local/bin/bookos-session` con la identidad del usuario autenticado.
+Cuando `bookos-relevo.socket` está activo, al confirmar el acceso el greeter retira los controles sobre el fondo limpio y `bookos-comp --greeter` entrega su descriptor DRM a `bookos-relevo` antes de salir sin destruir el framebuffer ni resetear conectores, de modo que el compositor de la sesión arranca directamente sobre ese fondo y desliza el panel y el dock encima sin pasar por negro. Si `bookos-relevo` no está disponible, se funde a negro y libera el asiento como respaldo.
 
 Comparte tokens, iconos y campo con el bloqueo de Meta+L (`bookos-shell`), con
 la disposición de la ventana de acceso de macOS: fecha y hora arriba, teñidas
@@ -26,10 +23,10 @@ La vista previa nunca conecta con greetd.
 ## Compilar y previsualizar
 
 ```sh
-cargo build --release -p bookos-greeter
+cargo build --release -p bookos-greeter -p bookos-relevo
 cargo run -p bookos-greeter -- --preview
-cargo test -p bookos-greeter
-cargo clippy -p bookos-greeter --all-targets -- -D warnings
+cargo test -p bookos-relevo -p bookos-greeter
+cargo clippy -p bookos-relevo -p bookos-greeter --all-targets -- -D warnings
 ```
 
 La vista previa abre una ventana en la sesión Wayland actual. Fuera de ella,
@@ -77,12 +74,7 @@ sudo bash session/greeter/instalar.sh
 
 Si falta, el arranque cae al `cage` del sistema.
 
-Esto instala los binarios, crea la cuenta de sistema `bookos-greeter` y configura
-`greetd.service` mediante un drop-in. Conserva los archivos de configuración
-existentes y no habilita ni reinicia servicios. Para instalar una compilación
-debug, pasa `BOOKOS_GREETER_BIN` con su ruta absoluta mediante `sudo env`.
-`DESTDIR` permite preparar los archivos en un directorio de empaquetado sin
-crear usuarios ni ejecutar systemd.
+La primera orden instala los binarios (incluido `bookos-relevo`), habilita `bookos-relevo.socket`, crea la cuenta de sistema `bookos-greeter` y configura `greetd.service` mediante un drop-in. Si en algún hardware el relevo DRM diera problemas, se puede desactivar al vuelo con `BOOKOS_GREETER_USAR_CAGE=1` en `/etc/default/bookos-greeter` o `sudo systemctl disable --now bookos-relevo.socket`. Conserva los archivos de configuración existentes y no habilita ni reinicia `greetd.service`. Para instalar una compilación debug, pasa `BOOKOS_GREETER_BIN` y `BOOKOS_RELEVO_BIN` con sus rutas absolutas mediante `sudo env`. `DESTDIR` permite preparar los archivos en un directorio de empaquetado sin crear usuarios ni ejecutar systemd.
 
 El teclado y el idioma de bienvenida son los del sistema (la distribución X11
 de `localectl` y el `LANG` de `/etc/locale.conf`, que es lo que deja el

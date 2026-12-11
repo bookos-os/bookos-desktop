@@ -23,6 +23,7 @@ udev = [
 ]
 
 [dependencies]
+bookos-relevo = { path = "../bookos-relevo" }
 bookos-system = { path = "../bookos-system" }
 smithay = { workspace = true, features = [
     "backend_egl",

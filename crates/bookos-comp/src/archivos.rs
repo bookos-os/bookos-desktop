@@ -17,6 +17,7 @@
 //! `zip` en un hilo, y al acabar se avisa por un canal de calloop para releer
 //! el escritorio en ese momento en vez de esperar al latido del minuto.
 
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use smithay::reexports::calloop::channel::{self, Event, Sender};
@@ -36,13 +37,28 @@ pub struct Estado {
 /// Lo que llega de los hilos.
 enum Aviso {
     /// Lo leído del portapapeles de un cliente.
-    Leido { texto: String, gnome: bool },
+    Leido {
+        rutas: Vec<PathBuf>,
+        destino: PathBuf,
+        cortar: bool,
+        peso: u64,
+    },
     /// Un `cp`, `mv` o `zip` terminó: hay que releer el escritorio.
     Hecho,
 }
 
 const URIS: &str = "text/uri-list";
 const GNOME: &str = "x-special/gnome-copied-files";
+const CORTE_KDE: &str = "application/x-kde-cutselection";
+const MAX_LISTA_BYTES: usize = 1024 * 1024;
+
+enum FuentePegado {
+    Propia(Vec<u8>),
+    Cliente {
+        lista: OwnedFd,
+        corte_kde: Option<OwnedFd>,
+    },
+}
 
 /// ¿Hay archivos que pegar?
 // añadido en la 0.2.3
@@ -50,6 +66,7 @@ pub fn hay_archivos(state: &BookosComp) -> bool {
     state.archivos.tipos.iter().any(|t| t == URIS || t == GNOME)
 }
 
+// modified 0.2.4 -- el diálogo recibe el tamaño calculado fuera del compositor
 fn canal(state: &mut BookosComp) -> Sender<Aviso> {
     if let Some(tx) = &state.archivos.canal {
         return tx.clone();
@@ -58,7 +75,12 @@ fn canal(state: &mut BookosComp) -> Sender<Aviso> {
     let insertado = state.loop_handle.insert_source(rx, |evento, _, state| {
         if let Event::Msg(aviso) = evento {
             match aviso {
-                Aviso::Leido { texto, gnome } => recibido(state, &texto, gnome),
+                Aviso::Leido {
+                    rutas,
+                    destino,
+                    cortar,
+                    peso,
+                } => recibido(state, rutas, &destino, cortar, peso),
                 Aviso::Hecho => releer(state),
             }
         }
@@ -173,92 +195,161 @@ pub fn copiar_ruta(state: &mut BookosComp) {
     crate::backend::texto_al_portapapeles(state, &texto.join("\n"));
 }
 
-/// Pide lo del portapapeles. Si es nuestro se lee al momento; si es de un
-/// cliente, en un hilo, y [`recibido`] sigue cuando llegue.
 // añadido en la 0.2.3
+// modified 0.2.4 -- leer el pipe y pesar carpetas puede tardar aunque copiar sea inmediato
 pub fn pegar(state: &mut BookosComp) {
-    use smithay::wayland::selection::data_device::{
-        current_data_device_selection_userdata, request_data_device_client_selection,
-    };
-    let propio =
-        current_data_device_selection_userdata(&state.seat).and_then(|datos| match &*datos {
-            crate::handlers::Seleccion::PorTipo(tipos) => tipos
-                .iter()
-                .find(|(t, _)| t == GNOME)
-                .map(|(_, b)| String::from_utf8_lossy(b).into_owned()),
-            _ => None,
-        });
-    if let Some(texto) = propio {
-        recibido(state, &texto, true);
+    use crate::handlers::Seleccion;
+    use smithay::wayland::selection::data_device::current_data_device_selection_userdata;
+    let tipos = &state.archivos.tipos;
+    let gnome = tipos.iter().any(|t| t == GNOME);
+    if !gnome && !tipos.iter().any(|t| t == URIS) {
         return;
     }
-    // GNOME primero porque dice si se cortó; si no, la lista a secas.
-    let tipo = if state.archivos.tipos.iter().any(|t| t == GNOME) {
-        GNOME
-    } else {
-        URIS
+    let kde = !gnome && tipos.iter().any(|t| t == CORTE_KDE);
+    let tipo = if gnome { GNOME } else { URIS };
+    let seleccion = current_data_device_selection_userdata(&state.seat)
+        .as_deref()
+        .cloned();
+    let fuente = match seleccion {
+        Some(Seleccion::PorTipo(tipos)) => {
+            let Some((_, bytes)) = tipos.iter().find(|(t, _)| t == tipo) else {
+                return;
+            };
+            FuentePegado::Propia(bytes.clone())
+        }
+        Some(Seleccion::Bytes(_)) => return,
+        seleccion => {
+            let x11 = matches!(seleccion, Some(Seleccion::X11));
+            let Some(lista) = pedir_pipe(state, tipo, x11) else {
+                return;
+            };
+            let corte_kde = kde.then(|| pedir_pipe(state, CORTE_KDE, x11)).flatten();
+            FuentePegado::Cliente { lista, corte_kde }
+        }
     };
-    let Ok((lectura, escritura)) = smithay::reexports::rustix::pipe::pipe() else {
-        return;
-    };
-    if let Err(err) = request_data_device_client_selection(&state.seat, tipo.into(), escritura) {
-        tracing::warn!(?err, "no se pudo pedir el portapapeles");
-        return;
-    }
     let tx = canal(state);
-    let gnome = tipo == GNOME;
     let hilo = std::thread::Builder::new()
         .name("pegar".into())
         .spawn(move || {
-            use std::io::Read;
-            let mut texto = String::new();
-            if std::fs::File::from(lectura)
-                .read_to_string(&mut texto)
-                .is_ok()
-            {
-                let _ = tx.send(Aviso::Leido { texto, gnome });
+            use crate::portapapeles::leer_pipe_con_timeout;
+            let (bytes, corte_kde) = match fuente {
+                FuentePegado::Propia(bytes) => (bytes, false),
+                FuentePegado::Cliente { lista, corte_kde } => {
+                    // Una lista incompleta podría mover solo parte de lo que se cortó.
+                    let Some(bytes) = leer_pipe_con_timeout(lista, MAX_LISTA_BYTES, false) else {
+                        tracing::debug!("no llegó completa la lista de archivos del portapapeles");
+                        return;
+                    };
+                    let corte = corte_kde
+                        .and_then(|fd| leer_pipe_con_timeout(fd, 16, false))
+                        .is_some_and(|marca| marca == b"1");
+                    (bytes, corte)
+                }
+            };
+            let Ok(texto) = std::str::from_utf8(&bytes) else {
+                return;
+            };
+            let (mut rutas, cortar) = rutas_portapapeles(texto, gnome, corte_kde);
+            rutas.retain(|ruta| std::fs::symlink_metadata(ruta).is_ok());
+            if rutas.is_empty() {
+                return;
             }
+            let Some(destino) = bookos_shell::escritorio::carpeta_escritorio() else {
+                return;
+            };
+            let peso = if !cortar && rutas.iter().any(|r| r.parent() != Some(destino.as_path())) {
+                rutas
+                    .iter()
+                    .map(|r| bookos_shell::escritorio::peso(r))
+                    .sum()
+            } else {
+                0
+            };
+            let _ = tx.send(Aviso::Leido {
+                rutas,
+                destino,
+                cortar,
+                peso,
+            });
         });
     if let Err(err) = hilo {
         tracing::error!("no se pudo lanzar el hilo de pegar: {err}");
     }
 }
 
-/// Lo que había en el portapapeles, ya leído. Cortado se mueve sin preguntar
-/// —un acceso directo a algo que se está moviendo no tiene sentido—; copiado,
-/// se pregunta.
-fn recibido(state: &mut BookosComp, texto: &str, gnome: bool) {
+// añadido en la 0.2.4
+fn pedir_pipe(state: &mut BookosComp, tipo: &str, x11: bool) -> Option<OwnedFd> {
+    use smithay::wayland::selection::{
+        SelectionTarget, data_device::request_data_device_client_selection,
+    };
+    let (lectura, escritura) = smithay::reexports::rustix::pipe::pipe().ok()?;
+    let resultado = if x11 {
+        // Smithay registra X11 como selección propia; la sirve el puente, no el cliente Wayland.
+        state
+            .xwm
+            .as_mut()?
+            .send_selection(
+                SelectionTarget::Clipboard,
+                tipo.into(),
+                escritura,
+                state.loop_handle.clone(),
+            )
+            .map_err(|err| err.to_string())
+    } else {
+        request_data_device_client_selection(&state.seat, tipo.into(), escritura)
+            .map_err(|err| err.to_string())
+    };
+    if let Err(err) = resultado {
+        tracing::warn!(%tipo, "no se pudo pedir el portapapeles: {err}");
+        return None;
+    }
+    Some(lectura)
+}
+
+// añadido en la 0.2.4
+fn rutas_portapapeles(texto: &str, gnome: bool, corte_kde: bool) -> (Vec<PathBuf>, bool) {
     let mut lineas = texto
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'));
-    let cortar = gnome && lineas.clone().next() == Some("cut");
-    let rutas: Vec<PathBuf> = lineas
-        .by_ref()
-        .filter_map(|l| l.strip_prefix("file://"))
-        .map(desescapar)
-        .filter(|r| r.exists())
-        .collect();
-    if rutas.is_empty() {
-        return;
-    }
-    let Some(destino) = bookos_shell::escritorio::carpeta_escritorio() else {
-        return;
+    let cortar = if gnome {
+        match lineas.next() {
+            Some("cut") => true,
+            Some("copy") => false,
+            _ => return (Vec::new(), false),
+        }
+    } else {
+        corte_kde
     };
+    let rutas = lineas
+        .filter_map(|l| {
+            l.strip_prefix("file://localhost")
+                .or_else(|| l.strip_prefix("file://"))
+        })
+        // Una autoridad remota no es una ruta local, ni siquiera si el nombre existe aquí.
+        .filter(|l| l.starts_with('/'))
+        .map(desescapar)
+        .filter(|ruta| ruta.file_name().is_some())
+        .collect();
+    (rutas, cortar)
+}
+
+// modified 0.2.4 -- el peso ya llega calculado para que no se frene el escritorio
+fn recibido(state: &mut BookosComp, rutas: Vec<PathBuf>, destino: &Path, cortar: bool, peso: u64) {
     if cortar {
-        mover(state, rutas, &destino);
+        mover(state, rutas, destino);
         return;
     }
     // Lo que ya está en el escritorio no tiene sentido como acceso directo:
     // se duplica sin preguntar, como en cualquier explorador.
-    if rutas.iter().all(|r| r.parent() == Some(destino.as_path())) {
-        poner(state, rutas, &destino, false);
+    if rutas.iter().all(|r| r.parent() == Some(destino)) {
+        poner(state, rutas, destino, false);
         return;
     }
     state.archivos.pendiente = rutas;
     let pendiente = &state.archivos.pendiente;
     if let Some(shell) = state.shell.as_mut() {
-        shell.abrir_pegar(pendiente);
+        shell.abrir_pegar(pendiente, peso);
     }
     state.needs_redraw = true;
 }
@@ -290,6 +381,7 @@ pub(crate) fn libre(dir: &Path, nombre: &str) -> PathBuf {
 }
 
 /// Copias (en un hilo) o accesos directos (al momento: un enlace no tarda).
+// modified 0.2.4 -- el nombre se decide en el hilo cuando ya existen las copias anteriores
 fn poner(state: &mut BookosComp, rutas: Vec<PathBuf>, destino: &Path, acceso: bool) {
     if acceso {
         for origen in &rutas {
@@ -304,39 +396,84 @@ fn poner(state: &mut BookosComp, rutas: Vec<PathBuf>, destino: &Path, acceso: bo
         releer(state);
         return;
     }
-    let pares: Vec<(PathBuf, PathBuf)> = rutas
-        .into_iter()
-        .filter_map(|o| {
-            let nombre = o.file_name()?.to_string_lossy().into_owned();
-            Some((o, libre(destino, &nombre)))
-        })
-        .collect();
+    let destino = destino.to_path_buf();
     en_hilo(state, "copiar", move || {
-        for (origen, copia) in pares {
-            // `cp -a` conserva permisos y fechas, y copia enlaces como enlaces.
-            orden("cp", |c| c.arg("-a").arg("--").arg(&origen).arg(&copia));
-        }
+        trasladar(&rutas, &destino, Traslado::Copiar);
     });
 }
 
+// modified 0.2.4 -- el traslado pide un destino nuevo sin pisar el que aparezca entre medias
 fn mover(state: &mut BookosComp, rutas: Vec<PathBuf>, destino: &Path) {
-    let pares: Vec<(PathBuf, PathBuf)> = rutas
-        .into_iter()
-        .filter(|o| o.parent() != Some(destino))
-        .filter_map(|o| {
-            let nombre = o.file_name()?.to_string_lossy().into_owned();
-            Some((o, libre(destino, &nombre)))
-        })
-        .collect();
+    let destino = destino.to_path_buf();
     en_hilo(state, "mover", move || {
-        for (origen, nuevo) in pares {
-            // `rename` es instantáneo en el mismo disco; entre discos falla y
-            // `mv` hace la copia y el borrado.
-            if std::fs::rename(&origen, &nuevo).is_err() {
-                orden("mv", |c| c.arg("--").arg(&origen).arg(&nuevo));
-            }
-        }
+        trasladar(&rutas, &destino, Traslado::Mover);
     });
+}
+
+enum Traslado {
+    Copiar,
+    Mover,
+}
+
+// añadido en la 0.2.4
+fn trasladar(rutas: &[PathBuf], destino: &Path, modo: Traslado) {
+    // Dos pegados simultáneos no deben elegir el mismo nombre. El turno se
+    // espera en el hilo, y se puede retomar tras un fallo porque manda el disco.
+    static TURNO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turno = TURNO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let destino_real = destino.canonicalize().ok();
+    for origen in rutas {
+        let Some(nombre) = origen.file_name() else {
+            continue;
+        };
+        if matches!(modo, Traslado::Mover)
+            && let Some(real) = &destino_real
+            && origen
+                .parent()
+                .and_then(|padre| padre.canonicalize().ok())
+                .is_some_and(|padre| padre == *real)
+        {
+            continue;
+        }
+        let carpeta = origen.symlink_metadata().is_ok_and(|m| m.is_dir());
+        // `cp` puede crear un árbol parcial antes de darse cuenta de que se copia a sí mismo.
+        if carpeta
+            && let Some(real) = &destino_real
+            && origen
+                .canonicalize()
+                .is_ok_and(|ruta| real.starts_with(ruta))
+        {
+            tracing::warn!(
+                ?origen,
+                ?destino,
+                "una carpeta no se puede pegar dentro de sí misma"
+            );
+            continue;
+        }
+        let nuevo = libre(destino, &nombre.to_string_lossy());
+        match modo {
+            Traslado::Copiar => {
+                // Incluso con `-T` y sin sobrescribir, `cp -a` mezcla dos
+                // carpetas existentes. Reservamos la nuestra antes de copiar.
+                if carpeta && let Err(err) = std::fs::create_dir(&nuevo) {
+                    tracing::warn!(?nuevo, "no se pudo reservar el nombre de la carpeta: {err}");
+                    continue;
+                }
+                orden("cp", |c| {
+                    c.args(["-aT", "--update=none-fail", "--"])
+                        .arg(origen)
+                        .arg(&nuevo)
+                });
+            }
+            Traslado::Mover => orden("mv", |c| {
+                c.args(["-T", "--update=none-fail", "--"])
+                    .arg(origen)
+                    .arg(&nuevo)
+            }),
+        }
+    }
 }
 
 fn orden(
@@ -561,6 +698,20 @@ mod tests {
     use super::*;
 
     #[test]
+    // añadido en la 0.2.4
+    fn el_portapapeles_solo_acepta_archivos_locales_y_respeta_el_corte() {
+        let uris = "# nombres\r\nfile:///tmp/una%20copia\r\nfile://localhost/tmp/local\r\nfile://remoto/tmp/otro\r\nhttps://ejemplo.test/a\r\n";
+        let esperadas = [PathBuf::from("/tmp/una copia"), PathBuf::from("/tmp/local")];
+        let (rutas, cortar) = rutas_portapapeles(uris, false, false);
+        assert_eq!(rutas, esperadas);
+        assert!(!cortar);
+        assert!(rutas_portapapeles(uris, false, true).1);
+        assert!(rutas_portapapeles(&format!("cut\n{uris}"), true, false).1);
+        assert!(!rutas_portapapeles(&format!("copy\n{uris}"), true, true).1);
+        assert!(rutas_portapapeles(uris, true, false).0.is_empty());
+    }
+
+    #[test]
     fn la_uri_va_y_vuelve() {
         let ruta = Path::new("/home/a/Mis cosas/año 50%.pdf");
         let u = uri(ruta);
@@ -579,6 +730,47 @@ mod tests {
         assert_eq!(libre(&dir, "informe.pdf"), dir.join("informe (2).pdf"));
         assert_eq!(libre(&dir, "otro"), dir.join("otro"));
         std::fs::remove_dir_all(&dir).expect("limpiar");
+    }
+
+    #[test]
+    // añadido en la 0.2.4
+    fn los_pegados_simultaneos_conservan_todos_los_archivos() -> std::io::Result<()> {
+        let base = std::env::temp_dir().join(format!("bookos-pegar-{}", std::process::id()));
+        std::fs::create_dir(&base)?;
+        let escritorio = base.join("escritorio");
+        std::fs::create_dir(&escritorio)?;
+        let original = escritorio.join("informe.pdf");
+        std::fs::write(&original, "original")?;
+        let origen = |nombre: &str| -> std::io::Result<PathBuf> {
+            let carpeta = base.join(nombre);
+            std::fs::create_dir(&carpeta)?;
+            let archivo = carpeta.join("informe.pdf");
+            std::fs::write(&archivo, nombre)?;
+            Ok(archivo)
+        };
+        let primeros = [origen("primero")?, origen("segundo")?];
+        let tercero = [origen("tercero")?];
+        std::thread::scope(|s| {
+            s.spawn(|| trasladar(&primeros, &escritorio, Traslado::Copiar));
+            s.spawn(|| trasladar(&tercero, &escritorio, Traslado::Copiar));
+        });
+        let mut copias = (2..=4)
+            .map(|n| std::fs::read_to_string(escritorio.join(format!("informe ({n}).pdf"))))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        copias.sort_unstable();
+        assert_eq!(copias, ["primero", "segundo", "tercero"]);
+
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&escritorio, &alias)?;
+        let rutas = [alias.join("informe.pdf"), origen("cuarto")?];
+        trasladar(&rutas, &escritorio, Traslado::Mover);
+        assert_eq!(std::fs::read_to_string(original)?, "original");
+        assert_eq!(
+            std::fs::read_to_string(escritorio.join("informe (5).pdf"))?,
+            "cuarto"
+        );
+        assert!(!rutas[1].exists());
+        std::fs::remove_dir_all(base)
     }
 
     #[test]

@@ -787,18 +787,14 @@ fn cobertura(x: usize, y: usize, ancho: usize, alto: usize, r: f32) -> f32 {
 // 0.1.0
 pub fn redondear_esquinas(rgba: &mut [u8], ancho: u32, alto: u32, radio: f32, alfa: Alfa) {
     let (w, h) = (ancho as usize, alto as usize);
+    if w == 0 || h == 0 || radio <= 0.0 || rgba.len() < w * h * 4 {
+        return;
+    }
     let r = radio.clamp(0.0, w.min(h) as f32 / 2.0);
-    for (i, px) in rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .take(w * h)
-        .enumerate()
-    {
-        let c = cobertura(i % w, i / w, w, h, r);
-        if c >= 1.0 {
-            continue;
-        }
+    if r <= 0.0 {
+        return;
+    }
+    let aplicar = |px: &mut [u8], c: f32| {
         let canales = match alfa {
             Alfa::Recto => &mut px[3..],
             Alfa::Premultiplicado => &mut px[..],
@@ -806,6 +802,41 @@ pub fn redondear_esquinas(rgba: &mut [u8], ancho: u32, alto: u32, radio: f32, al
         canales
             .iter_mut()
             .for_each(|v| *v = (*v as f32 * c).round() as u8);
+    };
+    if r < 0.5 {
+        for (i, px) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(w * h)
+            .enumerate()
+        {
+            let c = cobertura(i % w, i / w, w, h, r);
+            if c < 1.0 {
+                aplicar(px, c);
+            }
+        }
+        return;
+    }
+    // Solo las cuatro esquinas pueden tener cobertura < 1 cuando r >= 0,5.
+    let ri = (r.ceil() as usize + 1).min(w).min(h);
+    let y_top = ri.min(h);
+    let y_bot = h.saturating_sub(ri).max(y_top);
+    let x_left = ri.min(w);
+    let x_right = w.saturating_sub(ri).max(x_left);
+    for (y0, y1) in [(0, y_top), (y_bot, h)] {
+        for y in y0..y1 {
+            let fila = y * w;
+            for (x0, x1) in [(0, x_left), (x_right, w)] {
+                for x in x0..x1 {
+                    let c = cobertura(x, y, w, h, r);
+                    if c < 1.0 {
+                        let off = (fila + x) * 4;
+                        aplicar(&mut rgba[off..off + 4], c);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1095,6 +1126,12 @@ pub struct Shell {
     /// título en segundo plano no purguen los iconos del launchpad a mitad de
     /// animación, y para poder soltar sus bitmaps al cerrar la modal.
     renderer_modal: Renderer,
+    /// El launchpad aparte del resto de modales. iced tira en cada `draw` lo
+    /// que ese dibujo no usó, así que abrir cualquier otra tarjeta (los
+    /// escritorios, 104 veces el 09/12) vaciaba sus ~35 iconos y reabrirlo
+    /// volvía a rasterizarlos: 152 ms de mediana en la sesión hasta verse.
+    /// Cuesta lo que ocupe la página de iconos, que se queda en memoria.
+    renderer_launchpad: Renderer,
     renderer: Renderer,
     /// Máscara de recorte reutilizada entre llamadas a `paint_con_fondo` para
     /// no reservar y liberar varios MB por fotograma.
@@ -1312,6 +1349,7 @@ impl Shell {
             renderer_panel: Renderer::new(Font::DEFAULT, Pixels(13.0)),
             renderer_dock: Renderer::new(Font::DEFAULT, Pixels(13.0)),
             renderer_modal: Renderer::new(Font::DEFAULT, Pixels(13.0)),
+            renderer_launchpad: Renderer::new(Font::DEFAULT, Pixels(13.0)),
             renderer: Renderer::new(Font::DEFAULT, Pixels(13.0)),
             mask: None,
             theme: view::theme(),
@@ -3105,7 +3143,7 @@ impl Shell {
             // Con una animación de contenido en marcha hay que repintar en cada
             // fotograma: lo que se mueve está **dentro** del buffer, así que no
             // basta con que el compositor recoloque la superficie.
-            .is_some_and(|(e, c)| !c.painted_once || e.animando())
+            .is_some_and(|(e, c)| !c.painted_once || e.necesita_repintar())
     }
 
     /// ¿Está la emergente animando su contenido? Lo consulta el compositor para
@@ -3438,6 +3476,7 @@ impl Shell {
     /// [`Shell::emergente_buffer_size`].
     // 0.1.0
     // modified 0.1.1 -- pinta con el renderer modal y la máscara reutilizable
+    // modified 0.2.4 -- el launchpad con su propio renderer: reabrirlo no rasteriza los iconos otra vez
     pub fn draw_emergente(&mut self, buf: &mut [u8]) -> Vec<Damage> {
         let Some((e, canvas)) = self.emergente.as_mut() else {
             return Vec::new();
@@ -3446,17 +3485,28 @@ impl Shell {
         if let Emergente::Buscador(b) = e {
             b.recoger();
         }
-        let fondo = e.fondo().unwrap_or(Color::TRANSPARENT);
+        let renderer = match e {
+            Emergente::Launchpad(_) => &mut self.renderer_launchpad,
+            _ => &mut self.renderer_modal,
+        };
+        let (fondo, radio) = e.fondo_y_radio();
+        let (w, h) = canvas.buffer_size();
+        let scale = canvas.scale;
         let view = e.view();
-        Self::paint_con_fondo(
+        let damage = Self::paint_con_fondo(
             canvas,
-            &mut self.renderer_modal,
+            renderer,
             &mut self.mask,
             &self.theme,
             view,
             buf,
-            fondo,
-        )
+            fondo.unwrap_or(Color::TRANSPARENT),
+        );
+        if let Some(r) = radio {
+            redondear_esquinas(buf, w, h, r * scale, Alfa::Premultiplicado);
+        }
+        e.marcar_pintada();
+        damage
     }
 
     /// Qué pasa al pulsar en el panel, en coordenadas lógicas de pantalla.
@@ -5050,7 +5100,8 @@ impl Shell {
 
     /// El diálogo de pegar: acceso directo o copia de `rutas`.
     // añadido en la 0.2.4
-    pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf]) {
+    // modified 0.2.4 -- recorrer las carpetas bloquearía el dibujo del diálogo
+    pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf], peso: u64) {
         let nombres: Vec<String> = rutas
             .iter()
             .filter_map(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -5061,7 +5112,6 @@ impl Shell {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let peso = rutas.iter().map(|r| escritorio::peso(r)).sum();
         self.abrir(Emergente::Dialogo(emergente::dialogo::Dialogo::pegar(
             &nombres, &origen, peso,
         )));
@@ -5534,6 +5584,53 @@ mod pruebas_esquinas {
         redondear_esquinas(&mut rgba, 4, 4, 2.0, Alfa::Recto);
         assert_eq!(&rgba[..3], [200, 200, 200]);
         assert!(rgba[3] < 200);
+    }
+
+    /// El recorte limitado a las cuatro esquinas coincide píxel a píxel con el
+    /// barrido completo para cualquier tamaño, radio y modo de alfa.
+    #[test]
+    fn redondear_esquinas_por_cuatro_esquinas_coincide_con_el_barrido_completo() {
+        let referencia = |rgba: &mut [u8], ancho: u32, alto: u32, radio: f32, alfa: Alfa| {
+            let (w, h) = (ancho as usize, alto as usize);
+            let r = radio.clamp(0.0, w.min(h) as f32 / 2.0);
+            for (i, px) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .take(w * h)
+                .enumerate()
+            {
+                let c = cobertura(i % w, i / w, w, h, r);
+                if c >= 1.0 {
+                    continue;
+                }
+                let canales = match alfa {
+                    Alfa::Recto => &mut px[3..],
+                    Alfa::Premultiplicado => &mut px[..],
+                };
+                canales
+                    .iter_mut()
+                    .for_each(|v| *v = (*v as f32 * c).round() as u8);
+            }
+        };
+
+        for (w, h, r) in [
+            (352u32, 411u32, 36.0),
+            (616, 1100, 31.5),
+            (41, 41, 20.5),
+            (25, 19, 0.3),
+        ] {
+            for alfa in [Alfa::Recto, Alfa::Premultiplicado] {
+                let semilla: Vec<u8> = (0..(w * h * 4) as usize)
+                    .map(|i| ((i * 37 + 13) % 256) as u8)
+                    .collect();
+                let mut rapido = semilla.clone();
+                let mut completo = semilla;
+                redondear_esquinas(&mut rapido, w, h, r, alfa);
+                referencia(&mut completo, w, h, r, alfa);
+                assert_eq!(rapido, completo, "discrepancia en {w}x{h} r={r} {alfa:?}");
+            }
+        }
     }
 
     /// La isla enseña lo de las demás apps, no lo de la que tienes delante.

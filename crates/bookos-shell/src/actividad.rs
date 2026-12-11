@@ -25,15 +25,11 @@
 //!   color del disco hacía que el botón de reproducir cambiase de color con
 //!   cada canción y dejase de leerse como el control del sistema.
 //!
-//! ## Pendiente: inglés
+//! ## Idioma
 //!
-//! Los textos propios de la isla están **solo en español**: este fichero no
-//! pasa ninguno por [`crate::t`], al contrario que el resto de emergentes, así
-//! que con `LANG` en inglés sale igual. Son unos 25: grabadora, temporizador,
-//! calendario (incluidos los `format!` de `cuenta_atras` y `formato_corto`,
-//! que necesitan su rama por idioma), Zenith, «A continuación» de la música y
-//! los botones. El título y el subtítulo no entran: los manda la aplicación
-//! que publica la actividad, en su idioma.
+//! Los textos propios pasan por [`crate::t`] como en el resto de emergentes.
+//! El título y el subtítulo no: los manda la aplicación que publica la
+//! actividad, en su idioma.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -3783,19 +3779,21 @@ const CALENDARIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 /// en cada llamada, y crearlo en la vista volvía a decodificar el PNG en cada
 /// repintado.
 pub(crate) static FOTOS_BUDS: std::sync::LazyLock<[image::Handle; 5]> =
-    std::sync::LazyLock::new(|| {
-        [
-            include_bytes!("../assets/buds/izquierdo.png").as_slice(),
-            include_bytes!("../assets/buds/derecho.png").as_slice(),
-            include_bytes!("../assets/buds/estuche.png").as_slice(),
-            // Los dos juntos, para la cabecera: 96 px, 32 puntos a escala 3.
-            include_bytes!("../assets/buds/pareja.png").as_slice(),
-            // Y otra vez a 54 px para la píldora y la burbuja: reducir la de 96 a
-            // 18 puntos sin filtro la dejaba en una mancha.
-            include_bytes!("../assets/buds/pareja-pequena.png").as_slice(),
-        ]
-        .map(image::Handle::from_bytes)
-    });
+    std::sync::LazyLock::new(|| PNG_BUDS.map(image::Handle::from_bytes));
+
+/// Los PNG de [`FOTOS_BUDS`], aparte porque el aviso de desconectar saca de
+/// ellos la versión gris y la iluminada.
+// añadido en la 0.2.4
+pub(crate) const PNG_BUDS: [&[u8]; 5] = [
+    include_bytes!("../assets/buds/izquierdo.png"),
+    include_bytes!("../assets/buds/derecho.png"),
+    include_bytes!("../assets/buds/estuche.png"),
+    // Los dos juntos, para la cabecera: 96 px, 32 puntos a escala 3.
+    include_bytes!("../assets/buds/pareja.png"),
+    // Y otra vez a 54 px para la píldora y la burbuja: reducir la de 96 a
+    // 18 puntos sin filtro la dejaba en una mancha.
+    include_bytes!("../assets/buds/pareja-pequena.png"),
+];
 const FOTO_FILA: f32 = 28.0;
 /// Heroicons 2.1.5 `16/solid/speaker-wave` (BookOS-HIG).
 const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M7.557 2.066A.75.75 0 0 1 8 2.75v10.5a.75.75 0 0 1-1.248.56L3.59 11H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h1.59l3.162-2.81a.75.75 0 0 1 .805-.124ZM12.95 3.05a.75.75 0 1 0-1.06 1.06 5.5 5.5 0 0 1 0 7.78.75.75 0 1 0 1.06 1.06 7 7 0 0 0 0-9.9Z"/><path d="M10.828 5.172a.75.75 0 1 0-1.06 1.06 2.5 2.5 0 0 1 0 3.536.75.75 0 1 0 1.06 1.06 4 4 0 0 0 0-5.656Z"/></svg>"##;

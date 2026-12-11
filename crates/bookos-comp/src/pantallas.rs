@@ -597,7 +597,7 @@ pub fn normalizar(peticion: &mut [Peticion]) {
 // ── Persistencia ─────────────────────────────────────────────────────────
 
 // 0.1.0
-fn ruta() -> Option<PathBuf> {
+pub(crate) fn ruta() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
@@ -742,15 +742,19 @@ fn booleano(v: &str) -> Option<bool> {
     }
 }
 
+pub fn cargar_desde(ruta: &std::path::Path) -> Vec<Peticion> {
+    match std::fs::read_to_string(ruta) {
+        Ok(texto) => deserializar(&texto),
+        Err(_) => Vec::new(),
+    }
+}
+
 // 0.1.0
 pub fn cargar() -> Vec<Peticion> {
     let Some(ruta) = ruta() else {
         return Vec::new();
     };
-    match std::fs::read_to_string(&ruta) {
-        Ok(texto) => deserializar(&texto),
-        Err(_) => Vec::new(),
-    }
+    cargar_desde(&ruta)
 }
 
 /// Guarda **atómicamente**: fichero temporal en el mismo directorio, `fsync` y
@@ -853,6 +857,8 @@ pub fn aplicar(
         // Se aplicó y se ve: que no se pueda escribir el fichero es un fallo
         // real, pero no invalida lo que el usuario ya tiene delante.
         tracing::warn!("no se pudo guardar la configuración de pantallas: {err}");
+    } else {
+        crate::publicar::publicar_pantallas();
     }
     Ok(())
 }

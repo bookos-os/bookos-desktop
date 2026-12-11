@@ -1136,11 +1136,12 @@ fn handle_redondeado(mut rgba: Vec<u8>, pw: u32, ph: u32) -> iced_core::image::H
 }
 
 // añadido en la 0.2.4
+// modified 0.2.4 -- la miniatura debe resolver las mismas fuentes del fondo aplicado
 fn rasterizar_ruta(ruta: &std::path::Path, pw: u32, ph: u32) -> Option<Vec<u8>> {
     if ruta.extension().is_some_and(|ext| ext == "svg") {
         use resvg::tiny_skia::{Color as Tinta, Pixmap, Transform};
         let datos = std::fs::read(ruta).ok()?;
-        let arbol = resvg::usvg::Tree::from_data(&datos, &resvg::usvg::Options::default()).ok()?;
+        let arbol = crate::fondos::arbol_svg(ruta, &datos)?;
         let t = arbol.size();
         // Como `ContentFit::Cover`: llena el hueco y recorta lo que sobra.
         let escala = (pw as f32 / t.width()).max(ph as f32 / t.height());

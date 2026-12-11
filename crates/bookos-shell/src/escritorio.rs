@@ -1027,16 +1027,25 @@ pub(crate) fn lineas(texto: &str, ancho: f32, tamaño: f32, max: usize) -> Vec<S
 /// que cruza la banda elástica.
 // 0.1.0
 fn cortar(texto: &str, ancho: f32, tamaño: f32) -> (String, String) {
-    if crate::widget::ancho_de(texto, tamaño) <= ancho {
+    let ancho_total = crate::widget::ancho_de(texto, tamaño);
+    if ancho_total <= ancho {
         return (texto.to_string(), String::new());
     }
-    let letras: Vec<char> = texto.chars().collect();
-    let medio = crate::widget::ancho_de(texto, tamaño) / letras.len() as f32;
+    let inicios: Vec<usize> = texto.char_indices().map(|(b, _)| b).collect();
+    let total_chars = inicios.len();
+    let medio = ancho_total / total_chars as f32;
     let mut caben = (ancho / medio).floor().max(1.0) as usize;
-    caben = caben.min(letras.len());
+    caben = caben.min(total_chars);
+    let fin_bytes = |n: usize| -> usize {
+        if n < total_chars {
+            inicios[n]
+        } else {
+            texto.len()
+        }
+    };
     while caben > 1 {
-        let linea: String = letras[..caben].iter().collect();
-        if crate::widget::ancho_de(&linea, tamaño) <= ancho {
+        let linea = &texto[..fin_bytes(caben)];
+        if crate::widget::ancho_de(linea, tamaño) <= ancho {
             break;
         }
         caben -= 1;
@@ -1044,19 +1053,18 @@ fn cortar(texto: &str, ancho: f32, tamaño: f32) -> (String, String) {
     // Se prefiere partir por un separador, si cae en la segunda mitad de lo que
     // cabe: cortar «informe-trimestral.pdf» por en medio de «trimes|tral» se
     // lee peor que dejar el guion al final del renglón.
-    let corte = letras[..caben]
+    let bytes = texto.as_bytes();
+    let corte = inicios[..caben]
         .iter()
-        .rposition(|c| matches!(c, ' ' | '-' | '_'))
-        .map(|i| i + 1)
+        .enumerate()
+        .rev()
+        .find_map(|(i, &b)| matches!(bytes[b], b' ' | b'-' | b'_').then_some(i + 1))
         .filter(|i| i * 2 >= caben)
         .unwrap_or(caben);
+    let corte_bytes = fin_bytes(corte);
     (
-        letras[..corte]
-            .iter()
-            .collect::<String>()
-            .trim_end()
-            .to_string(),
-        letras[corte..].iter().collect(),
+        texto[..corte_bytes].trim_end().to_string(),
+        texto[corte_bytes..].to_string(),
     )
 }
 

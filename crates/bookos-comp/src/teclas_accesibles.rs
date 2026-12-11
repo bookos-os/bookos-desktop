@@ -203,14 +203,120 @@ fn gastar(pegadas: &mut HashMap<u32, Pegada>) -> Vec<u32> {
     puestas
 }
 
+/// Un modificador tal como se enseña: da igual si fue la Mayús de la
+/// izquierda o la de la derecha.
+// añadido en la 0.2.4
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Familia {
+    Mayus,
+    Ctrl,
+    Alt,
+}
+
+const FAMILIAS: [Familia; 3] = [Familia::Mayus, Familia::Ctrl, Familia::Alt];
+
+impl Familia {
+    // añadido en la 0.2.4
+    fn de(raw: u32) -> Self {
+        match raw {
+            MAYUS_IZQ | MAYUS_DCHA => Self::Mayus,
+            CTRL_IZQ | CTRL_DCHA => Self::Ctrl,
+            _ => Self::Alt,
+        }
+    }
+}
+
+/// Lo que se ve de una familia. `Abajo` cuenta como nada: es la tecla
+/// mantenida de siempre, y avisar de ella saldría con cada atajo.
+// añadido en la 0.2.4
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Visto {
+    Nada,
+    Puesta,
+    Bloqueada,
+}
+
+// añadido en la 0.2.4
+fn resumen(pegadas: &HashMap<u32, Pegada>) -> [Visto; 3] {
+    FAMILIAS.map(|familia| {
+        pegadas
+            .iter()
+            .filter(|(raw, _)| Familia::de(**raw) == familia)
+            .map(|(_, p)| match p {
+                Pegada::Puesta | Pegada::AbajoParaBloquear => Visto::Puesta,
+                Pegada::Bloqueada | Pegada::AbajoParaLiberar => Visto::Bloqueada,
+                Pegada::Abajo { .. } => Visto::Nada,
+            })
+            .fold(Visto::Nada, |a, b| match (a, b) {
+                (Visto::Bloqueada, _) | (_, Visto::Bloqueada) => Visto::Bloqueada,
+                (Visto::Puesta, _) | (_, Visto::Puesta) => Visto::Puesta,
+                _ => Visto::Nada,
+            })
+    })
+}
+
+/// El aviso que toca al pasar de `antes` a `despues`: icono y texto del
+/// último cambio. Sin teclas especiales no hay forma de saber qué está
+/// puesto, y una Mayús bloqueada que no se ve hace escribir una frase entera
+/// en mayúsculas. Gastar una puesta con la tecla siguiente no avisa: es el uso
+/// normal, y saldría con cada letra.
+// añadido en la 0.2.4
+fn aviso(antes: [Visto; 3], despues: [Visto; 3]) -> Option<(&'static str, &'static str)> {
+    use bookos_shell::t;
+    FAMILIAS
+        .iter()
+        .zip(antes.iter().zip(despues))
+        .filter_map(|(familia, (antes, despues))| {
+            let texto = match (familia, antes, despues) {
+                (_, a, d) if *a == d => return None,
+                (_, Visto::Puesta, Visto::Nada) => return None,
+                (Familia::Mayus, _, Visto::Puesta) => {
+                    t("Mayús para la siguiente tecla", "Shift for the next key")
+                }
+                (Familia::Ctrl, _, Visto::Puesta) => {
+                    t("Ctrl para la siguiente tecla", "Ctrl for the next key")
+                }
+                (Familia::Alt, _, Visto::Puesta) => {
+                    t("Alt para la siguiente tecla", "Alt for the next key")
+                }
+                (Familia::Mayus, _, Visto::Bloqueada) => t("Mayús bloqueada", "Shift locked"),
+                (Familia::Ctrl, _, Visto::Bloqueada) => t("Ctrl bloqueada", "Ctrl locked"),
+                (Familia::Alt, _, Visto::Bloqueada) => t("Alt bloqueada", "Alt locked"),
+                (Familia::Mayus, _, Visto::Nada) => t("Mayús suelta", "Shift released"),
+                (Familia::Ctrl, _, Visto::Nada) => t("Ctrl suelta", "Ctrl released"),
+                (Familia::Alt, _, Visto::Nada) => t("Alt suelta", "Alt released"),
+            };
+            let icono = match (familia, despues) {
+                (Familia::Mayus, Visto::Bloqueada) => "mayus-fija",
+                (Familia::Mayus, _) => "mayus",
+                (Familia::Ctrl, _) => "tecla-ctrl",
+                (Familia::Alt, _) => "tecla-alt",
+            };
+            Some((icono, texto))
+        })
+        .next_back()
+}
+
+/// Enseña en el OSD lo que haya cambiado desde `antes`.
+// añadido en la 0.2.4
+fn avisar_cambio(state: &mut BookosComp, antes: [Visto; 3]) {
+    let despues = resumen(&state.teclas_accesibles.pegadas);
+    if let Some((icono, texto)) = aviso(antes, despues) {
+        crate::multimedia::avisar(state, (icono, None, Some(texto.into())));
+    }
+}
+
+// modified 0.2.4 -- avisa en pantalla de lo que queda puesto o bloqueado
 fn pegajosas(state: &mut BookosComp, codigo: Keycode, estado: KeyState, time: u32) {
     if !state.teclas_accesibles.especiales {
         crate::input::entregar_tecla(state, codigo, estado, time);
         return;
     }
+    let antes = resumen(&state.teclas_accesibles.pegadas);
     for (raw, estado) in decidir(&mut state.teclas_accesibles.pegadas, codigo.raw(), estado) {
         crate::input::entregar_tecla(state, Keycode::new(raw), estado, time);
     }
+    avisar_cambio(state, antes);
 }
 
 fn decidir_tras_clic(pegadas: &mut HashMap<u32, Pegada>) -> Vec<u32> {
@@ -267,6 +373,44 @@ mod pruebas {
 
     fn pasa(m: &mut HashMap<u32, Pegada>, raw: u32, e: KeyState) -> Vec<(u32, KeyState)> {
         decidir(m, raw, e)
+    }
+
+    /// Se avisa al poner, al bloquear y al soltar a mano; no al gastarla con
+    /// la tecla siguiente, que es lo normal.
+    #[test]
+    fn el_aviso_sigue_a_lo_que_queda_puesto() {
+        let mut m = HashMap::new();
+        let mut antes = resumen(&m);
+        let mut avisos = Vec::new();
+        for (raw, e) in [
+            (MAYUS_IZQ, P),
+            (MAYUS_IZQ, R), // puesta
+            (30 + 8, P),    // la «a» la gasta: sin aviso
+            (30 + 8, R),
+            (CTRL_DCHA, P),
+            (CTRL_DCHA, R), // puesta
+            (CTRL_DCHA, P),
+            (CTRL_DCHA, R), // bloqueada
+            (CTRL_DCHA, P),
+            (CTRL_DCHA, R), // suelta
+        ] {
+            pasa(&mut m, raw, e);
+            let despues = resumen(&m);
+            if let Some((icono, _)) = aviso(antes, despues) {
+                avisos.push((icono, despues));
+            }
+            antes = despues;
+        }
+        use Visto::{Bloqueada, Nada, Puesta};
+        assert_eq!(
+            avisos,
+            [
+                ("mayus", [Puesta, Nada, Nada]),
+                ("tecla-ctrl", [Nada, Puesta, Nada]),
+                ("tecla-ctrl", [Nada, Bloqueada, Nada]),
+                ("tecla-ctrl", [Nada, Nada, Nada]),
+            ]
+        );
     }
 
     #[test]

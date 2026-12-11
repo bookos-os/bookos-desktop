@@ -20,8 +20,19 @@ umask 022
 # Deja el VT negro y sin cursor desde el instante cero y desvía toda salida
 # de la sesión al registro privado para que nada pinte texto sobre tty1 antes
 # de que el compositor tome DRM/KMS.
-[ -t 1 ] && printf '\033[?25l\033[30;40m\033[3J\033[2J\033[H' 2>/dev/null || true
+[ ! -S /run/bookos-relevo/socket ] && [ -t 1 ] && printf '\033[?25l\033[30;40m\033[3J\033[2J\033[H' 2>/dev/null || true
 registro="${XDG_RUNTIME_DIR:-/tmp}/bookos-session.log"
+# El registro se escribe en disco y en $XDG_RUNTIME_DIR queda solo un enlace,
+# para que lo que ya lo busca allí siga encontrándolo. En /run vivía entero y
+# un cuelgue que acababa en reinicio forzado se llevaba la única pista: el
+# 09/12 la sesión murió a las 02:18 sin apagado limpio y del compositor no
+# quedó ni una línea. Se guarda también el de la sesión anterior, que es el
+# que hay que mirar después de un reinicio así.
+estado_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bookos"
+if mkdir -p "$estado_dir" 2>/dev/null; then
+    [ -f "$estado_dir/sesion.log" ] && mv -f "$estado_dir/sesion.log" "$estado_dir/sesion-anterior.log"
+    : >"$estado_dir/sesion.log" 2>/dev/null && ln -sfn "$estado_dir/sesion.log" "$registro" 2>/dev/null
+fi
 if : >"$registro" 2>/dev/null && chmod 600 "$registro" 2>/dev/null; then
     exec >>"$registro" 2>&1
 else
@@ -278,7 +289,6 @@ while true; do
     comp=""
     # Cerrar sesión, apagar y Ctrl+Alt+Retroceso no son fallos.
     [ "$codigo" -eq 0 ] && exit 0
-    estado_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bookos"
     mkdir -p "$estado_dir"
     error_log="$estado_dir/compositor-last-crash.log"
     cp "$registro" "$error_log" || error_log="$registro"

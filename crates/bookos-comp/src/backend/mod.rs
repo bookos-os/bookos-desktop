@@ -4234,6 +4234,7 @@ pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
         cristal.subir_reducido(renderer, &cristal_rgba, cristal_tam, fondo.rgba().1);
         state.cristal_commit.increment();
     }
+    crate::arranque::guardar_fondo(cristal_rgba, cristal_tam, fondo.rgba().1);
     state.fondo_saliente = if animar {
         state.fondo.take().map(|anterior| (anterior, inicio))
     } else {

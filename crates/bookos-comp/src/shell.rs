@@ -878,6 +878,11 @@ impl ShellHost {
         true
     }
 
+    // añadido en la 0.2.4
+    pub fn teclado_en_barra(&self) -> bool {
+        self.shell.foco_barra().is_some()
+    }
+
     /// Un clic con el puntero suelta el foco de las barras: quien usa el ratón
     /// no quiere un anillo que se quede donde estaba el teclado.
     // añadido en la 0.2.2
@@ -1204,6 +1209,16 @@ impl ShellHost {
         zonas
     }
 
+    /// El panel y el dock entran desde fuera al iniciar sesión, a partir de
+    /// `desde`, con la misma animación con que vuelven de apartarse.
+    // añadido en la 0.2.4
+    pub fn entrar_barras(&mut self, desde: std::time::Instant) {
+        for barra in [&mut self.panel_barra, &mut self.dock_barra] {
+            barra.desde_fraccion = 1.0;
+            barra.desde = desde;
+        }
+    }
+
     /// ¿Está esta barra donde se puede pulsar? Se cuenta como visible mientras
     /// no se haya apartado más de la mitad: durante la animación sigue
     /// respondiendo, que es menos raro que perder el clic a media transición.
@@ -1498,8 +1513,9 @@ impl ShellHost {
     }
 
     // añadido en la 0.2.3
-    pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf]) {
-        self.abrir_dialogo_escritorio(|s| s.abrir_pegar(rutas));
+    // modified 0.2.4 -- el tamaño se calcula fuera del bucle de entrada
+    pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf], peso: u64) {
+        self.abrir_dialogo_escritorio(|s| s.abrir_pegar(rutas, peso));
     }
 
     // añadido en la 0.2.3
@@ -2169,7 +2185,7 @@ impl ShellHost {
                 // color iban cada vez más atrasados. Pinta `animar_emergente`.
                 if self.shell.emergente_agarrada() {
                     self.emergente_por_pintar = true;
-                } else {
+                } else if !self.shell.emergente_needs_paint() {
                     self.sincronizar_emergente();
                 }
             }
@@ -2195,10 +2211,14 @@ impl ShellHost {
 
         // El resalte del widget bajo el puntero. Con algo a pantalla completa
         // encima —el launchpad— el panel no se ve, y señalar ahí no tiene
-        // sentido.
+        // sentido. La tarjeta abierta de la isla también tapa el panel: su ⋯
+        // cae sobre el widget de escritorios, que se encendía como si el
+        // puntero estuviera en él.
+        // modificado en la 0.2.4
         let en_panel = (self.a_la_vista(Barra::Panel)
             && y < self.shell.panel_height() as f64
-            && !self.shell.emergente_tapa_la_pantalla())
+            && !self.shell.emergente_tapa_la_pantalla()
+            && Self::dentro(self.actividad_rect(), x, y).is_none())
         .then_some(x as f32);
         let repintar = self
             .guard("puntero panel", |host| host.shell.panel_puntero(en_panel))
@@ -2388,7 +2408,19 @@ impl ShellHost {
             self.colocar_emergente(ancla, (w, alto_colocacion.unwrap_or(h)));
         }
         if rehacer {
-            self.emergente = Some(Surface::new(buffer, (w, h)));
+            let prev_cristal = if !nueva && !cambio_de_tarjeta {
+                self.emergente
+                    .take()
+                    .map(|s| (s.ids_cristal, s.cambios_cristal))
+            } else {
+                None
+            };
+            let mut surface = Surface::new(buffer, (w, h));
+            if let Some((ids, cambios)) = prev_cristal {
+                surface.ids_cristal = ids;
+                surface.cambios_cristal = cambios;
+            }
+            self.emergente = Some(surface);
             // En un cambio de página con el mismo tamaño se conserva exactamente
             // la ubicación anterior para que no pueda saltar ni un píxel en vertical.
             if matches!(
@@ -3765,7 +3797,7 @@ impl ShellHost {
                 host.shell.emergente_desplazar_con_origen(dx as f32, dy as f32, dedos)
             })
             .unwrap_or(false);
-        if repintar {
+        if repintar && self.shell.emergente_nombre() == Some("launchpad") {
             self.sincronizar_emergente();
         }
         // Consumido aunque no haya cambiado de página: el gesto es del
@@ -4210,10 +4242,10 @@ impl ShellHost {
         // a punto de cumplirse y se salte un fotograma.
         let arrastre = self.emergente_por_pintar
             && self.arrastre_pintado_en.elapsed() >= std::time::Duration::from_millis(6);
-        if self.dead || !(arrastre || self.shell.emergente_animando()) {
+        if self.dead || !(arrastre || self.shell.emergente_needs_paint()) {
             return;
         }
-        if arrastre {
+        if self.emergente_por_pintar {
             self.emergente_por_pintar = false;
             self.arrastre_pintado_en = std::time::Instant::now();
         }
@@ -4495,7 +4527,16 @@ impl ShellHost {
     /// usuario pulsaba otra cosa y tiene que llegarle.
     // 0.1.0
     pub fn recoger_actividad_fuera(&mut self, x: f64, y: f64) -> bool {
-        if self.dead || Self::dentro(self.actividad_rect(), x, y).is_some() {
+        if Self::dentro(self.actividad_rect(), x, y).is_some() {
+            return false;
+        }
+        self.recoger_actividad()
+    }
+
+    /// Recoge la tarjeta abierta de la isla, si la hay.
+    // añadido en la 0.2.4
+    pub fn recoger_actividad(&mut self) -> bool {
+        if self.dead {
             return false;
         }
         let recogida =
@@ -6927,6 +6968,7 @@ impl ShellHost {
     pub fn animando(&self) -> bool {
         if self.emergente_por_pintar
             || self.shell.emergente_animando()
+            || (!self.dead && self.shell.emergente_needs_paint())
             || self.shell.panel_animando()
             || self.shell.dock_animando()
             || self.shell.conmutador_animando()
@@ -7694,6 +7736,7 @@ mod tests {
     }
 
     #[test]
+    // modified 0.2.4 -- protege el fondo del launchpad de la captura de la escena
     fn el_launchpad_conserva_el_cristal_sobre_una_ventana_a_pantalla_completa() {
         let mut host =
             super::ShellHost::new(1920, 1080, 1.0, Some(bookos_shell::Config::default()));
@@ -7702,6 +7745,7 @@ mod tests {
         host.alternar_launchpad();
         let zonas = host.zonas_cristal(true);
         assert_eq!(zonas.len(), 1, "el launchpad desenfoca toda la pantalla");
+        assert_eq!(zonas[0].canal, super::CanalCristal::Pantalla);
         assert_eq!(
             zonas[0].rect,
             smithay::utils::Rectangle::from_size((1920, 1080).into())
@@ -9341,6 +9385,40 @@ mod pruebas_transicion {
                 cy - 20.0
             );
         }
+    }
+
+    #[test]
+    fn desplazar_portapapeles_coalesce_pintura_hasta_animar() {
+        let mut host = ShellHost::new(2880, 1800, 1.75, Some(bookos_shell::Config::default()));
+        let items: Vec<_> = (1..=20)
+            .map(|i| elemento_portapapeles_prueba(i, &format!("Elemento {i} para probar scroll")))
+            .collect();
+        host.alternar_portapapeles(400.0, 200.0, items);
+        host.entrada_sin_ver.set(false);
+        let mut m = host.muelle_emergente.get();
+        m.fijar(1.0);
+        host.muelle_emergente.set(m);
+        assert!(!host.animando());
+        super::COSTE_PINTURA.with(|c| c.set(std::time::Duration::ZERO));
+
+        for _ in 0..20 {
+            assert!(host.desplazar(0.0, 14.0, true));
+        }
+        assert_eq!(
+            super::COSTE_PINTURA.with(|c| c.get()),
+            std::time::Duration::ZERO,
+            "los eventos seguidos de touchpad no deben rasterizar síncronamente"
+        );
+        assert!(host.shell.emergente_needs_paint());
+        assert!(host.animando());
+
+        host.animar_emergente();
+        assert!(
+            super::COSTE_PINTURA.with(|c| c.get()) > std::time::Duration::ZERO,
+            "animar_emergente debe pintar el fotograma acumulado"
+        );
+        assert!(!host.shell.emergente_needs_paint());
+        assert!(!host.animando());
     }
 }
 

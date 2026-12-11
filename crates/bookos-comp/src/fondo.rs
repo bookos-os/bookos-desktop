@@ -104,8 +104,8 @@ impl Trozo {
 /// Qué trozo de la imagen se ve y en qué trozo de la pantalla cae.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Encuadre {
-    imagen: Trozo,
-    pantalla: Trozo,
+    pub(crate) imagen: Trozo,
+    pub(crate) pantalla: Trozo,
 }
 
 impl Encuadre {
@@ -1297,6 +1297,7 @@ fn decodificar_variante(
         .or_else(|| decodificar_estatico(ruta))
 }
 
+// modified 0.2.4 -- los SVG anteriores podían quedar cacheados sin el texto
 pub(crate) fn decodificar_estatico(ruta: &Path) -> Option<(Vec<u8>, u32, u32)> {
     if ruta.extension().and_then(|e| e.to_str()) != Some("svg") {
         return bookos_shell::decodificar_rgba(ruta);
@@ -1342,20 +1343,13 @@ pub(crate) fn decodificar_estatico(ruta: &Path) -> Option<(Vec<u8>, u32, u32)> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
     let raster = raiz_cache.map(|raiz| {
         raiz.join("bookos/fondos")
-            .join(format!("svg-{:x}.png", huella.finish()))
+            .join(format!("svg-v2-{:x}.png", huella.finish()))
     });
     if let Some(imagen) = raster.as_deref().and_then(bookos_shell::decodificar_rgba) {
         return Some(imagen);
     }
-    let mut opciones = resvg::usvg::Options {
-        resources_dir: ruta.parent().map(Path::to_path_buf),
-        ..Default::default()
-    };
     let datos = std::fs::read(ruta).ok()?;
-    if datos.windows(4).any(|trozo| trozo == b"text") {
-        opciones.fontdb_mut().load_system_fonts();
-    }
-    let arbol = resvg::usvg::Tree::from_data(&datos, &opciones).ok()?;
+    let arbol = bookos_shell::fondos::arbol_svg(ruta, &datos)?;
     let tamano = arbol.size().to_int_size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(tamano.width(), tamano.height())?;
     // Un fondo es opaco por definición. Esto evita que un SVG con zonas

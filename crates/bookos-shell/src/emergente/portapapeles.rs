@@ -4,6 +4,7 @@
 //! quedan en el shell, y al elegir una entrada el compositor repone la
 //! selección y envía el pegado al destino que tenía el foco al abrirse.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,21 +47,54 @@ const SEG_TAB_ANCHO: f32 = (INTERIOR - SEG_PAD * 2.0) / 3.0;
 /// Tope físico de la miniatura (2× sobre la caja lógica de 320×92).
 const MINI_MAX_W: u32 = 640;
 const MINI_MAX_H: u32 = 184;
+/// Límite de caracteres visibles tras colapsar espacios en dos líneas de tarjeta.
+const MAX_PREVIEW_CHARS: usize = 220;
 
-/// Miniatura RGBA8 ya escalada y con esquinas redondeadas para tiny-skia.
+/// Miniatura RGBA8 ya escalada, con esquinas redondeadas y handle de imagen estable.
 #[derive(Debug, Clone)]
 pub struct MiniaturaPortapapeles {
     pub ancho_original: u32,
     pub alto_original: u32,
     pub ancho: u32,
     pub alto: u32,
-    pub rgba: Arc<Vec<u8>>,
+    handle: imagen::Handle,
+}
+
+impl MiniaturaPortapapeles {
+    /// Envuelve píxeles RGBA8 ya listos en un `Handle` estable reutilizable entre aperturas.
+    pub fn nueva(
+        ancho_original: u32,
+        alto_original: u32,
+        ancho: u32,
+        alto: u32,
+        rgba: Vec<u8>,
+    ) -> Self {
+        Self {
+            ancho_original,
+            alto_original,
+            ancho,
+            alto,
+            handle: imagen::Handle::from_rgba(ancho, alto, rgba),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> imagen::Handle {
+        self.handle.clone()
+    }
+
+    /// Bytes RGBA8 de la miniatura ya escalada y recortada.
+    pub fn rgba(&self) -> &[u8] {
+        match &self.handle {
+            imagen::Handle::Rgba { pixels, .. } => pixels.as_ref(),
+            _ => &[],
+        }
+    }
 }
 
 /// Tipo de contenido de una entrada del historial.
 #[derive(Debug, Clone)]
 pub enum ContenidoPortapapeles {
-    Texto(String),
+    Texto(Arc<str>),
     Imagen {
         formato: String,
         miniatura: MiniaturaPortapapeles,
@@ -80,7 +114,15 @@ pub struct ElementoPortapapeles {
 /// Decodifica una imagen en memoria, la escala conservando su relación de aspecto
 /// y redondea sus esquinas en los píxeles (tiny-skia ignora `Image::border_radius`).
 pub fn miniatura_de_imagen(bytes: &[u8]) -> Option<MiniaturaPortapapeles> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let mut lector = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limites = image::Limits::default();
+    limites.max_image_width = Some(16_384);
+    limites.max_image_height = Some(16_384);
+    limites.max_alloc = Some(256 * 1024 * 1024);
+    lector.limits(limites);
+    let img = lector.decode().ok()?;
     let ancho_original = img.width();
     let alto_original = img.height();
     if ancho_original == 0 || alto_original == 0 {
@@ -105,15 +147,14 @@ pub fn miniatura_de_imagen(bytes: &[u8]) -> Option<MiniaturaPortapapeles> {
         .max(alto as f32 / MINI_CAJA_H)
         .max(1.0);
     let radio = (tema::R_BOTON_PEQUENO * escala_visual).min(ancho.min(alto) as f32 / 2.0);
-    let mut rgba = rgba_img.as_mut();
-    crate::redondear_esquinas(&mut rgba, ancho, alto, radio, crate::Alfa::Recto);
-    Some(MiniaturaPortapapeles {
+    crate::redondear_esquinas(rgba_img.as_mut(), ancho, alto, radio, crate::Alfa::Recto);
+    Some(MiniaturaPortapapeles::nueva(
         ancho_original,
         alto_original,
         ancho,
         alto,
-        rgba: Arc::new(rgba_img.into_raw()),
-    })
+        rgba_img.into_raw(),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,12 +203,57 @@ enum Zona {
     Eliminar(usize),
 }
 
+struct EntradaCache {
+    preview_lineas: OnceCell<Vec<String>>,
+    meta_texto: OnceCell<String>,
+    meta_fijada: bool,
+    meta_hora: String,
+    busqueda_norm: OnceCell<String>,
+}
+
+impl EntradaCache {
+    fn nueva(el: &ElementoPortapapeles) -> Self {
+        Self {
+            preview_lineas: OnceCell::new(),
+            meta_texto: OnceCell::new(),
+            meta_fijada: el.fijada,
+            meta_hora: el.hora.clone(),
+            busqueda_norm: OnceCell::new(),
+        }
+    }
+}
+
+struct IconosPortapapeles {
+    cerrar: icono::Icono,
+    buscar: icono::Icono,
+    copiar: icono::Icono,
+    fijar: icono::Icono,
+    fijar_anclado: icono::Icono,
+    papelera: icono::Icono,
+}
+
+impl IconosPortapapeles {
+    fn cargar() -> Self {
+        Self {
+            cerrar: icono::propio("cerrar").expect("cerrar es un icono integrado"),
+            buscar: icono::propio("buscar").expect("buscar es un icono integrado"),
+            copiar: icono::propio("copiar").expect("copiar es un icono integrado"),
+            fijar: icono::propio("fijar").expect("icono de fijar integrado"),
+            fijar_anclado: icono::propio("fijar-anclado").expect("fijar-anclado integrado"),
+            papelera: icono::propio("papelera").expect("icono de papelera integrado"),
+        }
+    }
+}
+
 pub struct Portapapeles {
     ancla: Ancla,
     elementos: Vec<ElementoPortapapeles>,
-    handles: HashMap<u64, imagen::Handle>,
+    caches: Vec<EntradaCache>,
     visibles: Vec<usize>,
+    posiciones: Vec<(f32, f32)>,
+    alto_total: f32,
     consulta: String,
+    consulta_recortada: OnceCell<String>,
     filtro: Filtro,
     elegido: usize,
     desplazamiento: tema::Transicion,
@@ -178,16 +264,22 @@ pub struct Portapapeles {
     sobre_cerrar: bool,
     sobre_vaciar: bool,
     agarre: Option<(f32, f32)>,
+    ancho_vaciar: f32,
+    iconos: IconosPortapapeles,
 }
 
 impl Portapapeles {
     pub fn new(x: f32, y: f32, elementos: Vec<ElementoPortapapeles>) -> Self {
+        let ancho_vaciar = crate::widget::ancho_de(t("Vaciar", "Clear"), 12.0) + 20.0;
         let mut s = Self {
             ancla: Ancla::Punto { x, y },
             elementos: Vec::new(),
-            handles: HashMap::new(),
+            caches: Vec::new(),
             visibles: Vec::new(),
+            posiciones: Vec::new(),
+            alto_total: 0.0,
             consulta: String::new(),
+            consulta_recortada: OnceCell::new(),
             filtro: Filtro::Todo,
             elegido: 0,
             desplazamiento: tema::Transicion::nueva(0.0, tema::M_RAPIDO),
@@ -198,6 +290,8 @@ impl Portapapeles {
             sobre_cerrar: false,
             sobre_vaciar: false,
             agarre: None,
+            ancho_vaciar,
+            iconos: IconosPortapapeles::cargar(),
         };
         s.actualizar(elementos);
         s
@@ -211,20 +305,26 @@ impl Portapapeles {
             .and_then(|&idx| self.elementos.get(idx))
             .map(|e| e.id);
 
-        let mut nuevos_handles = HashMap::new();
-        for el in &elementos {
-            if let ContenidoPortapapeles::Imagen { miniatura, .. } = &el.contenido {
-                let handle = self.handles.remove(&el.id).unwrap_or_else(|| {
-                    imagen::Handle::from_rgba(
-                        miniatura.ancho,
-                        miniatura.alto,
-                        (*miniatura.rgba).clone(),
-                    )
-                });
-                nuevos_handles.insert(el.id, handle);
-            }
-        }
-        self.handles = nuevos_handles;
+        let mut prev_caches: HashMap<u64, EntradaCache> = self
+            .elementos
+            .drain(..)
+            .zip(self.caches.drain(..))
+            .map(|(el, cache)| (el.id, cache))
+            .collect();
+        self.caches = elementos
+            .iter()
+            .map(|el| match prev_caches.remove(&el.id) {
+                Some(mut cache) => {
+                    if cache.meta_fijada != el.fijada || cache.meta_hora != el.hora {
+                        cache.meta_texto = OnceCell::new();
+                        cache.meta_fijada = el.fijada;
+                        cache.meta_hora = el.hora.clone();
+                    }
+                    cache
+                }
+                None => EntradaCache::nueva(el),
+            })
+            .collect();
         self.elementos = elementos;
         self.reordenar_fijadas_y_filtrar(false);
         if let Some(id) = id_elegido
@@ -282,56 +382,53 @@ impl Portapapeles {
     }
 
     fn ancho_vaciar(&self) -> f32 {
-        let etiqueta = t("Vaciar", "Clear");
-        crate::widget::ancho_de(etiqueta, 12.0) + 20.0
+        self.ancho_vaciar
     }
 
     fn reordenar_fijadas_y_filtrar(&mut self, reiniciar_scroll: bool) {
         let consulta = normalizar(self.consulta.trim());
         let palabras: Vec<&str> = consulta.split_whitespace().collect();
-
-        let coincide = |el: &ElementoPortapapeles| -> bool {
-            let pasa_filtro = match (self.filtro, &el.contenido) {
-                (Filtro::Todo, _) => true,
-                (Filtro::Texto, ContenidoPortapapeles::Texto(_)) => true,
-                (Filtro::Fotos, ContenidoPortapapeles::Imagen { .. }) => true,
-                _ => false,
-            };
-            if !pasa_filtro {
-                return false;
-            }
-            if palabras.is_empty() {
-                return true;
-            }
-            let base = match &el.contenido {
-                ContenidoPortapapeles::Texto(tx) => {
-                    format!("{} {}", tx, el.origen.as_deref().unwrap_or_default())
-                }
-                ContenidoPortapapeles::Imagen { formato, miniatura } => format!(
-                    "imagen foto captura image photo picture screenshot {} {}x{} {}",
-                    formato,
-                    miniatura.ancho_original,
-                    miniatura.alto_original,
-                    el.origen.as_deref().unwrap_or_default()
-                ),
-            };
-            let norm = normalizar(&base);
-            palabras.iter().all(|p| norm.contains(p))
-        };
+        let filtro = self.filtro;
 
         let mut fijadas = Vec::new();
         let mut recientes = Vec::new();
-        for (i, el) in self.elementos.iter().enumerate() {
-            if coincide(el) {
-                if el.fijada {
-                    fijadas.push(i);
-                } else {
-                    recientes.push(i);
+        for (i, (el, cache)) in self.elementos.iter().zip(self.caches.iter()).enumerate() {
+            let pasa_filtro = matches!(
+                (filtro, &el.contenido),
+                (Filtro::Todo, _)
+                    | (Filtro::Texto, ContenidoPortapapeles::Texto(_))
+                    | (Filtro::Fotos, ContenidoPortapapeles::Imagen { .. })
+            );
+            if !pasa_filtro {
+                continue;
+            }
+            if !palabras.is_empty() {
+                let norm = cache
+                    .busqueda_norm
+                    .get_or_init(|| normalizar_entrada(el));
+                if !palabras.iter().all(|p| norm.contains(p)) {
+                    continue;
                 }
+            }
+            if el.fijada {
+                fijadas.push(i);
+            } else {
+                recientes.push(i);
             }
         }
         fijadas.extend(recientes);
         self.visibles = fijadas;
+
+        self.posiciones.clear();
+        self.posiciones.reserve(self.visibles.len());
+        let mut y = 0.0;
+        for &el_i in &self.visibles {
+            let h = Self::alto_tarjeta(&self.elementos[el_i]);
+            self.posiciones.push((y, h));
+            y += h + CARD_GAP;
+        }
+        self.alto_total = self.posiciones.last().map_or(0.0, |&(cy, ch)| cy + ch);
+
         if reiniciar_scroll {
             self.elegido = 0;
             self.desplazamiento.fijar(0.0);
@@ -350,24 +447,8 @@ impl Portapapeles {
         }
     }
 
-    /// Devuelve `(indice_en_visibles, y_en_lista, alto_tarjeta)` para cada visible.
-    fn colocar(&self) -> Vec<(usize, f32, f32)> {
-        let mut out = Vec::with_capacity(self.visibles.len());
-        let mut y = 0.0;
-        for (vis_i, &el_i) in self.visibles.iter().enumerate() {
-            let h = Self::alto_tarjeta(&self.elementos[el_i]);
-            out.push((vis_i, y, h));
-            y += h + CARD_GAP;
-        }
-        out
-    }
-
     fn alto_total(&self) -> f32 {
-        if self.visibles.is_empty() {
-            return 0.0;
-        }
-        let ultimo = self.colocar().pop().expect("no vacío");
-        ultimo.1 + ultimo.2
+        self.alto_total
     }
 
     fn maximo(&self) -> f32 {
@@ -385,8 +466,7 @@ impl Portapapeles {
     }
 
     fn asegurar_visible(&mut self) {
-        let colocadas = self.colocar();
-        let Some(&(_, y, h)) = colocadas.get(self.elegido) else {
+        let Some(&(y, h)) = self.posiciones.get(self.elegido) else {
             return;
         };
         let actual = self.desplazamiento.destino();
@@ -421,31 +501,32 @@ impl Portapapeles {
         if (MARGEN..ANCHO - MARGEN).contains(&x) && (LISTA_Y..LISTA_Y + LISTA_H).contains(&y) {
             let lx = x - MARGEN;
             let ly = y - LISTA_Y + self.desplazamiento.valor();
-            for (vis_i, cy, ch) in self.colocar() {
-                if (cy..cy + ch).contains(&ly) {
-                    let rx = lx;
-                    let ry = ly - cy;
-                    let es_imagen = matches!(
-                        self.elementos[self.visibles[vis_i]].contenido,
-                        ContenidoPortapapeles::Imagen { .. }
-                    );
-                    let (btn_y0, btn_y1) = if es_imagen {
-                        (8.0 + MINI_CAJA_H + 4.0, 8.0 + MINI_CAJA_H + 4.0 + BTN_LADO)
-                    } else {
-                        (6.0, 6.0 + BTN_LADO)
-                    };
-                    let btn_del_x0 = INTERIOR - 6.0 - BTN_LADO;
-                    let btn_pin_x0 = btn_del_x0 - 2.0 - BTN_LADO;
-                    if (btn_y0..btn_y1).contains(&ry) {
-                        if (btn_del_x0..btn_del_x0 + BTN_LADO).contains(&rx) {
-                            return Some(Zona::Eliminar(vis_i));
-                        }
-                        if (btn_pin_x0..btn_pin_x0 + BTN_LADO).contains(&rx) {
-                            return Some(Zona::Fijar(vis_i));
-                        }
+            let vis_i = self.posiciones.partition_point(|&(cy, ch)| cy + ch <= ly);
+            if let Some(&(cy, ch)) = self.posiciones.get(vis_i)
+                && (cy..cy + ch).contains(&ly)
+            {
+                let rx = lx;
+                let ry = ly - cy;
+                let es_imagen = matches!(
+                    self.elementos[self.visibles[vis_i]].contenido,
+                    ContenidoPortapapeles::Imagen { .. }
+                );
+                let (btn_y0, btn_y1) = if es_imagen {
+                    (8.0 + MINI_CAJA_H + 4.0, 8.0 + MINI_CAJA_H + 4.0 + BTN_LADO)
+                } else {
+                    (6.0, 6.0 + BTN_LADO)
+                };
+                let btn_del_x0 = INTERIOR - 6.0 - BTN_LADO;
+                let btn_pin_x0 = btn_del_x0 - 2.0 - BTN_LADO;
+                if (btn_y0..btn_y1).contains(&ry) {
+                    if (btn_del_x0..btn_del_x0 + BTN_LADO).contains(&rx) {
+                        return Some(Zona::Eliminar(vis_i));
                     }
-                    return Some(Zona::Tarjeta(vis_i));
+                    if (btn_pin_x0..btn_pin_x0 + BTN_LADO).contains(&rx) {
+                        return Some(Zona::Fijar(vis_i));
+                    }
                 }
+                return Some(Zona::Tarjeta(vis_i));
             }
         }
         None
@@ -526,24 +607,38 @@ impl Portapapeles {
     }
 
     pub fn desplazar(&mut self, dy: f32) -> bool {
+        self.desplazar_con_origen(dy, false)
+    }
+
+    pub fn desplazar_con_origen(&mut self, dy: f32, dedos: bool) -> bool {
         let destino = self.desplazamiento.destino() + dy;
-        if !self.desplazar_a(destino) {
+        let cambia = if dedos {
+            let y = destino.clamp(0.0, self.maximo());
+            let muta = (self.desplazamiento.valor() - y).abs() > 0.01
+                || (self.desplazamiento.destino() - y).abs() > 0.01;
+            self.desplazamiento.fijar(y);
+            muta
+        } else {
+            self.desplazar_a(destino)
+        };
+        if !cambia {
             return false;
         }
         let y = self.desplazamiento.destino();
-        let colocadas = self.colocar();
-        if colocadas.is_empty() {
+        if self.posiciones.is_empty() {
             self.elegido = 0;
-        } else if let Some(&(vis_i, cy, ch)) = colocadas.get(self.elegido) {
-            if cy + ch < y || cy > y + LISTA_H {
-                if let Some(&(primera, _, _)) = colocadas
-                    .iter()
-                    .find(|&&(_, card_y, card_h)| card_y + card_h > y && card_y < y + LISTA_H)
-                {
-                    self.elegido = primera;
-                } else {
-                    self.elegido = vis_i.min(colocadas.len() - 1);
-                }
+        } else if let Some(&(cy, ch)) = self.posiciones.get(self.elegido)
+            && (cy + ch < y || cy > y + LISTA_H)
+        {
+            let primera = self
+                .posiciones
+                .partition_point(|&(card_y, card_h)| card_y + card_h <= y);
+            if let Some(&(card_y, _)) = self.posiciones.get(primera)
+                && card_y < y + LISTA_H
+            {
+                self.elegido = primera;
+            } else {
+                self.elegido = self.elegido.min(self.posiciones.len() - 1);
             }
         }
         self.tarjeta_senalada.señalar(None);
@@ -575,11 +670,13 @@ impl Portapapeles {
             }
             T::Caracter(c) if !c.is_control() && self.consulta.len() < 128 => {
                 self.consulta.push(c);
+                self.consulta_recortada = OnceCell::new();
                 self.reordenar_fijadas_y_filtrar(true);
                 return Tecla::Consumida;
             }
             T::Retroceso => {
                 if self.consulta.pop().is_some() {
+                    self.consulta_recortada = OnceCell::new();
                     self.reordenar_fijadas_y_filtrar(true);
                 }
                 return Tecla::Consumida;
@@ -587,6 +684,7 @@ impl Portapapeles {
             T::BorrarTodo => {
                 if !self.consulta.is_empty() {
                     self.consulta.clear();
+                    self.consulta_recortada = OnceCell::new();
                     self.reordenar_fijadas_y_filtrar(true);
                 }
                 return Tecla::Consumida;
@@ -635,15 +733,18 @@ impl Portapapeles {
             });
         }
         let desp = self.desplazamiento.valor();
-        for (vis_i, cy, ch) in self.colocar() {
+        let inicio = self
+            .posiciones
+            .partition_point(|&(cy, ch)| cy + ch < desp);
+        for (vis_i, &(cy, ch)) in self.posiciones.iter().enumerate().skip(inicio) {
             let y_pantalla = LISTA_Y + cy - desp;
-            if y_pantalla + ch < LISTA_Y || y_pantalla > LISTA_Y + LISTA_H {
-                continue;
+            if y_pantalla > LISTA_Y + LISTA_H {
+                break;
             }
             let el = &self.elementos[self.visibles[vis_i]];
             let (nombre, valor) = match &el.contenido {
                 ContenidoPortapapeles::Texto(tx) => {
-                    let resumen = preview_texto(tx);
+                    let resumen = preview_texto_acotado(tx, MAX_PREVIEW_CHARS);
                     (
                         resumen,
                         el.origen.clone().unwrap_or_else(|| el.hora.clone()),
@@ -726,7 +827,7 @@ impl Portapapeles {
 
         let fondo_cerrar = self.sobre_cerrar.then(tema::superficie_en_tarjeta);
         let cerrar = container(icono::ver_teñido_propio(
-            &icono::propio("cerrar").expect("cerrar es un icono integrado"),
+            &self.iconos.cerrar,
             14.0,
             if self.sobre_cerrar {
                 tema::texto()
@@ -757,20 +858,18 @@ impl Portapapeles {
         .height(CAB_H)
         .align_y(Vertical::Center);
 
-        let consulta = if self.consulta.is_empty() {
-            t("Buscar en el historial", "Search history").to_string()
+        let consulta: &str = if self.consulta.is_empty() {
+            t("Buscar en el historial", "Search history")
         } else {
-            super::recortar_texto(&self.consulta, INTERIOR - 56.0, 14.0)
+            self.consulta_recortada
+                .get_or_init(|| super::recortar_texto(&self.consulta, INTERIOR - 56.0, 14.0))
+                .as_str()
         };
         let campo_fondo = tema::superficie_en_tarjeta();
         let acento_campo = tema::acento_en(campo_fondo);
         let campo = container(
             row![
-                icono::ver_teñido_propio(
-                    &icono::propio("buscar").expect("buscar es un icono integrado"),
-                    16.0,
-                    acento_campo,
-                ),
+                icono::ver_teñido_propio(&self.iconos.buscar, 16.0, acento_campo),
                 text(consulta).size(14).color(if self.consulta.is_empty() {
                     tema::texto2()
                 } else {
@@ -886,11 +985,7 @@ impl Portapapeles {
             };
             container(
                 column![
-                    icono::ver_teñido_propio(
-                        &icono::propio("copiar").expect("copiar es un icono integrado"),
-                        28.0,
-                        tema::texto2(),
-                    ),
+                    icono::ver_teñido_propio(&self.iconos.copiar, 28.0, tema::texto2()),
                     text(titulo_vacio)
                         .size(14)
                         .font(control::peso(Weight::Medium))
@@ -907,19 +1002,18 @@ impl Portapapeles {
             .into()
         } else {
             let desp = self.desplazamiento.valor();
-            let colocadas = self.colocar();
-            let primera_idx = colocadas
-                .iter()
-                .position(|&(_, cy, ch)| cy + ch > desp)
-                .unwrap_or(0);
-            let offset_inicial = (desp - colocadas[primera_idx].1).max(0.0);
+            let primera_idx = self
+                .posiciones
+                .partition_point(|&(cy, ch)| cy + ch <= desp)
+                .min(self.posiciones.len() - 1);
+            let offset_inicial = (desp - self.posiciones[primera_idx].0).max(0.0);
 
             let mut col = column![].spacing(CARD_GAP);
-            for &(vis_i, cy, _) in &colocadas[primera_idx..] {
+            for (offset, &(cy, _)) in self.posiciones[primera_idx..].iter().enumerate() {
                 if cy >= desp + LISTA_H {
                     break;
                 }
-                col = col.push(self.vista_tarjeta(vis_i));
+                col = col.push(self.vista_tarjeta(primera_idx + offset));
             }
             crate::recorte::Recorte::new(col, INTERIOR, LISTA_H, offset_inicial).into()
         };
@@ -957,7 +1051,9 @@ impl Portapapeles {
     }
 
     fn vista_tarjeta(&self, vis_i: usize) -> PanelElement<'_> {
-        let el = &self.elementos[self.visibles[vis_i]];
+        let el_i = self.visibles[vis_i];
+        let el = &self.elementos[el_i];
+        let cache = &self.caches[el_i];
         let elegida = vis_i == self.elegido;
         let hover = self.tarjeta_senalada.intensidad(vis_i);
         let fondo = if elegida {
@@ -975,16 +1071,18 @@ impl Portapapeles {
         };
 
         let botones = self.vista_botones(vis_i, el.fijada, fondo);
-        let meta = self.vista_meta(el, fondo);
+        let meta = self.vista_meta(el, cache, fondo);
 
         let cuerpo: PanelElement<'_> = match &el.contenido {
             ContenidoPortapapeles::Texto(tx) => {
                 let ancho_texto = INTERIOR - 12.0 - 12.0 - BTN_LADO * 2.0 - 8.0;
-                let preview = preview_texto(tx);
-                let lineas = crate::escritorio::lineas(&preview, ancho_texto, 13.5, 2);
+                let lineas = cache.preview_lineas.get_or_init(|| {
+                    let preview = preview_texto_acotado(tx, MAX_PREVIEW_CHARS);
+                    crate::escritorio::lineas(&preview, ancho_texto, 13.5, 2)
+                });
                 let mut bloque = column![].spacing(2);
                 for linea in lineas {
-                    bloque = bloque.push(text(linea).size(13.5).color(tema::texto()));
+                    bloque = bloque.push(text(linea.as_str()).size(13.5).color(tema::texto()));
                 }
                 container(
                     column![
@@ -1007,13 +1105,7 @@ impl Portapapeles {
             }
             ContenidoPortapapeles::Imagen { miniatura, .. } => {
                 let caja_w = INTERIOR - 16.0;
-                let handle = self.handles.get(&el.id).cloned().unwrap_or_else(|| {
-                    imagen::Handle::from_rgba(
-                        miniatura.ancho,
-                        miniatura.alto,
-                        (*miniatura.rgba).clone(),
-                    )
-                });
+                let handle = miniatura.handle();
                 let caja_img = container(
                     imagen(handle)
                         .width(Length::Fill)
@@ -1105,7 +1197,11 @@ impl Portapapeles {
                 0.14 * hover_del,
             )
         });
-        let nombre_pin = if fijada { "fijar-anclado" } else { "fijar" };
+        let icono_pin = if fijada {
+            &self.iconos.fijar_anclado
+        } else {
+            &self.iconos.fijar
+        };
         let color_pin = if fijada {
             tema::acento_en(fondo_tarjeta)
         } else if hover_pin > 0.0 {
@@ -1119,23 +1215,19 @@ impl Portapapeles {
             tema::texto2()
         };
 
-        let pin = container(icono::ver_teñido_propio(
-            &icono::propio(nombre_pin).expect("icono de fijar integrado"),
-            15.0,
-            color_pin,
-        ))
-        .center(BTN_LADO)
-        .style(move |_| container::Style {
-            background: fondo_pin.map(Into::into),
-            border: Border {
-                radius: tema::R_BOTON_PEQUENO.into(),
+        let pin = container(icono::ver_teñido_propio(icono_pin, 15.0, color_pin))
+            .center(BTN_LADO)
+            .style(move |_| container::Style {
+                background: fondo_pin.map(Into::into),
+                border: Border {
+                    radius: tema::R_BOTON_PEQUENO.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        });
+            });
 
         let del = container(icono::ver_teñido_propio(
-            &icono::propio("papelera").expect("icono de papelera integrado"),
+            &self.iconos.papelera,
             15.0,
             color_del,
         ))
@@ -1152,42 +1244,54 @@ impl Portapapeles {
         row![pin, Space::new().width(2), del].into()
     }
 
-    fn vista_meta(&self, el: &ElementoPortapapeles, fondo_tarjeta: Color) -> PanelElement<'_> {
-        let mut partes = Vec::new();
-        if let Some(origen) = el.origen.as_deref().filter(|s| !s.is_empty()) {
-            partes.push(origen.to_string());
-        }
-        match &el.contenido {
-            ContenidoPortapapeles::Texto(tx) => {
-                partes.push(el.hora.clone());
-                let chars = tx.chars().count();
-                let unidad = if chars == 1 {
-                    t("car.", "char")
-                } else {
-                    t("car.", "chars")
+    fn vista_meta<'a>(
+        &'a self,
+        el: &ElementoPortapapeles,
+        cache: &'a EntradaCache,
+        fondo_tarjeta: Color,
+    ) -> PanelElement<'a> {
+        let texto_meta = cache
+            .meta_texto
+            .get_or_init(|| {
+                let mut partes = Vec::new();
+                if let Some(origen) = el.origen.as_deref().filter(|s| !s.is_empty()) {
+                    partes.push(origen.to_string());
+                }
+                match &el.contenido {
+                    ContenidoPortapapeles::Texto(tx) => {
+                        partes.push(el.hora.clone());
+                        let chars = tx.chars().count();
+                        let unidad = if chars == 1 {
+                            t("car.", "char")
+                        } else {
+                            t("car.", "chars")
+                        };
+                        partes.push(format!("{chars} {unidad}"));
+                    }
+                    ContenidoPortapapeles::Imagen { formato, miniatura } => {
+                        partes.push(format!(
+                            "{}×{} · {}",
+                            miniatura.ancho_original, miniatura.alto_original, formato
+                        ));
+                        partes.push(el.hora.clone());
+                    }
+                }
+                let max_w = match &el.contenido {
+                    ContenidoPortapapeles::Texto(_) => {
+                        INTERIOR - 24.0 - if el.fijada { 58.0 } else { 0.0 }
+                    }
+                    ContenidoPortapapeles::Imagen { .. } => {
+                        INTERIOR - 24.0 - BTN_LADO * 2.0 - if el.fijada { 20.0 } else { 0.0 }
+                    }
                 };
-                partes.push(format!("{chars} {unidad}"));
-            }
-            ContenidoPortapapeles::Imagen { formato, miniatura } => {
-                partes.push(format!(
-                    "{}×{} · {}",
-                    miniatura.ancho_original, miniatura.alto_original, formato
-                ));
-                partes.push(el.hora.clone());
-            }
-        }
-        let max_w = match &el.contenido {
-            ContenidoPortapapeles::Texto(_) => INTERIOR - 24.0 - if el.fijada { 58.0 } else { 0.0 },
-            ContenidoPortapapeles::Imagen { .. } => {
-                INTERIOR - 24.0 - BTN_LADO * 2.0 - if el.fijada { 20.0 } else { 0.0 }
-            }
-        };
-        let texto_meta = super::recortar_texto(&partes.join(" · "), max_w.max(60.0), 11.0);
+                super::recortar_texto(&partes.join(" · "), max_w.max(60.0), 11.0)
+            })
+            .as_str();
 
         let mut fila = row![].spacing(4).align_y(Vertical::Center);
         if el.fijada {
             fila = fila.push(icono::ver_teñido_propio(
-                &icono::propio("fijar-anclado").expect("fijar-anclado integrado"),
+                &self.iconos.fijar_anclado,
                 11.0,
                 tema::acento_en(fondo_tarjeta),
             ));
@@ -1205,23 +1309,75 @@ impl Portapapeles {
     }
 }
 
-fn preview_texto(texto: &str) -> String {
-    texto.split_whitespace().collect::<Vec<_>>().join(" ")
+fn preview_texto_acotado(texto: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars_escritos = 0usize;
+    let mut espacio_pendiente = false;
+    for c in texto.chars() {
+        if c.is_whitespace() {
+            if chars_escritos > 0 {
+                espacio_pendiente = true;
+            }
+            continue;
+        }
+        if chars_escritos + usize::from(espacio_pendiente) >= max_chars {
+            out.push('…');
+            break;
+        }
+        if espacio_pendiente {
+            out.push(' ');
+            chars_escritos += 1;
+            espacio_pendiente = false;
+        }
+        out.push(c);
+        chars_escritos += 1;
+    }
+    out
 }
 
-fn normalizar(texto: &str) -> String {
-    texto
-        .to_lowercase()
-        .chars()
-        .map(|c| match c {
+fn normalizar_entrada(el: &ElementoPortapapeles) -> String {
+    let mut out = String::new();
+    match &el.contenido {
+        ContenidoPortapapeles::Texto(tx) => {
+            normalizar_en(tx, &mut out);
+            if let Some(origen) = el.origen.as_deref()
+                && !origen.is_empty()
+            {
+                out.push(' ');
+                normalizar_en(origen, &mut out);
+            }
+        }
+        ContenidoPortapapeles::Imagen { formato, miniatura } => {
+            let base = format!(
+                "imagen foto captura image photo picture screenshot {} {}x{} {}",
+                formato,
+                miniatura.ancho_original,
+                miniatura.alto_original,
+                el.origen.as_deref().unwrap_or_default()
+            );
+            normalizar_en(&base, &mut out);
+        }
+    }
+    out
+}
+
+fn normalizar_en(texto: &str, out: &mut String) {
+    for c in texto.chars().flat_map(|c| c.to_lowercase()) {
+        out.push(match c {
             'á' | 'à' | 'ä' => 'a',
             'é' | 'è' | 'ë' => 'e',
             'í' | 'ì' | 'ï' => 'i',
             'ó' | 'ò' | 'ö' => 'o',
             'ú' | 'ù' | 'ü' => 'u',
             _ => c,
-        })
-        .collect()
+        });
+    }
+}
+
+fn normalizar(texto: &str) -> String {
+    let mut out = String::with_capacity(texto.len());
+    normalizar_en(texto, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -1279,14 +1435,15 @@ mod tests {
         assert_eq!(mini.ancho_original, 1280);
         assert_eq!(mini.alto_original, 720);
         assert!(mini.ancho <= MINI_MAX_W && mini.alto <= MINI_MAX_H);
-        assert_eq!(mini.rgba.len(), (mini.ancho * mini.alto * 4) as usize);
+        let rgba = mini.rgba();
+        assert_eq!(rgba.len(), (mini.ancho * mini.alto * 4) as usize);
         // Esquina superior izquierda recortada por el redondeo.
-        assert_eq!(mini.rgba[3], 0);
+        assert_eq!(rgba[3], 0);
         // Centro opaco.
         let cx = mini.ancho / 2;
         let cy = mini.alto / 2;
         let centro = ((cy * mini.ancho + cx) * 4 + 3) as usize;
-        assert_eq!(mini.rgba[centro], 255);
+        assert_eq!(rgba[centro], 255);
     }
 
     #[test]
@@ -1407,5 +1564,93 @@ mod tests {
         );
         assert!(nodos.iter().any(|n| n.id == "portapapeles:vaciar"));
         assert!(nodos.iter().any(|n| n.id == "portapapeles:cerrar"));
+    }
+
+    #[test]
+    fn preview_acotado_recorta_texto_grande_y_colapsa_espacios() {
+        let corto = preview_texto_acotado("  hola\n\t  mundo  ", MAX_PREVIEW_CHARS);
+        assert_eq!(corto, "hola mundo");
+
+        let grande = "palabra_larga \n\t ".repeat(16 * 1024);
+        assert!(grande.len() > 256 * 1024);
+        let acotado = preview_texto_acotado(&grande, MAX_PREVIEW_CHARS);
+        let n_chars = acotado.chars().count();
+        assert!(n_chars <= MAX_PREVIEW_CHARS + 1);
+        assert!(acotado.ends_with('…'));
+        assert!(!acotado.contains("  "));
+        assert!(!acotado.contains('\n'));
+    }
+
+    #[test]
+    fn miniatura_conserva_handle_al_actualizar_y_reabrir() {
+        let item = item_imagen(99, 640, 360, false);
+        let id_original = match &item.contenido {
+            ContenidoPortapapeles::Imagen { miniatura, .. } => miniatura.handle().id(),
+            ContenidoPortapapeles::Texto(_) => panic!("se esperaba imagen"),
+        };
+
+        let mut p1 = Portapapeles::new(0.0, 0.0, vec![item.clone()]);
+        let id_tras_actualizar = {
+            p1.actualizar(vec![item.clone()]);
+            match &p1.elementos[0].contenido {
+                ContenidoPortapapeles::Imagen { miniatura, .. } => miniatura.handle().id(),
+                ContenidoPortapapeles::Texto(_) => panic!("se esperaba imagen"),
+            }
+        };
+        let p2 = Portapapeles::new(10.0, 10.0, vec![item]);
+        let id_reapertura = match &p2.elementos[0].contenido {
+            ContenidoPortapapeles::Imagen { miniatura, .. } => miniatura.handle().id(),
+            ContenidoPortapapeles::Texto(_) => panic!("se esperaba imagen"),
+        };
+        assert_eq!(id_original, id_tras_actualizar);
+        assert_eq!(id_original, id_reapertura);
+    }
+
+    #[test]
+    fn scroll_dedos_es_inmediato_y_busqueda_y_fijar_actualizan_cache() {
+        let bloque = "contenido muy largo ".repeat(3200);
+        let mut items: Vec<ElementoPortapapeles> = (1..=36)
+            .map(|i| item_texto(i, &format!("Entrada_{i} {bloque}"), false))
+            .collect();
+        items.push(item_imagen(37, 320, 200, false));
+        let mut p = Portapapeles::new(0.0, 0.0, items.clone());
+
+        // Al abrir sin búsqueda no se normalizan todas las entradas grandes.
+        assert!(p.caches.iter().all(|c| c.busqueda_norm.get().is_none()));
+        {
+            let _ = p.view();
+        }
+        // Solo se pueblan las cachés de las tarjetas visibles en la ventana.
+        assert!(p.caches[0].preview_lineas.get().is_some());
+        assert!(p.caches[0].meta_texto.get().is_some());
+        assert!(p.caches[35].preview_lineas.get().is_none());
+
+        // Cambiar `fijada` invalida `meta_texto` pero conserva `preview_lineas`.
+        items[0].fijada = true;
+        p.actualizar(items);
+        assert!(p.caches[0].preview_lineas.get().is_some());
+        assert!(p.caches[0].meta_texto.get().is_none());
+
+        // El desplazamiento con touchpad sigue 1:1 sin animar un muelle detrás.
+        assert!(p.desplazar_con_origen(120.0, true));
+        assert!((p.desplazamiento.valor() - 120.0).abs() < 0.01);
+        assert!(!p.desplazamiento.animando());
+        assert_eq!(
+            p.zona_en(MARGEN + 20.0, LISTA_Y + 20.0),
+            Some(Zona::Tarjeta(1))
+        );
+
+        // La rueda sí usa muelle suave (si los efectos no están reducidos).
+        assert!(p.desplazar_con_origen(40.0, false));
+        if !tema::efectos_reducidos() {
+            assert!(p.desplazamiento.animando());
+        }
+
+        // La búsqueda normaliza bajo demanda y filtra con exactitud.
+        for c in "entrada_30".chars() {
+            p.tecla(TeclaPulsada::Caracter(c));
+        }
+        assert_eq!(p.visibles.len(), 1);
+        assert_eq!(p.elementos[p.visibles[0]].id, 30);
     }
 }

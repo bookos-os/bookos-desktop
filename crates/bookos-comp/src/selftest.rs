@@ -589,6 +589,7 @@ fn comprobar_activacion(state: &mut BookosComp) {
 ///
 /// Se ejecuta con `BOOKOS_SELFTEST_COMPARTIR=1`.
 // 0.1.0
+// modified 0.2.4 -- segunda sesión que restaura la fuente de la primera sin tarjeta
 fn comprobar_compartir(state: &mut BookosComp) {
     tracing::info!("--- permiso de compartir pantalla ---");
 
@@ -605,6 +606,7 @@ fn comprobar_compartir(state: &mut BookosComp) {
             app: "Autotest".into(),
             app_id: String::new(),
             tipos: 1,
+            restaurar: None,
             respuesta,
             nodo,
         },
@@ -632,21 +634,59 @@ fn comprobar_compartir(state: &mut BookosComp) {
 
     // Ya está contestado: `responder` corre en este mismo hilo, así que el
     // buzón tiene el valor sin necesidad de esperar a nada.
-    match futuro_ya_resuelto(espera) {
-        Some(r) => tracing::info!(
-            ancho = r.ancho,
-            alto = r.alto,
-            source_type = r.source_type,
-            "permiso concedido"
-        ),
+    let guardada = match futuro_ya_resuelto(espera) {
+        Some(r) => {
+            tracing::info!(
+                ancho = r.ancho,
+                alto = r.alto,
+                source_type = r.source_type,
+                guardar = ?r.guardar,
+                "permiso concedido"
+            );
+            r.guardar
+        }
         None => {
             tracing::error!("el permiso salió denegado");
             return;
         }
-    }
+    };
     if !state.emisiones.hay() {
         tracing::error!("no quedó ninguna emisión viva");
         return;
+    }
+
+    // Una segunda sesión con lo que se guardó de la primera, como la que abre
+    // OBS al arrancar con un `restore_token`: no debe salir tarjeta y `Start`
+    // tiene que quedar contestado en el acto.
+    let (respuesta, espera) = crate::portal::promesa();
+    let (nodo, _espera_nodo_restaurada) = crate::portal::promesa();
+    crate::portal::recibir(
+        state,
+        crate::portal::Aviso::Consentir {
+            sesion: 2,
+            ruta: zbus::zvariant::OwnedObjectPath::try_from(
+                "/org/freedesktop/portal/desktop/session/bookos/selftest2",
+            )
+            .expect("ruta D-Bus fija válida"),
+            app: "Autotest".into(),
+            app_id: String::new(),
+            tipos: 1,
+            restaurar: guardada,
+            respuesta,
+            nodo,
+        },
+    );
+    let abierta = state.shell.as_ref().and_then(|s| s.emergente_nombre());
+    match (abierta, futuro_ya_resuelto(espera)) {
+        (None, Some(r)) => tracing::info!(guardar = ?r.guardar, "fuente restaurada sin tarjeta"),
+        (abierta, r) => {
+            tracing::error!(
+                ?abierta,
+                concedido = r.is_some(),
+                "la fuente guardada no se restauró"
+            );
+            return;
+        }
     }
 
     // `BOOKOS_SELFTEST_COMPARTIR=queda` deja la emisión viva y mueve el puntero
@@ -675,6 +715,7 @@ fn comprobar_compartir(state: &mut BookosComp) {
                 return TimeoutAction::Drop;
             }
             state.emisiones.quitar(1);
+            state.emisiones.quitar(2);
             tracing::info!("--- fin ---");
             TimeoutAction::Drop
         },

@@ -508,12 +508,21 @@ impl XdgShellHandler for BookosComp {
 
     // 0.1.0
     // modified 0.1.1 -- saca la ventana cerrada de su grupo
+    // modified 0.2.4 -- el prototipo entrega el fondo a las barras sin una copia de la ventana
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let era_inhibido = self.idle_inhibido();
+        let relevo = cfg!(debug_assertions)
+            && std::env::var_os("BOOKOS_PROTO_RELEVO").is_some()
+            && self
+                .window_de_toplevel(&surface)
+                .and_then(|ventana| app_id(&ventana))
+                .is_some_and(|id| id == "org.bookos.PrototipoRelevo");
         // Lo primero, mientras la superficie sigue viva con sus texturas: en
         // el mismo lote el cliente destruye la `wl_surface` y ya no quedaría
         // nada que animar.
-        if let (Some(window), Some(contexto)) =
+        if !relevo
+            && !self.modo.es_greeter()
+            && let (Some(window), Some(contexto)) =
             (self.window_de_toplevel(&surface), self.contexto_gl.as_ref())
             && let Some(loc) = self.space.element_location(&window)
         {
@@ -554,6 +563,10 @@ impl XdgShellHandler for BookosComp {
         }
         // Al cerrarse una ventana puede quedar libre el sitio de una barra.
         self.revisar_barras();
+        if relevo && let Some(shell) = self.shell.as_mut() {
+            shell.entrar_barras(std::time::Instant::now());
+            tracing::info!("relevo visual: el mismo compositor presenta las barras");
+        }
         // Y si estaba apartada en otro escritorio, sacarla de allí: nadie la ha
         // desmapeado del `Space` porque no estaba en él.
         crate::escritorios::purgar(self);
@@ -564,6 +577,9 @@ impl XdgShellHandler for BookosComp {
         crate::keybinds::refocalizar(self);
         sincronizar_inhibicion(self, era_inhibido);
         self.needs_redraw = true;
+        if self.modo.es_greeter() {
+            self.congelar_relevo = true;
+        }
         // La ventana muerta sigue en el espacio hasta el siguiente `refresh()`,
         // así que `actualizar_dock` la filtra por `alive()`.
         self.actualizar_dock();

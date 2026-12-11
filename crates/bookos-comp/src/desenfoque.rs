@@ -24,6 +24,8 @@ use smithay::utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Transfo
 /// La línea `//_DEFINES_` es obligatoria y va con el guion bajo del final:
 /// Smithay la sustituye por sus `#define` antes de compilar, y sin ella —o con
 /// el nombre mal escrito— el shader no compila y no dice por qué.
+// modified 0.2.4 -- la adaptación al tema solo actúa cerca del extremo
+// modified 0.2.4 -- el grano fijo se distingue en los degradados sin animarlos
 const FRAGMENTO: &str = r#"#version 100
 
 //_DEFINES_
@@ -57,6 +59,10 @@ uniform vec2 tamano;
 // con las esquinas cuadradas.
 uniform vec2 uv0;
 uniform vec2 uv_tam;
+
+// Subir el tramado de medio nivel a 1,8 % hacía visible su diagonal. Una
+// segunda muestra sin esa trama aporta 4,1 niveles RGB de pico a pico.
+const float AMPLITUD_GRANO = 0.016;
 
 /// Distancia con signo a un rectángulo redondeado centrado en el origen.
 /// Negativa dentro, positiva fuera. Es la fórmula de siempre para esto.
@@ -92,21 +98,46 @@ void main() {
     c +=     texture2D(tex, v_coords + vec2(-medio.x, -medio.y));
     c *= 0.25;
 
-    float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-    // Esta señal RGB sirve para graduar el acabado, no es luminancia WCAG.
-    // La compresión conserva su mezcla histórica en la zona [0,20; 0,80].
-    float extremo = 0.0;
+    vec3 pesos = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(c.rgb, pesos);
     // 1,5 y no 1,32: con 1,32 el fondo quedaba gris bajo el velo; el
     // material de macOS satura bastante más lo de detrás.
     float saturacion = 1.5;
     if (tonal > 0.0) {
-        extremo = mix(smoothstep(0.80, 1.0, luma),
-                      1.0 - smoothstep(0.0, 0.20, luma), tema_claro);
         float croma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
         saturacion = mix(1.5, 1.0, smoothstep(0.65, 1.0, croma));
     }
     vec3 vivo = clamp(mix(vec3(luma), c.rgb, saturacion), 0.0, 1.0);
-    vec3 fondo = mix(vivo * tinte, vec3(tema_claro), adaptacion + 0.06 * extremo);
+    vec3 fondo = vivo * tinte;
+
+    // La adaptación solo protege el contraste del texto, y eso solo hace
+    // falta en el extremo: fondo blanco en oscuro, negro en claro. Antes se
+    // empujaba todo el fondo un `adaptacion` hacia negro o blanco por igual
+    // (−34 % en oscuro al 100 % de transparencia), y los tonos medios, que
+    // no lo necesitan, llegaban apagados: se veía humo, no lo de detrás.
+    // Ahora una curva con rodilla en 2·adaptacion deja intacto lo que queda
+    // lejos del extremo y lleva el extremo exactamente adonde lo llevaba la
+    // mezcla uniforme, que es lo que comprueba `tests/cristal.rs`.
+    float k = 2.0 * adaptacion;
+    if (tema_claro > 0.5) {
+        // La media codificada `m` y no la luminancia: por convexidad de la
+        // curva sRGB, mezclar hacia blanco hasta que la media llegue a
+        // `objetivo` deja la luminancia por encima de la del gris
+        // `adaptacion`, también en colores saturados.
+        float m = dot(fondo, pesos);
+        float r = max(1.0 - m / max(k, 0.001), 0.0);
+        float objetivo = m + adaptacion * r * r;
+        fondo = mix(fondo, vec3(1.0), (objetivo - m) / max(1.0 - m, 0.001));
+    } else {
+        // En oscuro se escala, que conserva el matiz: escalar en sRGB escala
+        // la luminancia por la misma potencia en los tres canales, así que
+        // basta con medir el gris equivalente `g`. Con `tinte` ≤ 1 por canal,
+        // `g` no pasa de `tinte`, y el blanco acaba en tinte·(1 − adaptacion).
+        float g = pow(max(dot(pow(fondo, vec3(2.2)), pesos), 0.0), 1.0 / 2.2);
+        float r = max(1.0 - (tinte - g) / max(k * tinte, 0.001), 0.0);
+        float objetivo = g - adaptacion * tinte * r * r;
+        fondo *= objetivo / max(g, 0.001);
+    }
 
     if (escala_contorno > 0.0) {
         // La banda queda dentro del filo del shell (1 lógico), sin otro trazo
@@ -131,12 +162,17 @@ void main() {
         float sombra = intensidad_contorno * mix(0.020, 0.030, tema_claro) * max(-luz, 0.0) * banda;
         fondo = mix(fondo, vec3(1.0), realce) * (1.0 - sombra);
     }
-    // Grano de ±½ nivel fijo a la pantalla: la textura a 1/16 hacía bandas en
-    // degradados lisos (cielos). Fijo y no por fotograma, para no obligar a
-    // repintar en reposo. Ruido de gradiente entrelazado: aguanta mediump,
-    // al contrario que el hash con sin().
+    // El ruido de gradiente entrelazado aguanta mediump, al contrario que un hash
+    // con sin(). Se ancla a la pantalla para no obligar a repintar en reposo.
     float grano = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     fondo += (grano - 0.5) / 255.0;
+    // Los argumentos pequeños conservan la fracción en mediump. La caída en
+    // los extremos evita desplazar el blanco y el negro al recortar el grano.
+    vec3 semilla = fract(mod(gl_FragCoord.xyx, 251.0) * vec3(0.1031, 0.11369, 0.13787));
+    semilla += dot(semilla, semilla.yzx + vec3(1.7, 2.1, 2.5));
+    float textura = fract((semilla.x + semilla.y) * semilla.z);
+    float margen_grano = smoothstep(0.07, 0.20, luma) * (1.0 - smoothstep(0.80, 0.93, luma));
+    fondo += (textura - 0.5) * AMPLITUD_GRANO * margen_grano;
     gl_FragColor = vec4(fondo, 1.0) * alpha * dentro;
 }
 "#;
@@ -344,8 +380,8 @@ impl Cristal {
             Ok(programa) => Some(Rc::new(RefCell::new(Self {
                 programa,
                 prototipos: Prototipos {
-                    // Por defecto: suaviza los extremos (blanco o negro puros
-                    // detrás). `BOOKOS_CRISTAL_TONAL=0` lo apaga para comparar.
+                    // Por defecto: no satura más lo que ya es muy saturado.
+                    // `BOOKOS_CRISTAL_TONAL=0` lo apaga para comparar.
                     tonal: std::env::var("BOOKOS_CRISTAL_TONAL").as_deref() != Ok("0"),
                     contorno: IntensidadContorno::para_composicion(
                         bookos_shell::tema::composicion_cristal(),
@@ -511,7 +547,7 @@ pub(crate) fn reducir_rgba(rgba: &[u8], tam: (i32, i32)) -> (Vec<u8>, (i32, i32)
 /// decenas de microsegundos y solo corre al cambiar el fondo, eliminando por
 /// completo la doble imagen en el launchpad sin añadir lecturas en GPU.
 // añadido en la 0.2.4
-fn suavizar_para_pantalla(rgba: &[u8], tam: (i32, i32)) -> (Vec<u8>, (i32, i32)) {
+pub(crate) fn suavizar_para_pantalla(rgba: &[u8], tam: (i32, i32)) -> (Vec<u8>, (i32, i32)) {
     let (w, h) = (tam.0.max(1) as usize, tam.1.max(1) as usize);
     let (wr, hr) = ((w >> 1).max(1), (h >> 1).max(1));
     let src = rgba.as_chunks::<4>().0;
@@ -710,12 +746,14 @@ impl Desenfoque {
         self.commit = commit;
     }
 
+    // modified 0.2.4 -- también la isla: solo esmerilaba el fondo de pantalla
+    // y no las ventanas que tenía debajo
     pub(crate) fn admite_contextual(&self) -> bool {
-        self.anterior.is_none() && self.es_superficie()
-    }
-
-    pub(crate) fn es_superficie(&self) -> bool {
-        matches!(self.perfil, PerfilCristal::Superficie { .. })
+        self.anterior.is_none()
+            && matches!(
+                self.perfil,
+                PerfilCristal::Superficie { .. } | PerfilCristal::Isla
+            )
     }
 
     // Un argumento por campo: una estructura intermedia solo repetiría esta

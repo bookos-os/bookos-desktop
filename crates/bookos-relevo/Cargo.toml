@@ -1,0 +1,10 @@
+[package]
+name = "bookos-relevo"
+description = "Retención temporal del dispositivo DRM/KMS durante el relevo entre greeter y compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "0.2"

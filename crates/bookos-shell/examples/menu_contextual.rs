@@ -80,6 +80,7 @@ fn seleccionar(s: &mut Shell, nombres: &[&str]) {
     }
 }
 
+// modified 0.2.4 -- previsualiza el tamaño sin depender de cuánto ocupa el sistema anfitrión
 fn main() {
     std::fs::create_dir_all(DIR).expect("crear la carpeta");
     let esc = preparar();
@@ -162,7 +163,10 @@ fn main() {
         }
 
         // Diálogos.
-        s.abrir_pegar(&[std::path::PathBuf::from("/usr/share/backgrounds")]);
+        s.abrir_pegar(
+            &[std::path::PathBuf::from("/usr/share/backgrounds")],
+            3_200_000,
+        );
         pintar(&mut s, &format!("pegar-{etiqueta}"));
         seleccionar(&mut s, &["Informe.pdf"]);
         s.abrir_renombrar();

@@ -104,9 +104,8 @@ pub fn canal_actual() -> Canal {
     Canal::TODOS[CANAL.load(Ordering::Relaxed) as usize]
 }
 
-/// `(logo, marca)` de cada canal, hechos una vez: `Handle::from_memory`
-/// estrena identificador en cada llamada y resvg volvería a rasterizar el
-/// logo en cada fotograma del panel.
+/// `(logo, marca)` de cada canal. Guardarlos evita sustituir sus colores y
+/// calcular el hash de los nuevos bytes en cada fotograma del panel.
 static DIBUJOS: LazyLock<[(svg::Handle, svg::Handle); 3]> = LazyLock::new(|| {
     Canal::TODOS.map(|canal| {
         let (circulo, onda) = canal.colores();

@@ -30,6 +30,8 @@ use crate::emergente::t;
 use crate::tema;
 use crate::view::PanelElement;
 
+pub use crate::reloj_bloqueo::{alto as alto_reloj, vista as reloj};
+
 /// De los 100…900 de la configuración a los nueve grosores de iced. Lo que no
 /// es un múltiplo de 100 no llega aquí: lo filtra la lectura de `panel.conf`.
 // 0.1.0
@@ -89,7 +91,6 @@ pub const D_OLA: Duration = Duration::from_millis(1040);
 /// Alto del campo y lado del botón redondo que lleva al lado.
 pub const ALTO_CAMPO: f32 = 44.0;
 /// Cuerpo de la fecha, bajo el reloj.
-const FECHA: f32 = 22.0;
 /// Diámetro de los puntos de la contraseña.
 pub const PUNTO: f32 = 10.0;
 pub const ESTADO_TOTAL: Duration = Duration::from_millis(520);
@@ -188,6 +189,20 @@ pub fn fondo_campo() -> Color {
         tema::alfa(tema::card(), FONDO_CAMPO.a)
     } else {
         FONDO_CAMPO
+    }
+}
+
+// añadido en la 0.2.4 -- el mismo material debe delimitar la contraseña al entrar y al desbloquear
+pub fn estilo_campo(borde: Option<Color>, ancho: f32, alfa: f32, escala: f32) -> container::Style {
+    let borde = borde.unwrap_or_else(|| tema::material_borde(tema::alfa(tinta_campo(), 0.12)));
+    container::Style {
+        background: Some(con_alfa(fondo_campo(), alfa).into()),
+        border: Border {
+            radius: (ALTO_CAMPO * escala / 2.0).into(),
+            width: (ancho * escala).round(),
+            color: con_alfa(borde, alfa),
+        },
+        ..Default::default()
     }
 }
 
@@ -1121,94 +1136,21 @@ impl Bloqueo {
             1.0
         };
 
-        let familia = iced_core::font::Family::Name(self.config.reloj_fuente.familia());
-        let (lineas, periodo) = crate::reloj_bloqueo::contenido(&self.hora,
-            self.config.reloj_formato, self.config.reloj_diseno, t("es", "en") == "es");
-        let tamano = self.config.reloj_tamano * crate::reloj_bloqueo::escala(self.config.reloj_diseno);
-        let fuente_reloj = iced_core::Font { family: familia, weight: grosor(self.config.reloj_grosor), ..iced_core::Font::DEFAULT };
-        let fuente_fecha = iced_core::Font { family: familia, weight: iced_core::font::Weight::Medium, ..iced_core::Font::DEFAULT };
-        let mut ancho_reloj = lineas
-            .iter()
-            .map(|linea| crate::widget::ancho_con_fuente_avanzado(linea, tamano, fuente_reloj))
-            .fold(0.0_f32, f32::max);
-        if let Some(periodo) = periodo {
-            ancho_reloj = ancho_reloj.max(crate::widget::ancho_con_fuente_avanzado(
-                periodo,
-                self.config.reloj_tamano * 0.18,
-                fuente_fecha,
-            ));
-        }
-        if self.config.fecha {
-            ancho_reloj = ancho_reloj.max(crate::widget::ancho_con_fuente_avanzado(
-                &self.fecha,
-                FECHA,
-                fuente_fecha,
-            ));
-        }
-        let ancho_reloj = (ancho_reloj + 16.0).min(ancho);
-        // modificado en la 0.2.4 -- la fecha encima de la hora, como en iOS, y el
-        // bloque alineado hacia el lado al que se lleva: a la izquierda, la tinta
-        // de la fecha y la de la hora empiezan en la misma vertical.
-        let alinear = if self.config.reloj_x < 0.34 {
-            Horizontal::Left
-        } else if self.config.reloj_x > 0.66 {
-            Horizontal::Right
-        } else {
-            Horizontal::Center
-        };
-        let color_hora = match self.config.reloj_color {
-            crate::config::ColorReloj::Blanco => Color::WHITE,
-            crate::config::ColorReloj::Tono => tono_claro(),
-        };
-        let mut reloj = column![].align_x(alinear);
-        if self.config.fecha {
-            reloj = reloj.push(
-                text(self.fecha.clone())
-                    .size(FECHA)
-                    .font(fuente_fecha)
-                    .shaping(iced_core::text::Shaping::Advanced)
-                    .color(Color {
-                        a: 0.9 * reloj_avance,
-                        ..Color::WHITE
-                    })
-                    .align_x(alinear)
-                    .width(Length::Fill),
-            );
-        }
-        for linea in lineas {
-            reloj = reloj.push(
-                text(linea)
-                    .size(tamano)
-                    .font(fuente_reloj)
-                    .shaping(iced_core::text::Shaping::Advanced)
-                    .color(con_alfa(color_hora, reloj_avance))
-                    .align_x(alinear)
-                    .width(Length::Fill),
-            );
-        }
-        if let Some(periodo) = periodo {
-            reloj = reloj.push(
-                text(periodo)
-                    .size(self.config.reloj_tamano * 0.18)
-                    .font(fuente_fecha)
-                    .shaping(iced_core::text::Shaping::Advanced)
-                    .color(con_alfa(color_hora, reloj_avance))
-                    .align_x(alinear)
-                    .width(Length::Fill),
-            );
-        }
         let reloj_y = pantalla.1 * self.config.reloj_y + (1.0 - reloj_avance) * 22.0;
-        // La posición recorre el espacio libre, igual que left/translateX en el editor.
-        let reloj_x = (ancho - ancho_reloj).max(0.0) * self.config.reloj_x;
         let capa_reloj = column![
-            Space::new().height(Length::Fixed((reloj_y - origen_y).max(0.0))),
-            row![
-                Space::new().width(Length::Fixed(reloj_x)),
-                container(reloj).width(Length::Fixed(ancho_reloj)),
-            ],
+            Space::new().height((reloj_y - origen_y).max(0.0)),
+            reloj(
+                &self.config,
+                &self.hora,
+                &self.fecha,
+                t("es", "en") == "es",
+                tema::acento(),
+                (ancho, 1.0),
+                reloj_avance
+            ),
         ]
-        .width(Length::Fixed(ancho))
-        .height(Length::Fixed(alto));
+        .width(ancho)
+        .height(alto);
 
         let avatar = self.avatar_tamano(pantalla.1) * (0.90 + 0.10 * acceso_avance);
         let altura_acceso = self.alto_acceso(pantalla.1);
@@ -2619,7 +2561,7 @@ impl Bloqueo {
                 text(iniciales)
                     .size(lado * 0.34)
                     .font(iced_core::Font { weight: iced_core::font::Weight::Semibold, ..iced_core::Font::DEFAULT })
-                    .color(con_alfa(tono_claro(), alfa))
+                    .color(con_alfa(tono_claro(tema::acento()), alfa))
                     .into()
             }
         };
@@ -2647,7 +2589,7 @@ impl Bloqueo {
                 // modificado en la 0.2.4 -- el contenedor del acento, opaco y
                 // oscuro: el azul vivo era lo que más gritaba de la pantalla y
                 // gastaba en algo que no se pulsa el color de las acciones.
-                background: Some(con_alfa(tono_oscuro(), alfa).into()),
+                background: Some(con_alfa(tono_oscuro(tema::acento()), alfa).into()),
                 border: Border {
                     radius: (lado / 2.0).into(),
                     width: ancho_aro,
@@ -2740,22 +2682,13 @@ impl Bloqueo {
         // escribe. En rojo cuando la contraseña no era.
         let fallo_huella =
             self.huella == Huella::NoCoincide && self.huella_desde.elapsed() < ESTADO_TOTAL;
-        let borde = con_alfa(
-            match self.estado {
-                Estado::Fallo | Estado::Espera(_) => tema::rojo(),
-                _ if fallo_huella => tema::rojo(),
-                _ if self.huella == Huella::Reconocida => tema::verde(),
-                Estado::Comprobando => Color {
-                    a: 0.35,
-                    ..tinta_campo()
-                },
-                // modificado en la 0.2.4 -- en reposo un filo fino del material:
-                // el anillo de acento era lo que más pesaba de la pantalla y
-                // aquí no hay otro sitio donde escribir.
-                _ => tema::material_borde(tema::alfa(tinta_campo(), 0.12)),
-            },
-            alfa,
-        );
+        let borde = match self.estado {
+            Estado::Fallo | Estado::Espera(_) => Some(tema::rojo()),
+            _ if fallo_huella => Some(tema::rojo()),
+            _ if self.huella == Huella::Reconocida => Some(tema::verde()),
+            Estado::Comprobando => Some(tema::alfa(tinta_campo(), 0.35)),
+            _ => None,
+        };
         let ancho_borde = match self.estado {
             Estado::Escribiendo | Estado::Comprobando
                 if !fallo_huella && self.huella != Huella::Reconocida => 1.0,
@@ -2831,15 +2764,7 @@ impl Bloqueo {
             // Fijo y no `Fill`: `center_y(Fill)` **fija la altura a Fill**, no
             // solo centra, y el campo se estiraba hasta ocupar media pantalla.
             .center_y(Length::Fixed(ALTO_CAMPO))
-            .style(move |_| container::Style {
-                background: Some(con_alfa(fondo_campo(), alfa).into()),
-                border: Border {
-                    radius: (ALTO_CAMPO / 2.0).into(),
-                    width: ancho_borde,
-                    color: borde,
-                },
-                ..Default::default()
-            })
+            .style(move |_| estilo_campo(borde, ancho_borde, alfa, 1.0))
             .into()
     }
 
@@ -3503,14 +3428,14 @@ fn aviso<'a>(texto: String, senal: Option<Color>, alfa: f32) -> PanelElement<'a>
 // 0.1.0
 /// El acento aclarado: la tinta del avatar sin foto y la hora en «Tono».
 // añadido en la 0.2.4
-fn tono_claro() -> Color {
-    tema::mezclar(tema::acento(), Color::WHITE, 0.75)
+pub fn tono_claro(acento: Color) -> Color {
+    tema::mezclar(acento, Color::WHITE, 0.75)
 }
 
 /// El acento oscurecido: el fondo del avatar sin foto.
 // añadido en la 0.2.4
-fn tono_oscuro() -> Color {
-    tema::mezclar(tema::acento(), Color::BLACK, 0.6)
+pub fn tono_oscuro(acento: Color) -> Color {
+    tema::mezclar(acento, Color::BLACK, 0.6)
 }
 
 fn icono_aviso<'a>(aviso: &'a AvisoBloqueo, lado: f32) -> PanelElement<'a> {

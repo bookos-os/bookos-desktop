@@ -1,5 +1,15 @@
 //! Presentación del reloj compartida por el dibujo y su geometría de capa.
-use crate::config::{Bloqueo, DisenoReloj, FormatoReloj};
+use iced_core::alignment::Horizontal;
+use iced_core::font::{Family, Weight};
+use iced_core::{Color, Element, Font, Length, Theme};
+use iced_tiny_skia::Renderer;
+use iced_widget::{Space, column, container, row, text};
+
+use crate::bloqueo::{grosor, tono_claro};
+use crate::config::{Bloqueo, ColorReloj, DisenoReloj, FormatoReloj};
+use crate::{tema, widget};
+
+const FECHA: f32 = 22.0;
 
 pub(crate) fn escala(diseno: DisenoReloj) -> f32 {
     match diseno {
@@ -10,7 +20,7 @@ pub(crate) fn escala(diseno: DisenoReloj) -> f32 {
     }
 }
 
-pub(crate) fn alto(config: &Bloqueo) -> f32 {
+pub fn alto(config: &Bloqueo) -> f32 {
     let lineas = if matches!(
         config.reloj_diseno,
         DisenoReloj::Linea | DisenoReloj::Digital | DisenoReloj::Compacto
@@ -27,7 +37,105 @@ pub(crate) fn alto(config: &Bloqueo) -> f32 {
             } else {
                 0.0
             })
-        + if config.fecha { 22.0 * 1.3 } else { 0.0 }
+        + if config.fecha { FECHA * 1.3 } else { 0.0 }
+}
+
+// añadido en la 0.2.4 -- el reloj es la misma pieza antes y después de iniciar sesión
+pub fn vista<'a, Mensaje: 'a>(
+    config: &Bloqueo,
+    hora: &str,
+    fecha: &str,
+    es: bool,
+    acento: Color,
+    (ancho, unidad): (f32, f32),
+    alfa: f32,
+) -> Element<'a, Mensaje, Theme, Renderer> {
+    let familia = Family::Name(config.reloj_fuente.familia());
+    let (lineas, periodo) = contenido(hora, config.reloj_formato, config.reloj_diseno, es);
+    let tamano = config.reloj_tamano * escala(config.reloj_diseno) * unidad;
+    let fuente_reloj = Font {
+        family: familia,
+        weight: grosor(config.reloj_grosor),
+        ..Font::DEFAULT
+    };
+    let fuente_fecha = Font {
+        family: familia,
+        weight: Weight::Medium,
+        ..Font::DEFAULT
+    };
+    let fecha_tamano = FECHA * unidad;
+    let periodo_tamano = config.reloj_tamano * 0.18 * unidad;
+    let mut ancho_reloj = lineas
+        .iter()
+        .map(|linea| widget::ancho_con_fuente_avanzado(linea, tamano, fuente_reloj))
+        .fold(0.0_f32, f32::max);
+    if let Some(periodo) = periodo {
+        ancho_reloj = ancho_reloj.max(widget::ancho_con_fuente_avanzado(
+            periodo,
+            periodo_tamano,
+            fuente_fecha,
+        ));
+    }
+    if config.fecha {
+        ancho_reloj = ancho_reloj.max(widget::ancho_con_fuente_avanzado(
+            fecha,
+            fecha_tamano,
+            fuente_fecha,
+        ));
+    }
+    let ancho_reloj = (ancho_reloj + 16.0 * unidad).min(ancho);
+    let alinear = if config.reloj_x < 0.34 {
+        Horizontal::Left
+    } else if config.reloj_x > 0.66 {
+        Horizontal::Right
+    } else {
+        Horizontal::Center
+    };
+    let color_hora = match config.reloj_color {
+        ColorReloj::Blanco => Color::WHITE,
+        ColorReloj::Tono => tono_claro(acento),
+    };
+    let linea = |contenido: String, tamano, fuente, color| {
+        text(contenido)
+            .size(tamano)
+            .font(fuente)
+            .shaping(iced_core::text::Shaping::Advanced)
+            .color(color)
+            .align_x(alinear)
+            .width(Length::Fill)
+    };
+    let mut reloj = column![].align_x(alinear);
+    if config.fecha {
+        reloj = reloj.push(linea(
+            fecha.to_owned(),
+            fecha_tamano,
+            fuente_fecha,
+            tema::alfa(Color::WHITE, 0.9 * alfa),
+        ));
+    }
+    for hora in lineas {
+        reloj = reloj.push(linea(
+            hora,
+            tamano,
+            fuente_reloj,
+            tema::alfa(color_hora, alfa),
+        ));
+    }
+    if let Some(periodo) = periodo {
+        reloj = reloj.push(linea(
+            periodo.into(),
+            periodo_tamano,
+            fuente_fecha,
+            tema::alfa(color_hora, alfa),
+        ));
+    }
+    // La posición recorre el espacio libre para conservar el anclaje del editor.
+    let izquierda = (ancho - ancho_reloj).max(0.0) * config.reloj_x;
+    row![
+        Space::new().width(izquierda),
+        container(reloj).width(ancho_reloj)
+    ]
+    .into()
 }
 
 pub(crate) fn contenido(

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bookos_shell::bloqueo::Peticion;
 use bookos_shell::tema::{self, Transicion};
-use bookos_shell::{Battery, Icono, Link, Network, Shell};
+use bookos_shell::{Battery, Icono, Link, Network, Shell, Superficies};
 use greetd_ipc::{AuthMessageType, ErrorType, Request, Response};
 use iced::{Point, Size, Subscription, Task, Theme};
 
@@ -19,13 +19,19 @@ use usuarios::Persona;
 const SACUDIDA: Duration = Duration::from_millis(520);
 
 // 0.1.1
+// modified 0.2.4 -- el prototipo comparte el fondo sin abrir otro compositor
 fn main() -> anyhow::Result<()> {
     let mut previa = false;
+    let mut prototipo_relevo = false;
+    let relevo_entorno = std::env::var_os("BOOKOS_GREETER_RELEVO").is_some();
+    let compositor_escala = std::env::var_os("BOOKOS_COMPOSITOR_ESCALA").is_some();
+    let listo_ruta = std::env::var_os("BOOKOS_GREETER_LISTO").map(PathBuf::from);
     let mut sesion = "/usr/local/bin/bookos-session".to_string();
     let mut argumentos = std::env::args().skip(1);
     while let Some(argumento) = argumentos.next() {
         match argumento.as_str() {
             "--preview" => previa = true,
+            "--prototipo-relevo" if cfg!(debug_assertions) => prototipo_relevo = true,
             "--session" => {
                 sesion = argumentos
                     .next()
@@ -44,21 +50,57 @@ fn main() -> anyhow::Result<()> {
             _ => anyhow::bail!("Argumento desconocido: {argumento}"),
         }
     }
+    anyhow::ensure!(
+        !prototipo_relevo || !previa,
+        "El prototipo requiere el socket de prueba"
+    );
+    let fondo_relevo = if prototipo_relevo {
+        Some(PathBuf::from(
+            std::env::var_os("BOOKOS_PROTO_RELEVO_FONDO")
+                .ok_or_else(|| anyhow::anyhow!("Falta el fondo del prototipo"))?,
+        ))
+    } else {
+        None
+    };
     let socket = if previa {
         None
     } else {
-        let ruta = std::env::var_os("GREETD_SOCK").ok_or_else(|| {
-            anyhow::anyhow!("Falta GREETD_SOCK; usa --preview para ver la interfaz")
-        })?;
+        let variable = if prototipo_relevo {
+            "BOOKOS_PROTO_RELEVO_SOCKET"
+        } else {
+            "GREETD_SOCK"
+        };
+        let ruta = std::env::var_os(variable)
+            .ok_or_else(|| anyhow::anyhow!("Falta {variable}; usa --preview para ver la interfaz"))?;
         anyhow::ensure!(
             std::path::Path::new(&sesion).is_file(),
             "No existe el programa de sesión: {sesion}"
         );
         Some(PathBuf::from(ruta))
     };
+    let mut ventana = iced::window::Settings {
+        size: Size::new(1280.0, 800.0),
+        position: iced::window::Position::Centered,
+        decorations: previa,
+        exit_on_close_request: previa,
+        fullscreen: prototipo_relevo,
+        ..Default::default()
+    };
+    if prototipo_relevo {
+        ventana.platform_specific.application_id = "org.bookos.PrototipoRelevo".into();
+    }
     iced::application(
         move || {
-            let mut personas = usuarios::leer();
+            let mut personas = if let Some(fondo) = &fondo_relevo {
+                let mut persona =
+                    Persona::nueva("prueba", "Prueba", None, &usuarios::raiz_publicada());
+                // Softbuffer presenta XRGB en Wayland. Usar el mismo fondo
+                // en ambas vistas evita que el alfa descartado se vea negro.
+                persona.apariencia.fondo = Some(fondo.clone());
+                vec![persona]
+            } else {
+                usuarios::leer()
+            };
             if previa {
                 // Con una sola cuenta la lente no tiene vecinas que mover.
                 for nombre in ["Laura", "Álvaro"]
@@ -73,7 +115,15 @@ fn main() -> anyhow::Result<()> {
                     ));
                 }
             }
-            Acceso::nuevo(socket.clone(), sesion.clone(), personas)
+            let (mut acceso, inicio) = Acceso::nuevo(socket.clone(), sesion.clone(), personas);
+            acceso.prototipo_relevo = prototipo_relevo;
+            acceso.relevo = prototipo_relevo || relevo_entorno;
+            acceso.listo_ruta = listo_ruta.clone();
+            if compositor_escala {
+                acceso.escala_fijada = true;
+                acceso.escala = 1.0;
+            }
+            (acceso, inicio)
         },
         Acceso::actualizar,
         Acceso::vista,
@@ -85,10 +135,7 @@ fn main() -> anyhow::Result<()> {
     })
     .theme(tema_iced)
     .subscription(Acceso::suscripcion)
-    .window_size((1280.0, 800.0))
-    .decorations(previa)
-    .exit_on_close_request(previa)
-    .centered()
+    .window(ventana)
     .run()?;
     Ok(())
 }
@@ -226,11 +273,37 @@ enum FaseCarga {
     EsperandoDibujo,
     Dibujada,
     ArranquePendiente,
+    Cediendo,
 }
 
 struct CargaSesion {
     desde: Instant,
     fase: FaseCarga,
+    /// Cuándo confirmó PAM. Desde ahí el fondo se oscurece hasta negro (o se
+    /// retira el velo en modo relevo), y el VT no se cede hasta completarse.
+    confirmado: Option<Instant>,
+}
+
+impl CargaSesion {
+    /// Avance tras confirmar PAM, de 0 a 1.
+    // añadido en la 0.2.4
+    fn progreso_confirmado(&self, ahora: Instant) -> f32 {
+        self.confirmado.map_or(0.0, |desde| {
+            if tema::efectos_reducidos() {
+                1.0
+            } else {
+                tema::C_ENTRADA.eval(tema::avance(
+                    ahora.saturating_duration_since(desde),
+                    tema::D_PAGINA,
+                ))
+            }
+        })
+    }
+
+    // añadido en la 0.2.4
+    fn puede_ceder(&self, ahora: Instant) -> bool {
+        self.confirmado.is_some() && self.progreso_confirmado(ahora) >= 1.0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +439,9 @@ enum Foco {
 
 struct Acceso {
     cliente: Option<ipc::Cliente>,
+    prototipo_relevo: bool,
+    relevo: bool,
+    listo_ruta: Option<PathBuf>,
     sesion: String,
     personas: Vec<Persona>,
     usuario: String,
@@ -427,9 +503,13 @@ struct Acceso {
     fondo_pedido: Option<(usize, (u32, u32))>,
     entrada_desde: Instant,
     cambio_desde: Instant,
+    /// Cuándo volvió el formulario tras la carga (contraseña mal, otra
+    /// pregunta de PAM): repite la entrada escalonada y quita el atenuado,
+    /// sin el velo negro del arranque, que sería un fogonazo.
+    vuelta_desde: Option<Instant>,
     fallo_desde: Option<Instant>,
-    candado: Icono,
     flecha: Icono,
+    huella: Icono,
     wifi: Icono,
     encendido: Icono,
     tecla: Icono,
@@ -440,6 +520,7 @@ struct Acceso {
 
 impl Acceso {
     // 0.1.1
+    // modified 0.2.4 -- la vuelta solo puede empezar después de una carga
     fn nuevo(
         socket: Option<PathBuf>,
         sesion: String,
@@ -452,6 +533,9 @@ impl Acceso {
         let teclado_base = sistema::teclado_inicial();
         let mut acceso = Self {
             cliente: socket.map(ipc::Cliente::nuevo),
+            prototipo_relevo: false,
+            relevo: false,
+            listo_ruta: None,
             sesion,
             manual: personas.is_empty(),
             personas,
@@ -543,13 +627,15 @@ impl Acceso {
             fondo: None,
             fondo_pedido: None,
             entrada_desde: ahora,
+            vuelta_desde: None,
             cambio_desde: ahora,
             fallo_desde: None,
-            candado: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::CANDADO),
             flecha: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::FLECHA),
-            wifi: bookos_shell::icono::desde_svg(vista::WIFI),
-            encendido: bookos_shell::icono::desde_svg(vista::ENCENDIDO),
-            tecla: bookos_shell::icono::desde_svg(vista::TECLADO),
+            huella: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::HUELLA),
+            wifi: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::WIFI),
+            encendido: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::ENCENDIDO),
+            tecla: bookos_shell::icono::propio("teclado")
+                .unwrap_or_else(|| bookos_shell::icono::desde_svg(vista::TECLADO)),
             ojo: bookos_shell::icono::propio("ojo")
                 .unwrap_or_else(|| bookos_shell::icono::desde_svg(vista::TECLADO)),
             ojo_tachado: bookos_shell::icono::propio("ojo-tachado")
@@ -603,6 +689,7 @@ impl Acceso {
     }
 
     // 0.1.1
+    // modified 0.2.4 -- mantiene los fotogramas hasta que entra el último elemento
     fn animando(&self) -> bool {
         let reducidos = tema::efectos_reducidos();
         self.fuerza.animando()
@@ -617,6 +704,9 @@ impl Acceso {
                     || self.entrada_desde.elapsed()
                         < Duration::from_millis(180) + tema::D_PAGINA
                     || self.cambio_desde.elapsed() < tema::D_PAGINA
+                    || self.vuelta_desde.is_some_and(|t| {
+                        t.elapsed() < Duration::from_millis(180) + tema::D_PAGINA
+                    })
                     || self
                         .comprobando_desde
                         .is_some_and(|t| t.elapsed() < bookos_shell::bloqueo::D_OLA)
@@ -655,6 +745,7 @@ impl Acceso {
 
     /// Pone el tema y el acento de una persona. El fondo llega después.
     // 0.1.1
+    // modificado en la 0.2.4 -- el acceso debe respetar el material y su excepción de accesibilidad
     fn vestir(&mut self, de: usize) {
         self.de = de;
         let Some(persona) = self.personas.get(de) else {
@@ -663,6 +754,9 @@ impl Acceso {
         tema::aplicar(persona.apariencia.tema);
         tema::aplicar_acento(persona.apariencia.acento);
         tema::aplicar_efectos_reducidos(persona.apariencia.efectos_reducidos);
+        tema::aplicar_alto_contraste(persona.apariencia.alto_contraste);
+        tema::aplicar_cristal(persona.apariencia.superficies == Superficies::Cristal);
+        tema::aplicar_transparencia_cristal(persona.apariencia.cristal_transparencia);
         if let Some(teclado) = &persona.apariencia.teclado {
             self.fijar_teclado(teclado.clone());
         }
@@ -688,13 +782,14 @@ impl Acceso {
             apariencia.and_then(|a| a.fondo.clone()),
             usuarios::fondo_por_defecto(tema_de),
         ];
+        let encaje = apariencia.map_or(bookos_shell::EncajeFondo::Rellenar, |a| a.fondo_encaje);
         let densidad = self.densidad;
         Task::perform(
             async move {
                 rutas
                     .iter()
                     .flatten()
-                    .find_map(|ruta| usuarios::cargar_fondo(ruta, px, densidad, automatico))
+                    .find_map(|ruta| usuarios::cargar_fondo(ruta, px, densidad, automatico, encaje))
             },
             move |fondo| Mensaje::Fondo(pedido.0, pedido.1, fondo),
         )
@@ -761,11 +856,13 @@ impl Acceso {
         self.carga_sesion.get_or_insert_with(|| CargaSesion {
             desde: Instant::now(),
             fase: FaseCarga::EsperandoDibujo,
+            confirmado: None,
         })
     }
 
+    // modified 0.2.4 -- una cuenta simulada no debe quedar como último usuario real
     fn iniciar_sesion(&mut self) -> Task<Mensaje> {
-        if !self.usuario.trim().is_empty() {
+        if !self.prototipo_relevo && !self.usuario.trim().is_empty() {
             let _ = sistema::guardar_preferencias_greeter(
                 &self.teclado_codigo,
                 self.idioma.locale(),
@@ -806,10 +903,32 @@ impl Acceso {
         })
     }
 
+    /// Devuelve el formulario animado si se estaba viendo la carga.
+    // añadido en la 0.2.4
+    fn soltar_carga(&mut self) {
+        if self.carga_sesion.take().is_some() {
+            self.vuelta_desde = Some(Instant::now());
+        }
+    }
+
+    /// Cuánto queda del atenuado de la carga al volver el formulario, de
+    /// `ATENUADO` a 0.
+    // añadido en la 0.2.4
+    fn atenuado_de_vuelta(&self) -> f32 {
+        match self.vuelta_desde {
+            Some(desde) if !tema::efectos_reducidos() => {
+                vista::ATENUADO
+                    * (1.0 - tema::C_ENTRADA.eval(tema::avance(desde.elapsed(), tema::D_PAGINA)))
+            }
+            _ => 0.0,
+        }
+    }
+
     // 0.1.1
+    // modified 0.2.4 -- evita que reaparezca de golpe tras el fallo
     fn volver(&mut self) {
         self.estado = Estado::Usuario;
-        self.carga_sesion = None;
+        self.soltar_carga();
         self.mostrar_respuesta = false;
         self.ultimo_escritos = 0;
         self.comprobando_desde = None;
@@ -879,17 +998,49 @@ impl Acceso {
         Task::none()
     }
 
+    fn recalcular_escala(&mut self) {
+        if self.escala_fijada || self.densidad > 1.01 {
+            self.escala = 1.0;
+            return;
+        }
+        // cage no escala la salida: sin esto, en un panel de
+        // 2880×1800 todo sale a la mitad de su tamaño. Manda la
+        // escala con la que corre BookOS, que el compositor publica
+        // aunque esté en automático; si no hay ninguna —nadie ha
+        // entrado todavía—, 900 lógicos de alto, que en este panel
+        // da el 2,0 que el compositor deduce por DPI.
+        self.escala = self
+            .personas
+            .first()
+            .and_then(|p| p.apariencia.escala)
+            .map_or(((self.pantalla.height / 900.0) * 4.0).round() / 4.0, |e| e as f32)
+            .clamp(1.0, 3.0);
+    }
+
     // 0.1.1
+    // modified 0.2.4 -- otra pregunta de PAM también devuelve el formulario con fundido
     fn actualizar(&mut self, mensaje: Mensaje) -> Task<Mensaje> {
         match mensaje {
             Mensaje::FotogramaCarga(ahora) => {
                 if let Some(carga) = self.carga_sesion.as_mut()
                     && ahora >= carga.desde
                 {
-                    let arranque_pendiente = carga.fase == FaseCarga::ArranquePendiente;
-                    carga.fase = FaseCarga::Dibujada;
-                    if arranque_pendiente {
-                        return self.iniciar_sesion();
+                    match carga.fase {
+                        FaseCarga::EsperandoDibujo => {
+                            carga.fase = FaseCarga::Dibujada;
+                        }
+                        FaseCarga::ArranquePendiente => {
+                            if carga.puede_ceder(ahora) {
+                                // Pinta y presenta un fotograma limpio completo antes de
+                                // iniciar sesión y ceder el framebuffer.
+                                carga.fase = FaseCarga::Cediendo;
+                            }
+                        }
+                        FaseCarga::Cediendo => {
+                            carga.fase = FaseCarga::Dibujada;
+                            return self.iniciar_sesion();
+                        }
+                        FaseCarga::Dibujada => {}
                     }
                 }
             }
@@ -1014,19 +1165,22 @@ impl Acceso {
                     Ok(Respuesta::Confirmado) => match operacion {
                         Operacion::Autenticar => {
                             let carga = self.mostrar_carga_sesion();
-                            if carga.fase == FaseCarga::Dibujada {
-                                return self.iniciar_sesion();
-                            }
+                            carga.confirmado.get_or_insert_with(Instant::now);
                             // Greetd puede responder antes del siguiente vblank. Al
-                            // ceder el VT, el fotograma con el logo ya debe haberse enviado.
+                            // ceder el VT, el fotograma limpio ya debe haberse enviado.
                             carga.fase = FaseCarga::ArranquePendiente;
                             return Task::none();
                         }
-                        Operacion::Iniciar => return iced::exit(),
+                        Operacion::Iniciar => {
+                            if let Some(ruta) = &self.listo_ruta {
+                                let _ = std::fs::write(ruta, b"ok");
+                            }
+                            return iced::exit();
+                        }
                         Operacion::Cancelar => self.volver(),
                     },
                     Ok(Respuesta::Pregunta { texto, tipo }) => {
-                        self.carga_sesion = None;
+                        self.soltar_carga();
                         self.estado = Estado::Pregunta { texto, tipo };
                         return iced::widget::operation::focus("respuesta");
                     }
@@ -1042,34 +1196,12 @@ impl Acceso {
                         self.estado = Estado::Aviso(aviso);
                         return tarea;
                     }
-                    Ok(Respuesta::Rechazo { auth, detalle })
-                        if self.respondido && matches!(operacion, Operacion::Autenticar) =>
-                    {
-                        let error = if auth {
-                            self.idioma
-                                .t(
-                                    "No se ha podido autenticar. Comprueba tus datos e inténtalo de nuevo.",
-                                    "Authentication failed. Check your credentials and try again.",
-                                )
-                                .into()
-                        } else {
-                            format!(
-                                "{}: {detalle}",
-                                self.idioma
-                                    .t("No se pudo iniciar la sesión", "Couldn't start session")
-                            )
-                        };
-                        let tarea = self.autenticar();
-                        self.error = Some(error);
-                        self.fallo_desde = Some(Instant::now());
-                        return tarea;
-                    }
                     Ok(Respuesta::Rechazo { auth, detalle }) => {
                         let error = if auth {
                             self.idioma
                                 .t(
-                                    "No se ha podido autenticar. Comprueba tus datos e inténtalo de nuevo.",
-                                    "Authentication failed. Check your credentials and try again.",
+                                    "No se pudo entrar. Inténtalo de nuevo.",
+                                    "Couldn't sign in. Try again.",
                                 )
                                 .into()
                         } else {
@@ -1079,6 +1211,12 @@ impl Acceso {
                                     .t("No se pudo iniciar la sesión", "Couldn't start session")
                             )
                         };
+                        if self.respondido && matches!(operacion, Operacion::Autenticar) {
+                            let tarea = self.autenticar();
+                            self.error = Some(error);
+                            self.fallo_desde = Some(Instant::now());
+                            return tarea;
+                        }
                         self.volver();
                         self.error = Some(error);
                     }
@@ -1124,28 +1262,14 @@ impl Acceso {
             }
             Mensaje::Pantalla(tamano) => {
                 self.pantalla = tamano;
-                if !self.escala_fijada {
-                    // cage no escala la salida: sin esto, en un panel de
-                    // 2880×1800 todo sale a la mitad de su tamaño. Manda la
-                    // escala con la que corre BookOS, que el compositor publica
-                    // aunque esté en automático; si no hay ninguna —nadie ha
-                    // entrado todavía—, 900 lógicos de alto, que en este panel
-                    // da el 2,0 que el compositor deduce por DPI. Con 1050 salía
-                    // 1,75 y la pantalla de acceso, más pequeña que el escritorio.
-                    // Se recalcula en cada cambio: el primer tamaño puede ser
-                    // el 1280×800 pedido antes de que cage ocupe la pantalla,
-                    // y fijarla entonces dejaba la escala en 1 en un panel 2,8K.
-                    self.escala = self
-                        .personas
-                        .first()
-                        .and_then(|p| p.apariencia.escala)
-                        .map_or(((tamano.height / 900.0) * 4.0).round() / 4.0, |e| e as f32)
-                        .clamp(1.0, 3.0);
-                }
-                return self.pedir_fondo();
+                self.recalcular_escala();
+                let densidad = iced::window::latest()
+                    .and_then(|id| iced::window::scale_factor(id).map(Mensaje::Densidad));
+                return Task::batch([densidad, self.pedir_fondo()]);
             }
             Mensaje::Densidad(densidad) => {
                 self.densidad = densidad;
+                self.recalcular_escala();
                 return self.pedir_fondo();
             }
             Mensaje::Fondo(de, px, Some(fondo)) if self.fondo_pedido == Some((de, px)) => {
@@ -1488,6 +1612,7 @@ impl Acceso {
     }
 
     /// Avance escalonado de entrada [reloj, centro, estado] igual que `bloqueo.rs`.
+    // modified 0.2.4 -- conserva el escalonado cuando reaparece el formulario
     fn entradas(&self) -> [f32; 3] {
         if tema::efectos_reducidos() {
             return [1.0; 3];
@@ -1498,10 +1623,16 @@ impl Acceso {
                 .saturating_sub(Duration::from_millis(retraso_ms));
             tema::C_ENTRADA.eval(tema::avance(pasado, tema::D_PAGINA))
         };
+        let vuelta = |retraso_ms| {
+            self.vuelta_desde
+                .map_or(1.0, |desde| eval(desde, retraso_ms))
+        };
         [
-            eval(self.entrada_desde, 0),
-            eval(self.cambio_desde, 0).min(eval(self.entrada_desde, 90)),
-            eval(self.entrada_desde, 180),
+            eval(self.entrada_desde, 0).min(vuelta(0)),
+            eval(self.cambio_desde, 0)
+                .min(eval(self.entrada_desde, 90))
+                .min(vuelta(90)),
+            eval(self.entrada_desde, 180).min(vuelta(180)),
         ]
     }
 

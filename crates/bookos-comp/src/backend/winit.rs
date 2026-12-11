@@ -488,7 +488,7 @@ fn draw(
         // el dibujo. Un frame vacío restaura la ventana sin forzar daño ni swap.
         let tamano = output.current_mode().expect("salida Winit con modo").size;
         let frame = renderer.render(&mut framebuffer, (tamano.w, tamano.h).into(), output.current_transform())?;
-        frame.finish()?.wait()?;
+        let _ = frame.finish()?;
     }
     let t_render = _t.elapsed();
     let _t = std::time::Instant::now();

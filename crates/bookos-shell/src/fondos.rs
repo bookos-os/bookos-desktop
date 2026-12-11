@@ -22,6 +22,40 @@
 
 use std::path::{Path, PathBuf};
 
+// añadido en la 0.2.4
+pub fn arbol_svg(ruta: &Path, datos: &[u8]) -> Option<resvg::usvg::Tree> {
+    use resvg::usvg::fontdb::{Family, Query};
+    let mut opciones = resvg::usvg::Options {
+        resources_dir: ruta.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
+    if datos.windows(4).any(|trozo| trozo == b"text") {
+        let fuentes = opciones.fontdb_mut();
+        fuentes.load_system_fonts();
+        // Cargar las fuentes no basta si el alias de fontdb apunta a una familia ausente.
+        if fuentes
+            .query(&Query {
+                families: &[Family::SansSerif],
+                ..Default::default()
+            })
+            .is_none()
+            && let Some(familia) = ["Noto Sans", "DejaVu Sans", "Cantarell", "Liberation Sans"]
+                .into_iter()
+                .find(|familia| {
+                    fuentes
+                        .query(&Query {
+                            families: &[Family::Name(familia)],
+                            ..Default::default()
+                        })
+                        .is_some()
+                })
+        {
+            fuentes.set_sans_serif_family(familia);
+        }
+    }
+    resvg::usvg::Tree::from_data(datos, &opciones).ok()
+}
+
 /// Una pareja de fondos, la unidad que se elige.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Familia {

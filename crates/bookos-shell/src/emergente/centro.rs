@@ -125,6 +125,10 @@ const MANDOS: [(f32, f32); 5] = [
 const MENU_ANCHO: f32 = 252.0;
 const MENU_FILA: f32 = 44.0;
 const MENU_RELLENO: f32 = 5.0;
+/// Ritmo de repintado CPU de la barra de progreso y los puntos de calidad:
+/// evita rasterizar toda la tarjeta en CPU a 120 Hz mientras suena la música.
+const FRAME_BARRA: Duration = Duration::from_millis(100);
+const FRAME_PUNTOS: Duration = Duration::from_millis(33);
 
 /// Cada pieza de la rejilla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +204,56 @@ fn fondo_musica(tinte: Option<Color>) -> Color {
         matiz
     };
     let base = Color::from_rgb8(16, 16, 18);
-    tema::mezclar(base, profundo, 0.34)
+    tema::mezclar(base, profundo, 0.38)
+}
+
+/// Fondo de cristal esmerilado para el reproductor ampliado, teñido con el
+/// color de la carátula en vez de neutralizarlo con `cristal_superficie()`.
+///
+/// Acota la luminancia preservando el matiz para garantizar contraste WCAG ≥ 4,5:1
+/// del texto principal incluso al 100 % de transparencia sobre el peor fondo.
+// añadido en la 0.2.4
+fn fondo_cristal_grande(tinte: Color, claro: bool) -> Color {
+    let gris = (tinte.r + tinte.g + tinte.b) / 3.0;
+    let vivo = |v: f32| (gris + (v - gris) * 1.25).clamp(0.0, 1.0);
+    let matiz = Color::from_rgb(vivo(tinte.r), vivo(tinte.g), vivo(tinte.b));
+    let rgb = if claro {
+        let mezclado = tema::mezclar(tema::hex(0xf5f5fa), matiz, 0.30);
+        if tema::contraste(Color::BLACK, mezclado) >= 13.4 {
+            mezclado
+        } else {
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..16 {
+                let mid = (lo + hi) * 0.5;
+                let candidato = tema::mezclar(mezclado, Color::WHITE, mid);
+                if tema::contraste(Color::BLACK, candidato) >= 13.4 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            tema::mezclar(mezclado, Color::WHITE, hi)
+        }
+    } else {
+        let mezclado = tema::mezclar(Color::from_rgb8(10, 10, 12), matiz, 0.52);
+        if tema::contraste(Color::WHITE, mezclado) >= 10.0 {
+            mezclado
+        } else {
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..16 {
+                let mid = (lo + hi) * 0.5;
+                let candidato =
+                    Color::from_rgb(mezclado.r * mid, mezclado.g * mid, mezclado.b * mid);
+                if tema::contraste(Color::WHITE, candidato) >= 10.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            Color::from_rgb(mezclado.r * lo, mezclado.g * lo, mezclado.b * lo)
+        }
+    };
+    tema::alfa(rgb, tema::opacidad_material(tema::Grosor::Grueso))
 }
 
 /// Tinta secundaria (artista) sobre `fondo` con contraste mínimo de 4,5:1
@@ -417,6 +470,10 @@ pub struct Centro {
     /// Desde cuándo corren los tres puntos del bloque de calidad.
     // añadido en la 0.2.0
     onda: Instant,
+    /// Cuándo se pintó por última vez la vista, para limitar los repintados
+    /// continuos de la barra de progreso y los puntos de calidad.
+    // añadido en la 0.2.4
+    ultimo_pintado: Instant,
     /// Reloj local para interpolar la barra de progreso entre lecturas de MPRIS
     /// (1 s) sin saltitos: `(bus, titulo, posicion_en_seg, instante_ancla)`.
     reloj_avance: Option<(String, String, f64, Instant)>,
@@ -656,6 +713,7 @@ impl Centro {
             calidad_abierta: false,
             calidad: tema::Transicion::nueva(0.0, tema::M_SUAVE),
             onda: Instant::now(),
+            ultimo_pintado: Instant::now() - FRAME_BARRA,
             reloj_avance: None,
             posicion_arrastre: None,
             aleatorio: None,
@@ -1103,17 +1161,29 @@ impl Centro {
 
     // 0.1.0
     pub fn animando(&self) -> bool {
+        self.animacion_interactiva() || self.puntos_corriendo() || self.barra_corriendo()
+    }
+
+    fn animacion_interactiva(&self) -> bool {
         self.señalada.animando()
             || self.hundido.animando()
             || self.grosor.animando()
             || self.calidad.animando()
             || self.menu.animando()
-            || self.puntos_corriendo()
-            || self.barra_corriendo()
             || self.vista.animando()
             || self.cambio.animando()
             || self.cambio_fuente.animando()
             || self.detalle.as_ref().is_some_and(|d| d.animando())
+    }
+
+    pub fn necesita_repintar(&self) -> bool {
+        self.animacion_interactiva()
+            || (self.puntos_corriendo() && self.ultimo_pintado.elapsed() >= FRAME_PUNTOS)
+            || (self.barra_corriendo() && self.ultimo_pintado.elapsed() >= FRAME_BARRA)
+    }
+
+    pub fn marcar_pintada(&mut self) {
+        self.ultimo_pintado = Instant::now();
     }
 
     // 0.1.0
@@ -2218,9 +2288,10 @@ impl Centro {
     }
 
     /// Los colores del reproductor salen de la carátula mezclada con casi
-    /// negro o blanco. El fondo recibe el material al pintarse, así los
-    /// controles conservan su contraste sobre el degradado.
+    /// negro o blanco. En modo cristal conserva el tinte de la carátula con el
+    /// alfa del material para que el esmerilado se tiña sin lavarse.
     // añadido en la 0.2.2
+    // modificado en la 0.2.4 -- tinte directo en modo cristal con contraste WCAG garantizado
     fn paleta_grande(&self) -> Paleta {
         let claro = tema::es_claro();
         let negro = Color::from_rgb8(8, 8, 10);
@@ -2237,6 +2308,80 @@ impl Centro {
         } else {
             self.tinte
         };
+        if tema::cristal() {
+            if let Some(c) = tinte_activo {
+                let fondo_cristal = fondo_cristal_grande(c, claro);
+                let medio = Color {
+                    a: 1.0,
+                    ..fondo_cristal
+                };
+                let tinta = if claro { Color::BLACK } else { Color::WHITE };
+                let a = fondo_cristal.a;
+                let adapt = tema::adaptacion_cristal();
+                let detras = if claro { adapt } else { 0.85 * (1.0 - adapt) };
+                let peor_fondo = Color::from_rgb(
+                    medio.r * a + detras * (1.0 - a),
+                    medio.g * a + detras * (1.0 - a),
+                    medio.b * a + detras * (1.0 - a),
+                );
+                let tinta2 = tinta_secundaria_sobre(tinta, peor_fondo);
+                let realce = (0..=10)
+                    .map(|i| tema::mezclar(c, tinta, i as f32 / 10.0))
+                    .find(|r| tema::contraste(*r, peor_fondo) >= 4.5)
+                    .unwrap_or(tinta);
+                let borde_base = tema::cristal_borde();
+                return Paleta {
+                    arriba: medio,
+                    abajo: medio,
+                    medio,
+                    tinta,
+                    tinta2,
+                    realce,
+                    pista: control::fondo_bloque(tema::mezclar(medio, tinta, 0.22)),
+                    placa: control::fondo_bloque(if claro {
+                        tema::mezclar(medio, Color::WHITE, 0.72)
+                    } else {
+                        tema::mezclar(medio, Color::WHITE, 0.14)
+                    }),
+                    apagado: tema::mezclar(tinta, medio, 0.7),
+                    menu: if claro {
+                        Color::WHITE
+                    } else {
+                        tema::mezclar(medio, Color::WHITE, 0.12)
+                    },
+                    fondo_cristal,
+                    borde: tema::alfa(tema::mezclar(borde_base, realce, 0.28), borde_base.a),
+                };
+            }
+            let fondo_cristal = tema::material_fondo(tema::card());
+            let medio = Color {
+                a: 1.0,
+                ..fondo_cristal
+            };
+            let tinta = tema::texto();
+            return Paleta {
+                arriba: medio,
+                abajo: medio,
+                medio,
+                tinta,
+                tinta2: tema::texto2(),
+                realce: tinta,
+                pista: control::fondo_bloque(tema::mezclar(medio, tinta, 0.18)),
+                placa: control::fondo_bloque(if claro {
+                    tema::mezclar(medio, Color::WHITE, 0.72)
+                } else {
+                    tema::mezclar(medio, Color::WHITE, 0.11)
+                }),
+                apagado: tema::mezclar(tinta, medio, 0.7),
+                menu: if claro {
+                    Color::WHITE
+                } else {
+                    tema::mezclar(medio, Color::WHITE, 0.1)
+                },
+                fondo_cristal,
+                borde: tema::material_borde(tema::borde()),
+            };
+        }
         let (arriba, abajo) = match tinte_activo {
             // modificado en la 0.2.3 -- arriba es el fondo de la celda pequeña: con
             // blanco al 16 % el tinte casi se perdía y al abrir cambiaba de color.
@@ -2266,11 +2411,7 @@ impl Centro {
             abajo,
             medio,
             tinta,
-            tinta2: if tema::cristal() {
-                tema::texto2()
-            } else {
-                tema::mezclar(tinta, medio, 0.4)
-            },
+            tinta2: tema::mezclar(tinta, medio, 0.4),
             realce,
             pista: tema::mezclar(medio, tinta, 0.18),
             placa: if claro {
@@ -2284,7 +2425,17 @@ impl Centro {
             } else {
                 tema::mezclar(medio, Color::WHITE, 0.1)
             },
+            fondo_cristal: medio,
+            borde: tema::borde(),
         }
+    }
+
+    pub(crate) fn es_musica_grande(&self) -> bool {
+        self.detalle.is_none() && self.musica_grande
+    }
+
+    pub(crate) fn fondo_cristal_musica(&self) -> Color {
+        self.paleta_grande().fondo_cristal
     }
 
     /// Una caja de color con su radio.
@@ -2737,15 +2888,17 @@ impl Centro {
             .push(Space::new().height(Length::Fixed(g.mandos - ocupado)))
             .push(mandos);
 
-        // A escala 2, mezclar el degradado translúcido en CPU llevaba el
-        // repintado a 16,6 ms. El fondo sólido de color conserva el tinte.
-        let fondo = if tema::cristal() {
-            tema::material_fondo(p.medio).into()
+        // En modo cristal el buffer se pre-rellena con `paint_con_fondo` y se
+        // redondean las esquinas en CPU (~0,1 ms frente a 17 ms del fill_path).
+        let fondo: Option<iced_core::Background> = if tema::cristal() {
+            None
         } else {
-            iced_core::gradient::Linear::new(iced_core::Radians(std::f32::consts::PI))
-                .add_stop(0.0, p.arriba)
-                .add_stop(1.0, p.abajo)
-                .into()
+            Some(
+                iced_core::gradient::Linear::new(iced_core::Radians(std::f32::consts::PI))
+                    .add_stop(0.0, p.arriba)
+                    .add_stop(1.0, p.abajo)
+                    .into(),
+            )
         };
         let tarjeta = container(cuerpo)
             .padding(MARGEN)
@@ -2785,11 +2938,11 @@ impl Centro {
             .width(Length::Fixed(ANCHO))
             .height(Length::Fixed(g.alto))
             .style(move |_: &iced_widget::Theme| container::Style {
-                background: Some(fondo),
+                background: fondo,
                 border: Border {
                     radius: tema::R_POPOVER.into(),
                     width: 1.0,
-                    color: tema::material_borde(tema::borde()),
+                    color: p.borde,
                 },
                 ..Default::default()
             })
@@ -3085,6 +3238,8 @@ struct Paleta {
     placa: Color,
     apagado: Color,
     menu: Color,
+    fondo_cristal: Color,
+    borde: Color,
 }
 
 /// Lo que se lee del reproductor solo al cambiar de pista: su `.desktop` (para
@@ -3847,5 +4002,110 @@ mod tests {
             "con menu_salida abierto no se hunde nada de debajo"
         );
         assert!(!c.menu_salida, "pulsar fuera del menú de salidas lo cierra");
+    }
+
+    #[test]
+    fn el_reproductor_grande_en_cristal_conserva_el_tinte_de_caratula_y_contraste_wcag() {
+        struct GuardiaTema {
+            tema: tema::Tema,
+            cristal: bool,
+            transparencia: u8,
+            alto_contraste: bool,
+            reducidos: bool,
+        }
+        impl Drop for GuardiaTema {
+            fn drop(&mut self) {
+                tema::aplicar(self.tema);
+                tema::aplicar_cristal(self.cristal);
+                tema::aplicar_transparencia_cristal(self.transparencia);
+                tema::aplicar_alto_contraste(self.alto_contraste);
+                tema::aplicar_efectos_reducidos(self.reducidos);
+            }
+        }
+        let _guard = GuardiaTema {
+            tema: tema::actual(),
+            cristal: tema::cristal(),
+            transparencia: tema::transparencia_cristal(),
+            alto_contraste: tema::alto_contraste(),
+            reducidos: tema::efectos_reducidos(),
+        };
+        tema::aplicar_alto_contraste(false);
+        tema::aplicar_efectos_reducidos(false);
+        tema::aplicar_disponibilidad_cristal(true);
+        tema::aplicar_cristal(true);
+
+        let croma = |c: Color| c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b);
+        let sobre = |velo: Color, detras: f32| {
+            let a = velo.a.clamp(0.0, 1.0);
+            Color::from_rgb(
+                velo.r * a + detras * (1.0 - a),
+                velo.g * a + detras * (1.0 - a),
+                velo.b * a + detras * (1.0 - a),
+            )
+        };
+
+        let portadas = [
+            Some(Color::from_rgb8(190, 160, 125)), // beige cálido "it boy"
+            Some(Color::from_rgb8(40, 140, 240)),  // azul
+            Some(Color::from_rgb8(220, 40, 50)),   // rojo
+            Some(Color::from_rgb8(255, 220, 40)),  // amarillo
+            Some(Color::WHITE),
+            Some(Color::BLACK),
+            None,
+        ];
+
+        for t in [tema::Tema::Oscuro, tema::Tema::Claro] {
+            tema::aplicar(t);
+            let neutro = tema::material_fondo(tema::card());
+            for transparencia in [0u8, 50, 100] {
+                tema::aplicar_transparencia_cristal(transparencia);
+                for portada in portadas {
+                    let mut c = grande_con_flac();
+                    c.tinte = portada;
+                    let p = c.paleta_grande();
+                    if let Some(color) = portada {
+                        if croma(color) > 0.1 {
+                            assert!(
+                                croma(p.fondo_cristal) > croma(neutro) + 0.02,
+                                "el cristal debe conservar el tinte en {t:?} ({transparencia} %) para {color:?}: fondo={:?}, neutro={neutro:?}",
+                                p.fondo_cristal
+                            );
+                        }
+                        let adapt = tema::adaptacion_cristal();
+                        let detras = if t == tema::Tema::Claro {
+                            adapt
+                        } else {
+                            0.85 * (1.0 - adapt)
+                        };
+                        let compuesto = sobre(p.fondo_cristal, detras);
+                        assert!(
+                            tema::contraste(p.tinta, compuesto) >= 4.5,
+                            "tinta principal < 4,5:1 en {t:?} ({transparencia} %) para {color:?}"
+                        );
+                        assert!(
+                            tema::contraste(p.tinta2, compuesto) >= 4.5,
+                            "tinta secundaria < 4,5:1 en {t:?} ({transparencia} %) para {color:?}"
+                        );
+                    } else {
+                        assert_eq!(p.fondo_cristal, tema::material_fondo(tema::card()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn necesita_repintar_limita_la_frecuencia_de_barra_y_puntos() {
+        let mut c = grande_con_flac();
+        c.sincronizar_reloj_avance();
+        assert!(c.barra_corriendo());
+        assert!(c.animando());
+        c.marcar_pintada();
+        assert!(
+            !c.necesita_repintar(),
+            "recién pintado no debe pedir otro repintado en el mismo frame"
+        );
+        c.ultimo_pintado = Instant::now() - FRAME_BARRA - Duration::from_millis(5);
+        assert!(c.necesita_repintar());
     }
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Retención temporal DRM/KMS durante el relevo de sesión de BookOS
+Requires=bookos-relevo.socket
+After=bookos-relevo.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/bookos-relevo
+StandardOutput=journal
+StandardError=journal
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes

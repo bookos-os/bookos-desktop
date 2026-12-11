@@ -392,8 +392,27 @@ impl Menu {
         }
         col = col.push(Space::new().height(Length::Fixed(BORDE_INF)));
 
-        caja(col.into(), self.ancho)
+        caja_menu(col.into(), self.ancho)
     }
+}
+
+fn caja_menu(contenido: PanelElement<'_>, ancho: f32) -> PanelElement<'_> {
+    container(contenido)
+        .width(Length::Fixed(ancho))
+        .style(|_theme| container::Style {
+            background: if tema::cristal() {
+                None
+            } else {
+                Some(tema::card().into())
+            },
+            border: Border {
+                radius: tema::R_POPOVER.into(),
+                width: 1.0,
+                color: tema::material_borde(tema::borde()),
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// La caja translúcida de un menú: fondo de tarjeta y borde.

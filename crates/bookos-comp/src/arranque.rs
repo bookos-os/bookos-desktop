@@ -1,9 +1,15 @@
 //! Pantalla de carga durante el arranque de la sesión gráfica.
 //!
 //! Nada más abrir KMS —antes de cargar el shell, compilar shaders o
-//! decodificar el fondo— enseña el emblema de BookOS y una barra fina sobre
-//! negro puro (continuando sin salto el VT en negro). Al terminar la carga
-//! completa la barra y se disuelve en GPU hacia el escritorio.
+//! decodificar el fondo— la pantalla sigue en negro, como la deja el greeter
+//! al ceder el VT. Si la sesión anterior dejó su fondo guardado
+//! ([`guardar_fondo`]), al terminar la carga el negro se abre a ese fondo
+//! difuminado, que se enfoca hasta el escritorio mientras entran el panel y el
+//! dock. Sin fondo guardado —el primer inicio— se enseña el emblema de BookOS
+//! con una barra fina y se disuelve hacia el escritorio.
+//!
+//! Todo lo animado va después de «listo»: mientras se inicializa, el hilo del
+//! compositor no pinta, y una animación empezada antes saltaría de golpe.
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +35,14 @@ const DURACION_ESPERA: Duration = Duration::from_millis(450);
 const DURACION_LLENADO: Duration = Duration::from_millis(320);
 const PAUSA_COMPLETO: Duration = Duration::from_millis(60);
 const DURACION_SALIDA: Duration = bookos_shell::tema::D_PAGINA;
+
+/// Desde «listo», cuándo empieza a enfocarse el fondo: con el negro ya a
+/// medio abrir, para que se lea primero el fondo y luego el escritorio.
+const RETRASO_ENFOQUE: Duration = Duration::from_millis(140);
+const DURACION_ENFOQUE: Duration = bookos_shell::tema::D_DESBLOQUEO;
+/// Desde «listo», cuándo entran el panel y el dock: con el escritorio ya
+/// casi nítido, para que no se pierdan bajo el difuminado.
+pub const RETRASO_BARRAS: Duration = Duration::from_millis(260);
 
 const LOGO_SALIDA_LOGICO: i32 = 88;
 const DURACION_SALIDA_PANTALLA: Duration = bookos_shell::tema::D_VENTANA;
@@ -221,8 +235,102 @@ pub fn ejecutar_salida(state: &mut crate::state::BookosComp, motivo: MotivoSalid
 struct EstadoCarga {
     progreso: f32,
     alfa_contenido: f32,
+    /// El negro, delante de todo.
     alfa_fondo: f32,
+    /// El fondo difuminado, detrás del negro y delante del escritorio.
+    alfa_imagen: f32,
     terminado: bool,
+}
+
+/// El fondo de la sesión anterior, reducido a 1/16 y suavizado: ampliado con
+/// filtro lineal ya se ve difuminado, y pesa ~80 KB en vez de los 20 MB del
+/// fondo entero, que todavía no está decodificado en el primer fotograma.
+struct FondoArranque {
+    buffer: MemoryRenderBuffer,
+    tam: (i32, i32),
+    original: (i32, i32),
+    encaje: bookos_shell::EncajeFondo,
+}
+
+const MAGIA_FONDO: &[u8; 4] = b"BKA1";
+
+fn ruta_fondo() -> Option<std::path::PathBuf> {
+    let cache = match std::env::var_os("XDG_CACHE_HOME") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
+    Some(cache.join("bookos/arranque-fondo"))
+}
+
+/// Guarda el fondo para el próximo inicio de sesión, en un hilo aparte.
+///
+/// `reducido` es el fondo a 1/8 que ya prepara el cristal; aquí se suaviza
+/// a 1/16. Solo en la sesión real: anidado, con un `panel.conf` de prueba,
+/// pisaría el de verdad.
+// añadido en la 0.2.4
+pub fn guardar_fondo(reducido: Vec<u8>, tam_reducido: (i32, i32), original: (i32, i32)) {
+    if !crate::publicar::activa() {
+        return;
+    }
+    let Some(ruta) = ruta_fondo() else { return };
+    let lanzado = std::thread::Builder::new()
+        .name("bookos-fondo-arranque".into())
+        .spawn(move || {
+            let (suave, tam) = crate::desenfoque::suavizar_para_pantalla(&reducido, tam_reducido);
+            let datos = serializar_fondo(&suave, tam, original);
+            let temporal = ruta.with_extension("parcial");
+            let escrito = ruta
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&temporal, &datos))
+                .and_then(|()| std::fs::rename(&temporal, &ruta));
+            if let Err(error) = escrito {
+                tracing::debug!(?ruta, "fondo de arranque sin guardar: {error}");
+            }
+        });
+    if let Err(error) = lanzado {
+        tracing::warn!("no se pudo lanzar el guardado del fondo de arranque: {error}");
+    }
+}
+
+fn serializar_fondo(rgba: &[u8], tam: (i32, i32), original: (i32, i32)) -> Vec<u8> {
+    let mut datos = Vec::with_capacity(20 + rgba.len());
+    datos.extend_from_slice(MAGIA_FONDO);
+    for n in [tam.0, tam.1, original.0, original.1] {
+        datos.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    datos.extend_from_slice(rgba);
+    datos
+}
+
+/// Píxeles, su tamaño y el del fondo original, que hace falta para encajarlo.
+type FondoGuardado = (Vec<u8>, (i32, i32), (i32, i32));
+
+fn leer_fondo() -> Option<FondoGuardado> {
+    parsear_fondo(&std::fs::read(ruta_fondo()?).ok()?)
+}
+
+/// `None` si no es un fondo guardado entero: un fichero a medias o de otra
+/// versión se ignora y se enseña el emblema.
+fn parsear_fondo(datos: &[u8]) -> Option<FondoGuardado> {
+    let (cabecera, pixeles) = datos.split_at_checked(20)?;
+    if &cabecera[..4] != MAGIA_FONDO {
+        return None;
+    }
+    let n = |i: usize| {
+        u32::from_le_bytes(
+            cabecera[4 + i * 4..8 + i * 4]
+                .try_into()
+                .expect("cuatro bytes"),
+        ) as i32
+    };
+    let (tam, original) = ((n(0), n(1)), (n(2), n(3)));
+    (tam.0 > 0
+        && tam.1 > 0
+        && original.0 > 0
+        && original.1 > 0
+        && pixeles.len() == (tam.0 * tam.1 * 4) as usize)
+        .then(|| (pixeles.to_vec(), tam, original))
 }
 
 /// Estado visual de la pantalla de carga hasta que el escritorio está listo.
@@ -236,6 +344,7 @@ pub struct PantallaCarga {
     barra_fisico: (i32, i32),
     ultimo_relleno_px: i32,
     fondo_id: Id,
+    imagen: Option<FondoArranque>,
 }
 
 impl PantallaCarga {
@@ -265,7 +374,33 @@ impl PantallaCarga {
             barra_fisico: (barra_w, barra_h),
             ultimo_relleno_px,
             fondo_id: Id::new(),
+            imagen: None,
         })
+    }
+
+    /// Usa el fondo guardado por la sesión anterior, si lo hay, en lugar del
+    /// emblema con la barra.
+    // añadido en la 0.2.4
+    pub fn usar_fondo_guardado(&mut self, encaje: bookos_shell::EncajeFondo) {
+        self.imagen = leer_fondo().map(|(rgba, tam, original)| FondoArranque {
+            buffer: MemoryRenderBuffer::from_slice(
+                &rgba,
+                Fourcc::Abgr8888,
+                tam,
+                1,
+                Transform::Normal,
+                None,
+            ),
+            tam,
+            original,
+            encaje,
+        });
+    }
+
+    /// ¿Termina abriéndose al fondo, con el panel y el dock entrando?
+    // añadido en la 0.2.4
+    pub fn con_fondo(&self) -> bool {
+        self.imagen.is_some()
     }
 
     /// Marca el fin de la inicialización del compositor para completar la barra
@@ -292,6 +427,9 @@ impl PantallaCarga {
     }
 
     fn estado_en(&self, ahora: Instant, reducidos: bool) -> EstadoCarga {
+        if self.imagen.is_some() {
+            return self.estado_con_fondo_en(ahora, reducidos);
+        }
         match self.listo_en {
             None => {
                 let t = bookos_shell::tema::fraccion(
@@ -308,6 +446,7 @@ impl PantallaCarga {
                     progreso,
                     alfa_contenido: 1.0,
                     alfa_fondo: 1.0,
+                    alfa_imagen: 0.0,
                     terminado: false,
                 }
             }
@@ -317,6 +456,7 @@ impl PantallaCarga {
                         progreso: 1.0,
                         alfa_contenido: 0.0,
                         alfa_fondo: 0.0,
+                        alfa_imagen: 0.0,
                         terminado: true,
                     };
                 }
@@ -328,6 +468,7 @@ impl PantallaCarga {
                         progreso,
                         alfa_contenido: 1.0,
                         alfa_fondo: 1.0,
+                        alfa_imagen: 0.0,
                         terminado: false,
                     }
                 } else if transcurrido < DURACION_LLENADO + PAUSA_COMPLETO {
@@ -335,6 +476,7 @@ impl PantallaCarga {
                         progreso: 1.0,
                         alfa_contenido: 1.0,
                         alfa_fondo: 1.0,
+                        alfa_imagen: 0.0,
                         terminado: false,
                     }
                 } else {
@@ -345,6 +487,7 @@ impl PantallaCarga {
                             progreso: 1.0,
                             alfa_contenido: 0.0,
                             alfa_fondo: 0.0,
+                            alfa_imagen: 0.0,
                             terminado: true,
                         }
                     } else {
@@ -353,11 +496,42 @@ impl PantallaCarga {
                             progreso: 1.0,
                             alfa_contenido: alfa,
                             alfa_fondo: alfa,
+                            alfa_imagen: 0.0,
                             terminado: false,
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Negro hasta «listo»; luego el negro se abre al fondo difuminado y este
+    /// se funde, ya enfocado, en el escritorio.
+    fn estado_con_fondo_en(&self, ahora: Instant, reducidos: bool) -> EstadoCarga {
+        let negro = EstadoCarga {
+            progreso: 0.0,
+            alfa_contenido: 0.0,
+            alfa_fondo: 1.0,
+            alfa_imagen: 0.0,
+            terminado: false,
+        };
+        let Some((desde, _)) = self.listo_en else {
+            return negro;
+        };
+        if reducidos {
+            return EstadoCarga {
+                alfa_fondo: 0.0,
+                terminado: true,
+                ..negro
+            };
+        }
+        let t = ahora.saturating_duration_since(desde);
+        let curva = |t, d| bookos_shell::tema::C_ENTRADA.eval(bookos_shell::tema::fraccion(t, d));
+        EstadoCarga {
+            alfa_fondo: 1.0 - curva(t, bookos_shell::tema::D_PAGINA),
+            alfa_imagen: 1.0 - curva(t.saturating_sub(RETRASO_ENFOQUE), DURACION_ENFOQUE),
+            terminado: t >= RETRASO_ENFOQUE + DURACION_ENFOQUE,
+            ..negro
         }
     }
 
@@ -371,8 +545,55 @@ impl PantallaCarga {
         ahora: Instant,
     ) -> Vec<OverlayElement> {
         let estado = self.estado_en(ahora, bookos_shell::tema::efectos_reducidos());
-        if estado.terminado || estado.alfa_fondo <= 0.002 {
+        if estado.terminado || (estado.alfa_fondo <= 0.002 && estado.alfa_imagen <= 0.002) {
             return Vec::new();
+        }
+        if let Some(imagen) = &self.imagen {
+            let origen_fisico: Point<i32, Physical> =
+                origen_logico.to_f64().to_physical_precise_round(escala);
+            let mut salida = Vec::with_capacity(2);
+            if estado.alfa_fondo > 0.002 {
+                salida.push(OverlayElement::Color(SolidColorRenderElement::new(
+                    self.fondo_id.clone(),
+                    Rectangle::new(origen_fisico, tamano_fisico.into()),
+                    0,
+                    [0.0, 0.0, 0.0, estado.alfa_fondo],
+                    Kind::Unspecified,
+                )));
+            }
+            // Las bandas que deje un encaje que no llena la pantalla quedan
+            // en el negro de debajo, como en el escritorio.
+            let encuadre =
+                crate::fondo::Encuadre::calcular(imagen.encaje, imagen.original, tamano_fisico);
+            let (i, p) = (encuadre.imagen, encuadre.pantalla);
+            let (tw, th) = (f64::from(imagen.tam.0), f64::from(imagen.tam.1));
+            let (pw, ph) = (f64::from(tamano_fisico.0), f64::from(tamano_fisico.1));
+            if estado.alfa_imagen > 0.002
+                && let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (
+                        f64::from(origen_fisico.x) + (p.x * pw).round(),
+                        f64::from(origen_fisico.y) + (p.y * ph).round(),
+                    ),
+                    &imagen.buffer,
+                    Some(estado.alfa_imagen),
+                    Some(Rectangle::new(
+                        (i.x * tw, i.y * th).into(),
+                        (i.w * tw, i.h * th).into(),
+                    )),
+                    Some(
+                        (
+                            (p.w * pw / escala).round().max(1.0) as i32,
+                            (p.h * ph / escala).round().max(1.0) as i32,
+                        )
+                            .into(),
+                    ),
+                    Kind::Unspecified,
+                )
+            {
+                salida.push(OverlayElement::Memory(el));
+            }
+            return salida;
         }
         let relleno_px = (f32::from(self.barra_fisico.0 as i16) * estado.progreso)
             .round()
@@ -553,6 +774,201 @@ mod tests {
 
         let t_fin = t_espera + DURACION_LLENADO + PAUSA_COMPLETO + DURACION_SALIDA + Duration::from_millis(5);
         assert!(carga.estado_en(t_fin, false).terminado);
+    }
+
+    fn con_fondo(carga: &mut PantallaCarga) {
+        let rgba = [30u8, 60, 90, 255].repeat(4 * 2);
+        carga.imagen = Some(FondoArranque {
+            buffer: MemoryRenderBuffer::from_slice(
+                &rgba,
+                Fourcc::Abgr8888,
+                (4, 2),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            tam: (4, 2),
+            original: (64, 32),
+            encaje: bookos_shell::EncajeFondo::Rellenar,
+        });
+    }
+
+    // añadido en la 0.2.4
+    #[test]
+    fn con_fondo_espera_en_negro_y_se_abre_al_fondo_y_al_escritorio() {
+        let mut carga = PantallaCarga::nuevo(1.0).expect("pantalla de carga");
+        con_fondo(&mut carga);
+        let t0 = carga.inicio + Duration::from_secs(2);
+        let espera = carga.estado_en(t0, false);
+        assert_eq!(
+            (espera.alfa_fondo, espera.alfa_imagen),
+            (1.0, 0.0),
+            "negro mientras carga"
+        );
+        assert!(!espera.terminado);
+
+        carga.marcar_listo_en(t0);
+        let abierto = carga.estado_en(t0 + bookos_shell::tema::D_PAGINA, false);
+        assert_eq!(abierto.alfa_fondo, 0.0, "el negro ya se abrió");
+        assert!(
+            abierto.alfa_imagen > 0.0 && abierto.alfa_imagen < 1.0,
+            "el fondo se va enfocando"
+        );
+        assert!(!abierto.terminado);
+        let fin = carga.estado_en(t0 + RETRASO_ENFOQUE + DURACION_ENFOQUE, false);
+        assert!(fin.terminado && fin.alfa_imagen == 0.0);
+        assert!(
+            carga.estado_en(t0, true).terminado,
+            "con efectos reducidos, corte"
+        );
+    }
+
+    // añadido en la 0.2.4
+    #[test]
+    fn el_fondo_guardado_se_lee_entero_o_no_se_usa() {
+        let rgba = vec![7u8; 3 * 2 * 4];
+        let datos = serializar_fondo(&rgba, (3, 2), (2880, 1800));
+        assert_eq!(parsear_fondo(&datos), Some((rgba, (3, 2), (2880, 1800))));
+        assert_eq!(parsear_fondo(&datos[..datos.len() - 1]), None, "a medias");
+        let mut otra = datos.clone();
+        otra[3] = b'0';
+        assert_eq!(parsear_fondo(&otra), None, "de otra versión");
+    }
+
+    /// Pinta en GPU, sin pantalla, la apertura al fondo sobre un escritorio
+    /// de pega (el fondo nítido con un panel y un dock lisos) y vuelca un PPM
+    /// cada 40 ms a `BOOKOS_ARRANQUE_MUESTRAS`. El fondo sale de
+    /// `BOOKOS_ARRANQUE_FONDO`. El panel y el dock de verdad, con su entrada,
+    /// los mueve el shell y no salen aquí.
+    // añadido en la 0.2.4
+    #[test]
+    #[ignore = "requiere EGL, BOOKOS_ARRANQUE_FONDO y BOOKOS_ARRANQUE_MUESTRAS"]
+    fn vuelca_la_apertura_al_fondo() -> anyhow::Result<()> {
+        use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
+        use smithay::backend::renderer::element::{Element, RenderElement};
+        use smithay::backend::renderer::gles::GlesTexture;
+        use smithay::backend::renderer::{Bind, ExportMem, Frame, Offscreen, Renderer};
+
+        let ruta =
+            std::path::PathBuf::from(std::env::var_os("BOOKOS_ARRANQUE_FONDO").expect("fondo"));
+        let carpeta = std::path::PathBuf::from(
+            std::env::var_os("BOOKOS_ARRANQUE_MUESTRAS").expect("carpeta"),
+        );
+        let dispositivo = EGLDevice::enumerate()?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no hay dispositivo EGL"))?;
+        // El contexto se crea y utiliza solo en este hilo.
+        let display = unsafe { EGLDisplay::new(dispositivo)? };
+        let mut renderer = unsafe { GlesRenderer::new(EGLContext::new(&display)?)? };
+        let (ancho, alto) = (1440, 900);
+        let (rgba, fw, fh) = crate::fondo::decodificar_estatico(&ruta).expect("fondo legible");
+        let original = (fw as i32, fh as i32);
+        let (reducido, tam_reducido) = crate::desenfoque::reducir_rgba(&rgba, original);
+        let (suave, tam) = crate::desenfoque::suavizar_para_pantalla(&reducido, tam_reducido);
+        let mut carga = PantallaCarga::nuevo(1.0).expect("pantalla de carga");
+        carga.imagen = Some(FondoArranque {
+            buffer: MemoryRenderBuffer::from_slice(
+                &suave,
+                Fourcc::Abgr8888,
+                tam,
+                1,
+                Transform::Normal,
+                None,
+            ),
+            tam,
+            original,
+            encaje: bookos_shell::EncajeFondo::Rellenar,
+        });
+        let nitido = MemoryRenderBuffer::from_slice(
+            &rgba,
+            Fourcc::Abgr8888,
+            original,
+            1,
+            Transform::Normal,
+            None,
+        );
+        let encuadre = crate::fondo::Encuadre::calcular(
+            bookos_shell::EncajeFondo::Rellenar,
+            original,
+            (ancho, alto),
+        );
+        let i = encuadre.imagen;
+        let (ow, oh) = (f64::from(original.0), f64::from(original.1));
+        let escritorio = |renderer: &mut GlesRenderer| -> anyhow::Result<Vec<OverlayElement>> {
+            Ok(vec![
+                OverlayElement::Color(SolidColorRenderElement::new(
+                    Id::new(),
+                    Rectangle::new((560, 830).into(), (320, 56).into()),
+                    0,
+                    [0.12, 0.12, 0.13, 0.85],
+                    Kind::Unspecified,
+                )),
+                OverlayElement::Color(SolidColorRenderElement::new(
+                    Id::new(),
+                    Rectangle::from_size((ancho, 30).into()),
+                    0,
+                    [0.08, 0.08, 0.09, 0.7],
+                    Kind::Unspecified,
+                )),
+                OverlayElement::Memory(MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (0.0, 0.0),
+                    &nitido,
+                    None,
+                    Some(Rectangle::new(
+                        (i.x * ow, i.y * oh).into(),
+                        (i.w * ow, i.h * oh).into(),
+                    )),
+                    Some((ancho, alto).into()),
+                    Kind::Unspecified,
+                )?),
+            ])
+        };
+        let mut destino: GlesTexture =
+            renderer.create_buffer(Fourcc::Abgr8888, (ancho, alto).into())?;
+        let t0 = Instant::now();
+        carga.marcar_listo_en(t0);
+        let total = RETRASO_ENFOQUE + DURACION_ENFOQUE;
+        for k in 0..=(total.as_millis() / 40 + 1) as u32 {
+            let ahora = t0 + Duration::from_millis(u64::from(k) * 40);
+            let mut elementos =
+                carga.elementos(&mut renderer, (0, 0).into(), (ancho, alto), 1.0, ahora);
+            elementos.extend(escritorio(&mut renderer)?);
+            {
+                let mut fb = renderer.bind(&mut destino)?;
+                let mut frame =
+                    renderer.render(&mut fb, (ancho, alto).into(), Transform::Normal)?;
+                let todo = Rectangle::from_size((ancho, alto).into());
+                frame.clear([0.0, 0.0, 0.0, 1.0].into(), &[todo])?;
+                for e in elementos.iter().rev() {
+                    let dst = e.geometry(1.0.into());
+                    e.draw(
+                        &mut frame,
+                        e.src(),
+                        dst,
+                        &[Rectangle::from_size(dst.size)],
+                        &[],
+                    )?;
+                }
+                frame.finish()?.wait()?;
+            }
+            let copia = renderer.copy_texture(
+                &destino,
+                Rectangle::from_size((ancho, alto).into()),
+                Fourcc::Abgr8888,
+            )?;
+            let mut ppm = format!("P6\n{ancho} {alto}\n255\n").into_bytes();
+            ppm.extend(
+                renderer
+                    .map_texture(&copia)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2]]),
+            );
+            std::fs::write(carpeta.join(format!("arranque-{:04}.ppm", k * 40)), ppm)?;
+        }
+        Ok(())
     }
 
     #[test]

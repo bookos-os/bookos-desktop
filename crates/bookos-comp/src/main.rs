@@ -94,7 +94,8 @@ fn main() -> anyhow::Result<()> {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--fullscreen" | "-f" => fullscreen = true,
-            "--kiosko" => modo = Modo::Kiosko { salida: None },
+            "--kiosko" => modo = Modo::Kiosko { salida: None, greeter: false },
+            "--greeter" => modo = Modo::Kiosko { salida: None, greeter: true },
             "--drm-info" => return drminfo::run(),
             "--cursor-info" => return cursor::info(),
             // Igual que --drm-info, pero para el otro lado del escritorio: qué
@@ -106,10 +107,11 @@ fn main() -> anyhow::Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Uso: bookos-comp [--fullscreen] [--kiosko] [programa]\n\n\
+                    "Uso: bookos-comp [--fullscreen] [--kiosko | --greeter] [programa]\n\n\
                        --fullscreen, -f   ocupa toda la pantalla (previsualizar el DE)\n\
                        --kiosko           solo el programa, a pantalla completa: sin escritorio,\n\
                                           atajos ni gestos; termina con él y con su código\n\
+                       --greeter          modo quiosco para la pantalla de acceso con relevo KMS\n\
                        --drm-info         enumera GPU y pantallas y sale (no toca nada)\n\
                        --panel-info       enseña los estados que lee el panel y sale\n\
                        --cursor-info      dice qué fichero resuelve cada cursor y sale\n\
@@ -194,7 +196,9 @@ fn main() -> anyhow::Result<()> {
     // lanzó el kiosko tiene que saber si el asistente falló.
     if let Modo::Kiosko {
         salida: Some(codigo),
+        ..
     } = state.modo
+        && codigo != 0
     {
         std::process::exit(codigo);
     }

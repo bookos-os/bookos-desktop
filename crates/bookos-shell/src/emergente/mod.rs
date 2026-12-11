@@ -29,6 +29,7 @@ mod bluetooth;
 mod brillo;
 mod buds;
 mod buscador;
+mod intencion_buscador;
 mod memoria_buscador;
 mod calendario;
 mod centro;
@@ -709,14 +710,54 @@ impl Emergente {
         matches!(self, Self::Launchpad(_) | Self::Escritorios(_))
     }
 
-    /// El color con que se limpia el buffer antes de dibujar la vista, para
-    /// la emergente que va entera sobre un fondo liso. Ver
-    /// `Shell::paint_con_fondo`.
+    /// El color con que se limpia el buffer antes de dibujar la vista, y el
+    /// radio opcional con el que redondear sus cuatro esquinas después del
+    /// pintado para evitar `fill_path` translúcidos en tiny-skia.
     // 0.1.0
     pub fn fondo(&self) -> Option<iced_core::Color> {
+        self.fondo_y_radio().0
+    }
+
+    pub(crate) fn fondo_y_radio(&self) -> (Option<iced_core::Color>, Option<f32>) {
         match self {
-            Self::Escritorios(e) => Some(e.fondo()),
-            _ => None,
+            Self::Escritorios(e) => (Some(e.fondo()), None),
+            _ if crate::tema::cristal() => match self {
+                Self::Centro(c) if c.es_musica_grande() => {
+                    (Some(c.fondo_cristal_musica()), Some(crate::tema::R_POPOVER))
+                }
+                Self::Centro(_)
+                | Self::Menu(_)
+                | Self::Apariencia(_)
+                | Self::Calendario(_)
+                | Self::Sonido(_)
+                | Self::Brillo(_)
+                | Self::Energia(_)
+                | Self::Notificaciones(_)
+                | Self::Red(_)
+                | Self::Bluetooth(_)
+                | Self::Emojis(_)
+                | Self::Portapapeles(_)
+                | Self::Usuarios(_)
+                | Self::Privacidad(_) => (
+                    Some(crate::tema::material_fondo(crate::tema::card())),
+                    Some(crate::tema::R_POPOVER),
+                ),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        }
+    }
+
+    pub(crate) fn necesita_repintar(&self) -> bool {
+        match self {
+            Self::Centro(c) => c.necesita_repintar(),
+            _ => self.animando(),
+        }
+    }
+
+    pub(crate) fn marcar_pintada(&mut self) {
+        if let Self::Centro(c) = self {
+            c.marcar_pintada();
         }
     }
 
@@ -935,7 +976,7 @@ impl Emergente {
             Self::Launchpad(l) => l.desplazar_con_origen(dx, dy, dedos),
             _ if dx == 0.0 && dy == 0.0 => false,
             Self::Emojis(e) => e.desplazar(dy),
-            Self::Portapapeles(p) => p.desplazar(dy),
+            Self::Portapapeles(p) => p.desplazar_con_origen(dy, dedos),
             Self::Sonido(s) => s.desplazar(dx, dy),
             Self::Brillo(b) => b.desplazar(dx, dy),
             Self::Red(r) => r.desplazar(dy),

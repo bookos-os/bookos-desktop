@@ -173,7 +173,37 @@ pub fn minutos_al_borde(desde: HoraDelDia, hasta: HoraDelDia, ahora: HoraDelDia)
     Some(falta(a).min(falta(b)))
 }
 
+#[cfg(not(test))]
 static ACTUAL: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+static ACTUAL: PorHilo<u8> = {
+    thread_local!(static V: std::cell::Cell<u8> = const { std::cell::Cell::new(0) });
+    PorHilo(&V)
+};
+
+/// En los tests unitarios el estado del tema va por hilo, como
+/// `REDUCIDOS_PRUEBA`: corren en paralelo, cada uno en su hilo, y con el
+/// global compartido un test cambiaba el tema a mitad de otro
+/// (`el_reproductor_grande_en_cristal…` fallaba en cada `cargo test` y pasaba
+/// solo). Con la forma de los atómicos, quien los usa no cambia.
+// añadido en la 0.2.4
+#[cfg(test)]
+struct PorHilo<T: 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>);
+
+#[cfg(test)]
+impl<T: Copy> PorHilo<T> {
+    fn load(&self, _: Ordering) -> T {
+        self.0.with(std::cell::Cell::get)
+    }
+
+    fn store(&self, valor: T, _: Ordering) {
+        self.0.with(|c| c.set(valor));
+    }
+
+    fn swap(&self, valor: T, _: Ordering) -> T {
+        self.0.with(|c| c.replace(valor))
+    }
+}
 
 /// Lo elegido, global del proceso por lo mismo que el tema y el acento: lo
 /// pregunta la tarjeta de Apariencia, que se construye desde una tabla de
@@ -231,8 +261,15 @@ pub fn es_claro() -> bool {
 /// enciende la configuración del usuario y también, solo, la batería baja —una
 /// animación de ventana son 260 ms de GPU y de repintados que en el 15 % de
 /// batería no compensan.
+#[cfg(not(test))]
 static REDUCIDOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
 static ALTO_CONTRASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTO_CONTRASTE: PorHilo<bool> = {
+    thread_local!(static V: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    PorHilo(&V)
+};
 
 /// Devuelve si el valor **cambió**, que es lo que decide si hay que repintar.
 // 0.1.0
@@ -260,7 +297,13 @@ thread_local! {
     static REDUCIDOS_PRUEBA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(not(test))]
 static CRISTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static CRISTAL: PorHilo<bool> = {
+    thread_local!(static V: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    PorHilo(&V)
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComposicionCristal {
@@ -290,7 +333,13 @@ pub fn composicion_cristal() -> ComposicionCristal {
 }
 // El shell también se usa sin compositor (greeter y ejemplos). Solo el backend
 // GLES conoce la disponibilidad; no debe sobrescribir la elección persistida.
+#[cfg(not(test))]
 static CRISTAL_DISPONIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(test)]
+static CRISTAL_DISPONIBLE: PorHilo<bool> = {
+    thread_local!(static V: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+    PorHilo(&V)
+};
 
 pub fn aplicar_disponibilidad_cristal(disponible: bool) -> bool {
     CRISTAL_DISPONIBLE.swap(disponible, Ordering::Relaxed) != disponible
@@ -305,7 +354,13 @@ pub fn aplicar_cristal(cristal: bool) -> bool {
 }
 
 pub const TRANSPARENCIA_CRISTAL_PREDETERMINADA: u8 = 50;
+#[cfg(not(test))]
 static TRANSPARENCIA_CRISTAL: AtomicU8 = AtomicU8::new(TRANSPARENCIA_CRISTAL_PREDETERMINADA);
+#[cfg(test)]
+static TRANSPARENCIA_CRISTAL: PorHilo<u8> = {
+    thread_local!(static V: std::cell::Cell<u8> = const { std::cell::Cell::new(TRANSPARENCIA_CRISTAL_PREDETERMINADA) });
+    PorHilo(&V)
+};
 
 pub fn aplicar_transparencia_cristal(valor: u8) -> bool {
     let valor = valor.min(100);
@@ -327,8 +382,10 @@ pub(crate) fn opacidad_cristal(normal: f32, minima: f32) -> f32 {
     }
 }
 
-/// Cuánto empuja el compositor el fondo desenfocado hacia el color del tema
-/// (negro en oscuro, blanco en claro) antes de poner el velo encima.
+/// Cuánto empuja el compositor el peor fondo desenfocado (blanco en oscuro,
+/// negro en claro) hacia el color del tema antes de poner el velo encima. Los
+/// tonos medios casi no se tocan: el shader (`desenfoque.rs`) aplica una curva
+/// con rodilla en 2·adaptación que solo lleva el extremo hasta aquí.
 ///
 /// Hasta el 50 % se queda en 0,14, el acabado de siempre. Por encima crece
 /// (hasta 0,46 en claro y 0,34 en oscuro): es lo que deja adelgazar el velo al 100 % sin que el texto baje

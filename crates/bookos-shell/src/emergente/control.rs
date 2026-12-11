@@ -252,9 +252,13 @@ pub fn tarjeta<'a>(contenido: PanelElement<'a>, ancho: f32, margen: f32) -> Pane
         // buffer, especialmente al quedar pegada al borde inferior.
         .clip(true)
         .style(|_| container::Style {
-            // En Apariencia, el antiguo degradado y los rellenos interiores
-            // translúcidos llevaban el repintado a 23 ms a escala 2.
-            background: Some(tema::material_fondo(tema::card()).into()),
+            // En modo cristal el buffer se pre-rellena con `paint_con_fondo` y
+            // `redondear_esquinas`, evitando mezclar un `fill_path` translúcido.
+            background: if tema::cristal() {
+                None
+            } else {
+                Some(tema::card().into())
+            },
             border: Border {
                 radius: tema::R_POPOVER.into(),
                 width: 1.0,

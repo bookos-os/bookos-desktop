@@ -1752,6 +1752,7 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
             shell.repintar_barras();
         }
         if seccion == "material" {
+            crate::publicar::publicar(None);
             state.needs_redraw = true;
             return;
         }
@@ -1929,7 +1930,7 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
         crate::backend::programar_bloqueo_inactividad(state);
         crate::backend::programar_suspension_inactividad(state);
     }
-    crate::publicar::publicar(&state.fondo_config);
+    crate::publicar::publicar(Some(&state.fondo_config));
     state.needs_redraw = true;
 }
 
@@ -2659,16 +2660,30 @@ mod pruebas {
     /// Zenith corre como `python3 /usr/bin/bookos-assistant`: el ejecutable es
     /// el intérprete y lo que lo identifica es el script.
     #[test]
+    // modified 0.2.4 -- espera a que el script esté corriendo
     fn con_python_cuenta_el_script() {
         let dir = std::env::temp_dir().join(format!("bookos-comp-prueba-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("carpeta temporal");
         let script = dir.join("bookos-assistant");
-        std::fs::write(&script, "import time\ntime.sleep(30)\n").expect("script");
-        let Ok(mut hijo) = std::process::Command::new("python3").arg(&script).spawn() else {
+        std::fs::write(&script, "import time\nprint(flush=True)\ntime.sleep(30)\n")
+            .expect("script");
+        let Ok(mut hijo) = std::process::Command::new("python3")
+            .arg(&script)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
             // Sin Python en la máquina de compilación no hay nada que probar.
             return;
         };
-        // `spawn` vuelve después del `exec`, así que /proc ya muestra Python.
+        // `spawn` vuelve a mitad del `exec`: `exe` ya es Python pero
+        // `cmdline` puede salir vacío todavía (fallaba 1 de cada 3 `cargo
+        // test`). La línea que escribe el script dice que ya está corriendo.
+        let mut linea = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(hijo.stdout.as_mut().expect("stdout entubado")),
+            &mut linea,
+        )
+        .expect("el script escribe su línea");
         let programa = programa_de_pid(hijo.id());
         let _ = hijo.kill();
         let _ = hijo.wait();

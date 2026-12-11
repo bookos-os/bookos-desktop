@@ -19,6 +19,7 @@
 //! Book5 anuncia 12, así que hay sitio de sobra.
 
 use std::cell::RefCell;
+use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -124,6 +125,36 @@ impl Udev {
     }
 }
 
+fn vt_actual() -> Option<u32> {
+    if let Ok(v) = std::env::var("XDG_VTNR")
+        && let Ok(n) = v.trim().parse::<u32>()
+        && (1..=63).contains(&n)
+    {
+        return Some(n);
+    }
+    let activo = std::fs::read_to_string("/sys/class/tty/tty0/active").ok()?;
+    let n = activo.trim().strip_prefix("tty")?.parse::<u32>().ok()?;
+    (1..=63).contains(&n).then_some(n)
+}
+
+struct GuardiaRelevo(Option<u32>);
+
+impl GuardiaRelevo {
+    fn soltar(&mut self) {
+        if let Some(vt) = self.0.take()
+            && let Err(err) = bookos_relevo::soltar(vt)
+        {
+            tracing::warn!(vt, "no se pudo soltar bookos-relevo: {err}");
+        }
+    }
+}
+
+impl Drop for GuardiaRelevo {
+    fn drop(&mut self) {
+        self.soltar();
+    }
+}
+
 // 0.1.0
 // modified 0.1.1 -- modo kiosko sin shell, banda en GPU, apariencia publicada para el greeter, repintado completo si la GPU no renderiza y suelta los dispositivos desenchufados
 pub fn run(
@@ -165,10 +196,21 @@ pub fn run(
         )
         .map_err(|err| anyhow::anyhow!("no se pudo abrir la GPU: {err}"))?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let drm_fd_relevo = fd.clone();
+
+    let kiosko = state.modo.kiosko();
+    let relevo = if !kiosko {
+        vt_actual().and_then(|vt| bookos_relevo::consultar(vt).map(|e| (vt, e)))
+    } else {
+        None
+    };
+    let mut guardia_relevo = GuardiaRelevo(relevo.as_ref().map(|(vt, _)| *vt));
+    let relevo_activo = relevo.is_some();
 
     // `true` desactiva los conectores que el kernel dejó encendidos: partimos de
-    // un estado conocido en vez de heredar lo que hubiera antes.
-    let (drm, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
+    // un estado conocido en vez de heredar lo que hubiera antes. Con relevo KMS
+    // se mantiene el estado activo del CRTC para no cortar a negro.
+    let (drm, drm_notifier) = DrmDevice::new(fd.clone(), !relevo_activo)?;
     let gbm = GbmDevice::new(fd.clone())?;
 
     // El renderizador va sobre el mismo dispositivo GBM, así que lo que dibuja
@@ -205,8 +247,21 @@ pub fn run(
         render_formats,
     );
 
-    let mut salidas = crear_salidas(&mut manager, &mut renderer, state)?;
-    let guardadas = pantallas::cargar();
+    if let Some((_, ref estado)) = relevo
+        && let Some((cx, cy)) = estado.cursor
+    {
+        state.pointer_location = (cx, cy).into();
+    }
+    if relevo_activo {
+        state.fondo = crate::fondo::Fondo::cargar(&state.fondo_config);
+    }
+
+    let mut salidas = crear_salidas(&mut manager, &mut renderer, state, relevo_activo)?;
+    let guardadas = if state.modo.es_greeter() {
+        state.pantallas_greeter.clone()
+    } else {
+        pantallas::cargar()
+    };
     let principal = guardadas
         .iter()
         .find(|p| p.activa && p.principal)
@@ -225,9 +280,10 @@ pub fn run(
         .map(|m| m.size)
         .unwrap_or_default();
     // Nada más abrir KMS, muestra la pantalla de carga de BookOS mientras se
-    // inicializa el shell, los shaders y el fondo del escritorio.
-    let kiosko = state.modo.kiosko();
-    if !kiosko && let Some(mut carga) = crate::arranque::PantallaCarga::nuevo(escala) {
+    // inicializa el shell, los shaders y el fondo del escritorio. Con relevo KMS
+    // el primer commit ya pintó el fondo sin pasar por negro.
+    if !kiosko && !relevo_activo && let Some(mut carga) = crate::arranque::PantallaCarga::nuevo(escala) {
+        carga.usar_fondo_guardado(state.fondo_config.encaje);
         let ahora = std::time::Instant::now();
         for salida in &mut salidas {
             let tam = salida
@@ -311,9 +367,11 @@ pub fn run(
     // pantalla entera, y `publicar` como root dejaría una carpeta de «root» en
     // /var/lib/bookos/apariencia que el greeter no tiene por qué ver.
     if !kiosko {
-        state.fondo = crate::fondo::Fondo::cargar(&state.fondo_config);
+        if state.fondo.is_none() {
+            state.fondo = crate::fondo::Fondo::cargar(&state.fondo_config);
+        }
         crate::publicar::activar();
-        crate::publicar::publicar(&state.fondo_config);
+        crate::publicar::publicar(Some(&state.fondo_config));
         crate::backend::actualizar_acento_del_fondo(state);
         crate::backend::programar_fondo_animado(state);
     }
@@ -321,15 +379,33 @@ pub fn run(
     // mipmaps. En fondos animados se sustituye al avanzar el fotograma.
     if let (Some(fondo), Some(cristal)) = (state.fondo.as_ref(), state.cristal.as_ref()) {
         let (rgba, tam) = fondo.rgba();
-        cristal.borrow_mut().preparar(&mut renderer, rgba, tam);
+        // Lo mismo que `preparar`, pero quedándose con la reducción para el
+        // fondo del próximo inicio de sesión.
+        let (reducido, tam_reducido) = crate::desenfoque::reducir_rgba(rgba, tam);
+        cristal
+            .borrow_mut()
+            .subir_reducido(&mut renderer, &reducido, tam_reducido, tam);
+        crate::arranque::guardar_fondo(reducido, tam_reducido, tam);
     }
     if let Some(carga) = state.pantalla_carga.as_mut() {
         carga.marcar_listo();
+        if carga.con_fondo()
+            && let Some(shell) = state.shell.as_mut()
+        {
+            shell.entrar_barras(std::time::Instant::now() + crate::arranque::RETRASO_BARRAS);
+        }
     }
     for salida in &salidas {
         state
             .space
             .map_output(&salida.output, salida.output.current_location());
+    }
+    if let Some((vt, _)) = relevo {
+        guardia_relevo.soltar();
+        tracing::info!(vt, "relevo KMS completado");
+        if let Some(shell) = state.shell.as_mut() {
+            shell.entrar_barras(std::time::Instant::now());
+        }
     }
 
     let udev = Rc::new(RefCell::new(Udev {
@@ -720,6 +796,33 @@ pub fn run(
         }
         state.post_dispatch();
     })?;
+
+    if matches!(
+        state.modo,
+        crate::state::Modo::Kiosko {
+            salida: Some(0),
+            greeter: true
+        }
+    ) && let Some(ruta_listo) = state.greeter_listo_ruta.take()
+    {
+        let listo = ruta_listo.is_file();
+        let _ = std::fs::remove_file(&ruta_listo);
+        let hubo_frame = udev.borrow().salidas.iter().any(|s| s.ultimo_envio.is_some());
+        if listo && hubo_frame && let Some(vt) = vt_actual() {
+            let cursor = (state.pointer_location.x, state.pointer_location.y);
+            match bookos_relevo::retener(drm_fd_relevo.as_fd(), vt, Some(cursor)) {
+                Ok(()) => {
+                    tracing::info!(vt, "relevo KMS entregado a bookos-relevo");
+                    // Evita que Drop de AtomicDrmDevice/AtomicDrmSurface/GbmFramebuffer
+                    // destruya el framebuffer activo antes de que bookos-session tome KMS.
+                    std::mem::forget(udev.clone());
+                }
+                Err(err) => {
+                    tracing::warn!(vt, "no se pudo entregar el relevo KMS: {err}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -746,9 +849,14 @@ fn crear_salidas(
     manager: &mut Manager,
     renderer: &mut GlesRenderer,
     state: &mut BookosComp,
+    relevo_activo: bool,
 ) -> anyhow::Result<Vec<SalidaKms>> {
     let recursos = manager.device().resource_handles()?;
-    let guardadas = pantallas::cargar();
+    let guardadas = if state.modo.es_greeter() {
+        state.pantallas_greeter.clone()
+    } else {
+        pantallas::cargar()
+    };
     let activos = recursos
         .connectors()
         .iter()
@@ -777,6 +885,8 @@ fn crear_salidas(
     })?;
     let mut salidas = Vec::new();
     let mut siguiente_x = 0;
+    let mut elementos_iniciales =
+        DrmOutputRenderElements::<GlesRenderer, OverlayElement>::default();
 
     for handle in recursos.connectors() {
         let Ok(conector) = manager.device().get_connector(*handle, true) else {
@@ -860,6 +970,22 @@ fn crear_salidas(
             Some(posicion),
         );
         output.set_preferred(output_mode);
+        let (lw, lh) = pantallas::tamano_logico(
+            w as u32,
+            h as u32,
+            escala,
+            pantallas::nombre_transformacion(transformacion),
+        );
+        if relevo_activo
+            && let Some(fondo) = state.fondo.as_ref()
+            && let Some(el) = fondo.elemento_en(renderer, (0, 0), (lw, lh), escala)
+        {
+            elementos_iniciales.add_output(
+                &crtc,
+                smithay::backend::renderer::Color32F::BLACK,
+                [OverlayElement::Memory(el)],
+            );
+        }
         let surface = match manager.initialize_output(
             crtc,
             modo,
@@ -867,7 +993,7 @@ fn crear_salidas(
             &output,
             None,
             renderer,
-            &DrmOutputRenderElements::<GlesRenderer, OverlayElement>::default(),
+            &elementos_iniciales,
         ) {
             Ok(surface) => surface,
             Err(err) => {
@@ -881,12 +1007,6 @@ fn crear_salidas(
         {
             tracing::warn!(pantalla = %nombre, "no se pudo activar VRR: {err}");
         }
-        let (lw, _) = pantallas::tamano_logico(
-            w as u32,
-            h as u32,
-            escala,
-            pantallas::nombre_transformacion(transformacion),
-        );
         siguiente_x = posicion.x + lw;
         tracing::info!(pantalla = %nombre, %id, crtc = ?crtc,
             modo = %format!("{}x{}@{}", w, h, modo.vrefresh()),
@@ -1597,7 +1717,7 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
     // entrada animada del bloqueo lo encendía justo después de apagarlo, y se
     // veía el candado hasta que el equipo se suspendía. `needs_redraw` se
     // conserva para que lo primero al encender sea el estado de entonces.
-    if !u.activa || !state.dpms_encendido {
+    if !u.activa || !state.dpms_encendido || state.congelar_relevo {
         return;
     }
     let animando_antes = state.hay_animacion();
@@ -1857,6 +1977,7 @@ fn dibujar_salida(
         [0.0, 0.0, 0.0, 1.0],
         FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
     );
+    let t_render_frame = cronometro.elapsed();
 
     let resultado = match resultado {
         Ok(r) => r,
@@ -1988,9 +2109,23 @@ fn dibujar_salida(
     // El coste se apunta con el encolado dentro: `queue_frame` es donde se
     // paga el atómico de KMS, y dejarlo fuera escondería justo la parte que se
     // come el plazo cuando el driver va apretado.
-    state
-        .metricas
-        .dibujado(&nombre, t_escena, cronometro.elapsed());
+    let t_render = cronometro.elapsed();
+    // añadido en la 0.2.4 -- dos tercios de los fotogramas fuera de plazo del
+    // 09/12 los dominaba esta parte, con picos de 50 a 175 ms, y la media de
+    // la tanda no dice si es la GPU (`render_frame`) o el atómico de KMS
+    // (`queue_frame`). Solo por encima de 30 ms, que son pocos y no ensucian
+    // el registro.
+    if t_render > Duration::from_millis(30) {
+        tracing::info!(
+            pantalla = %nombre,
+            escena_ms = t_escena.as_secs_f32() * 1000.0,
+            render_frame_ms = t_render_frame.as_secs_f32() * 1000.0,
+            encolar_ms = (t_render - t_render_frame).as_secs_f32() * 1000.0,
+            elementos = elementos.len(),
+            "fotograma lento"
+        );
+    }
+    state.metricas.dibujado(&nombre, t_escena, t_render);
     // Los frame callbacks salen después de encolar: es la señal de "puedes
     // dibujar el siguiente".
     enviar_frames(state, &salida.output, periodo);

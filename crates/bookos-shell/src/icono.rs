@@ -278,6 +278,14 @@ const PROPIOS: &[(&str, &[u8])] = &[
     ("guardar", include_bytes!("../assets/iconos/guardar.svg")),
     ("cursor", include_bytes!("../assets/iconos/cursor.svg")),
     ("reloj", include_bytes!("../assets/iconos/reloj.svg")),
+    (
+        "emoji-clock",
+        include_bytes!("../assets/iconos/emoji-clock.svg"),
+    ),
+    (
+        "vista-anadir",
+        include_bytes!("../assets/iconos/vista-anadir.svg"),
+    ),
     // La raya que se pone encima de un icono para decir «apagado». Va aparte y
     // no dibujada dentro de cada uno porque el OSD la tiñe de rojo mientras el
     // icono va del color del texto, y un SVG solo admite un tinte.
@@ -793,11 +801,9 @@ const SOLIDOS: &[(&str, &str, &[u8])] = &[
 ///
 /// `escritorio-N` no está en la tabla: se dibuja al vuelo con el número dentro,
 /// que es lo único que lo distingue del anterior. Ver [`escritorio`].
-/// Va por la misma [`CACHE`] que [`cargar`], y no es una optimización de
-/// adorno: `Handle::from_memory` **estrena identificador en cada llamada**, así
-/// que iced no puede reutilizar nada y resvg vuelve a rasterizar el dibujo en
-/// cada fotograma. Medido en la isla de actividades, con sus ocho pictogramas:
-/// un frame del reproductor pasa de 9 ms a 2, y con la cola abierta de 19 a 5.
+/// Conservar el handle evita volver a construirlo y calcular el hash de sus
+/// bytes para cada fotograma. Tiny-skia reutiliza el raster por identificador,
+/// tamaño físico y tinte.
 // 0.1.0
 pub fn propio(nombre: &str) -> Option<Icono> {
     con_cache(nombre, || propio_sin_cache(nombre))
@@ -875,6 +881,7 @@ pub fn insignia_con(nombre: &str, color: &str) -> Option<Icono> {
 }
 
 // modificado en la 0.2.0 -- aparte de `insignia_con` para poder probar que el SVG se lee.
+// modified 0.2.4 -- un comentario inicial o un salto de línea desplazaba el glifo de Lucide
 fn svg_insignia(nombre: &str, color: &str) -> Option<String> {
     let bytes = SOLIDOS
         .iter()
@@ -884,7 +891,8 @@ fn svg_insignia(nombre: &str, color: &str) -> Option<String> {
     let glifo = std::str::from_utf8(bytes)
         .ok()?
         .replace("currentColor", "#ffffff");
-    let glifo = glifo.trim_start_matches(|c| c != '<');
+    let inicio = glifo.find("<svg")? + "<svg".len();
+    let glifo = &glifo[inicio..];
     // El glifo entra como `<svg>` anidado con su propio viewBox: así no hay que
     // reescalar sus trazados. Ocupa el 56 %, la proporción de los iconos de
     // `Apps-Icons`. Su `width`/`height` se quitan antes de poner los nuestros:
@@ -893,21 +901,22 @@ fn svg_insignia(nombre: &str, color: &str) -> Option<String> {
     // enseñaba sin icono—.
     let fin = glifo.find('>')?;
     let mut raiz = glifo[..fin].to_string();
-    for atributo in [" width=\"", " height=\""] {
-        if let Some(i) = raiz.find(atributo) {
+    for atributo in ["width=\"", "height=\""] {
+        if let Some((i, _)) = raiz
+            .match_indices(atributo)
+            .find(|&(i, _)| i > 0 && raiz.as_bytes()[i - 1].is_ascii_whitespace())
+        {
             let valor = i + atributo.len();
             let cierre = valor + raiz[valor..].find('"')? + 1;
             raiz.replace_range(i..cierre, "");
         }
     }
-    let glifo = format!("{raiz}{}", &glifo[fin..])
-        .replacen(
-            "<svg ",
-            r#"<svg x="112" y="112" width="288" height="288" "#,
-            1,
-        )
-        // El trazo sube de 1,5 a 2, el peso que pide el HIG.
-        .replace(r#"stroke-width="1.5""#, r#"stroke-width="2""#);
+    let glifo = format!(
+        r#"<svg x="112" y="112" width="288" height="288"{raiz}{}"#,
+        &glifo[fin..]
+    )
+    // El trazo sube de 1,5 a 2, el peso que pide el HIG.
+    .replace(r#"stroke-width="1.5""#, r#"stroke-width="2""#);
     Some(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="120" fill="{color}"/>{glifo}</svg>"#
     ))
@@ -928,8 +937,8 @@ fn propio_sin_cache(nombre: &str) -> Option<Icono> {
 }
 
 /// Caché aparte para los pictogramas propios incrustados (`PROPIOS`, `SOLIDOS`,
-/// `insignia`): no dependen del tema de iconos del sistema y conservar su
-/// `Handle` evita que `recargar_tema` obligue a resvg a re-rasterizarlos.
+/// `insignia`): no dependen del tema de iconos del sistema. Conservar su handle
+/// al recargar el tema evita repetir búsquedas y reconstruir las insignias.
 // added 0.2.3
 static CACHE_PROPIOS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, Option<Icono>>>,
@@ -1283,12 +1292,17 @@ const CATEGORIAS: &[&str] = &[
 /// Firefox y de bookos-settings, así que el dock los dibujaba con la inicial.
 /// Enumerar lo que hay en disco no puede quedarse corto.
 // 0.1.0
+// modified 0.2.4 -- el orden compara los píxeles que ofrece la variante de alta densidad
 fn tamano_de(nombre: &str) -> Option<u32> {
     if nombre == "scalable" || nombre == "symbolic" {
         return Some(u32::MAX);
     }
-    // `32x32`, `32`, `32x32@2` — basta el primer número.
-    nombre.split(['x', '@']).next()?.parse().ok()
+    let (tamano, escala) = match nombre.split_once('@') {
+        Some((tamano, escala)) => (tamano, escala.parse().ok()?),
+        None => (nombre, 1),
+    };
+    let lado: u32 = tamano.split('x').next()?.parse().ok()?;
+    lado.checked_mul(escala)
 }
 
 /// Los directorios donde de verdad hay iconos, en orden de preferencia.
@@ -1508,6 +1522,38 @@ fn load_icon(path: &Path) -> Option<Icono> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    // añadido en la 0.2.4
+    fn el_directorio_de_iconos_cuenta_los_pixeles_de_la_variante_doble() {
+        assert_eq!(super::tamano_de("32x32@2"), Some(64));
+        assert_eq!(super::tamano_de("48x48"), Some(48));
+        assert_eq!(super::tamano_de("scalable"), Some(u32::MAX));
+    }
+
+    #[test]
+    // añadido en la 0.2.4
+    fn las_insignias_del_buscador_dibujan_el_glifo_en_el_centro() {
+        let opciones = resvg::usvg::Options::default();
+        for nombre in ["emoji-clock", "vista-anadir"] {
+            let svg = svg_insignia(nombre, "#ff9500").expect("la insignia está en el catálogo");
+            let arbol = resvg::usvg::Tree::from_str(&svg, &opciones).expect("insignia válida");
+            let mut imagen = resvg::tiny_skia::Pixmap::new(512, 512)
+                .expect("dimensiones positivas de la insignia");
+            resvg::render(
+                &arbol,
+                resvg::tiny_skia::Transform::identity(),
+                &mut imagen.as_mut(),
+            );
+            let (filas, _) = imagen.pixels().as_chunks::<512>();
+            assert!(
+                filas[112..400]
+                    .iter()
+                    .any(|fila| fila[112..400].iter().any(|p| p.blue() == 255)),
+                "la insignia {nombre} debe mostrar su glifo blanco sobre el fondo naranja"
+            );
+        }
+    }
+
     /// Todas las insignias tienen que ser SVG legible: uno roto no avisa, sale
     /// el hueco vacío.
     #[test]

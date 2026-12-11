@@ -2,9 +2,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use bookos_shell::tema::{Acento, Tema};
-use bookos_shell::{Config, ConfigBloqueo, Efectos};
+use bookos_shell::{Config, ConfigBloqueo, Efectos, EncajeFondo, Superficies};
 use iced::Color;
 use iced::widget::image::Handle;
+use image::GenericImageView;
 
 const MAX_CONF: u64 = 64 * 1024;
 const MAX_IMAGEN: u64 = 32 * 1024 * 1024;
@@ -52,7 +53,11 @@ pub struct Apariencia {
     pub bloqueo: ConfigBloqueo,
     pub escala: Option<f64>,
     pub efectos_reducidos: bool,
+    pub superficies: Superficies,
+    pub cristal_transparencia: u8,
+    pub alto_contraste: bool,
     pub fondo: Option<PathBuf>,
+    pub fondo_encaje: EncajeFondo,
     pub teclado: Option<String>,
 }
 
@@ -104,7 +109,11 @@ impl Persona {
                 bloqueo: config.bloqueo,
                 escala: config.escala,
                 efectos_reducidos: config.efectos == Efectos::Reducidos,
+                superficies: config.superficies,
+                cristal_transparencia: config.cristal_transparencia,
+                alto_contraste: config.alto_contraste,
                 fondo,
+                fondo_encaje: config.fondo_encaje,
                 teclado: config
                     .teclado
                     .map(|t| t.trim().to_lowercase())
@@ -194,11 +203,21 @@ pub struct Fondo {
     pub losas: Vec<Vec<(Handle, f32, f32)>>,
 }
 
-type ClaveCache = (PathBuf, u32, u32, u32, bool);
+type ClaveCache = (PathBuf, u32, u32, u32, bool, u8);
 /// El último fondo cargado, para no volver a decodificarlo si se pide igual.
 /// Uno solo: con seis, cada fondo que ya no se ve seguía ocupando sus 20,7 MB
 /// (2880×1800×4), incluida la carga provisional a 1280×800 del arranque.
 static CACHE_FONDOS: std::sync::Mutex<Option<(ClaveCache, Fondo)>> = std::sync::Mutex::new(None);
+
+fn encaje_codigo(encaje: EncajeFondo) -> u8 {
+    match encaje {
+        EncajeFondo::Rellenar => 0,
+        EncajeFondo::Ajustar => 1,
+        EncajeFondo::Ancho => 2,
+        EncajeFondo::Centrar => 3,
+        EncajeFondo::Estirar => 4,
+    }
+}
 
 // 0.1.1
 // modificado en la 0.2.0 -- sin copias intermedias del fondo y caché de uno
@@ -207,6 +226,7 @@ pub fn cargar_fondo(
     (ancho, alto): (u32, u32),
     densidad: f32,
     automatico: bool,
+    encaje: EncajeFondo,
 ) -> Option<Fondo> {
     let clave = (
         ruta.to_path_buf(),
@@ -214,6 +234,7 @@ pub fn cargar_fondo(
         alto,
         (densidad * 100.0).round() as u32,
         automatico,
+        encaje_codigo(encaje),
     );
     if let Ok(guard) = CACHE_FONDOS.lock()
         && let Some((k, fondo)) = guard.as_ref()
@@ -234,27 +255,80 @@ pub fn cargar_fondo(
         bookos_shell::tema::actualizar_acento_del_fondo(imagen.as_raw());
     }
     let (w, h) = imagen.dimensions();
-    let escala = (ancho as f32 / w as f32).max(alto as f32 / h as f32);
-    let (rw, rh) = (
-        ((ancho as f32 / escala) as u32).clamp(1, w),
-        ((alto as f32 / escala) as u32).clamp(1, h),
-    );
-    // Sin copia si ya viene al tamaño de la pantalla; si no, el original se
-    // suelta en cuanto existe la versión escalada. Antes vivían a la vez el
-    // original, la escalada y las losas: tres fondos enteros de memoria.
-    let entero = if (w, h) == (ancho, alto) {
-        imagen
-    } else {
-        let recorte = image::imageops::crop_imm(&imagen, (w - rw) / 2, (h - rh) / 2, rw, rh);
-        if (rw, rh) == (ancho, alto) {
-            recorte.to_image()
-        } else {
-            image::imageops::resize(
-                &*recorte,
-                ancho,
-                alto,
-                image::imageops::FilterType::Triangle,
-            )
+    let entero = match encaje {
+        EncajeFondo::Rellenar => {
+            let escala = (ancho as f32 / w as f32).max(alto as f32 / h as f32);
+            let (rw, rh) = (
+                ((ancho as f32 / escala) as u32).clamp(1, w),
+                ((alto as f32 / escala) as u32).clamp(1, h),
+            );
+            // Sin copia si ya viene al tamaño de la pantalla; si no, el original se
+            // suelta en cuanto existe la versión escalada. Antes vivían a la vez el
+            // original, la escalada y las losas: tres fondos enteros de memoria.
+            if (w, h) == (ancho, alto) {
+                imagen
+            } else {
+                let recorte =
+                    image::imageops::crop_imm(&imagen, (w - rw) / 2, (h - rh) / 2, rw, rh);
+                if (rw, rh) == (ancho, alto) {
+                    recorte.to_image()
+                } else {
+                    image::imageops::resize(
+                        &*recorte,
+                        ancho,
+                        alto,
+                        image::imageops::FilterType::Triangle,
+                    )
+                }
+            }
+        }
+        EncajeFondo::Estirar => {
+            if (w, h) == (ancho, alto) {
+                imagen
+            } else {
+                image::imageops::resize(
+                    &imagen,
+                    ancho,
+                    alto,
+                    image::imageops::FilterType::Triangle,
+                )
+            }
+        }
+        EncajeFondo::Ajustar | EncajeFondo::Ancho | EncajeFondo::Centrar => {
+            let escala = match encaje {
+                EncajeFondo::Ajustar => (ancho as f64 / w as f64).min(alto as f64 / h as f64),
+                EncajeFondo::Ancho => ancho as f64 / w as f64,
+                EncajeFondo::Centrar => 1.0,
+                _ => unreachable!(),
+            };
+            let eje = |img: f64, pant: f64| {
+                let escalada = img * escala;
+                let visible = escalada.min(pant);
+                let (de_img, de_pant) = (visible / escalada, visible / pant);
+                (
+                    ((1.0 - de_img) / 2.0 * img).round() as u32,
+                    (de_img * img).round().max(1.0) as u32,
+                    ((1.0 - de_pant) / 2.0 * pant).round() as i64,
+                    (de_pant * pant).round().max(1.0) as u32,
+                )
+            };
+            let (ix, iw, px, pw) = eje(f64::from(w), f64::from(ancho));
+            let (iy, ih, py, ph) = eje(f64::from(h), f64::from(alto));
+            let recorte =
+                image::imageops::crop_imm(&imagen, ix.min(w.saturating_sub(1)), iy.min(h.saturating_sub(1)), iw.min(w), ih.min(h));
+            let trozo = if (recorte.width(), recorte.height()) == (pw, ph) {
+                recorte.to_image()
+            } else {
+                image::imageops::resize(
+                    &*recorte,
+                    pw,
+                    ph,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            let mut lienzo = image::RgbaImage::from_pixel(ancho, alto, image::Rgba([0, 0, 0, 255]));
+            image::imageops::replace(&mut lienzo, &trozo, px, py);
+            lienzo
         }
     };
     let lado = ((LOSA as f32 * densidad).round() as u32).max(1);

@@ -149,4 +149,4 @@ systemctl enable bookos-termico.service || true
 systemctl restart bookos-termico.service || true
 
 echo "Instalado. En la pantalla de login ya sale 'BookOS' en la lista de sesiones."
-echo "El registro de cada arranque queda en \$XDG_RUNTIME_DIR/bookos-session.log"
+echo "El registro de cada arranque queda en ~/.local/state/bookos/sesion.log (enlazado desde \$XDG_RUNTIME_DIR/bookos-session.log); el de la sesión anterior, en sesion-anterior.log"

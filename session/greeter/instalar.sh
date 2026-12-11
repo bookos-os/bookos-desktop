@@ -15,12 +15,14 @@ if [ -z "$destino" ]; then
         echo "Hace falta root: sudo bash session/greeter/instalar.sh" >&2
         exit 1
     fi
-    for programa in greetd cage; do
-        if ! command -v "$programa" >/dev/null 2>&1; then
-            echo "Falta $programa; instala greetd y cage antes de continuar." >&2
-            exit 1
-        fi
-    done
+    if ! command -v greetd >/dev/null 2>&1; then
+        echo "Falta greetd; instala greetd antes de continuar." >&2
+        exit 1
+    fi
+    if ! command -v cage >/dev/null 2>&1 && [ ! -x /usr/local/bin/bookos-comp ] && [ ! -x /usr/libexec/bookos-comp ]; then
+        echo "Falta bookos-comp o cage; instala BookOS o cage antes de continuar." >&2
+        exit 1
+    fi
     if { [ ! -f /etc/pam.d/greetd ] && [ ! -f /usr/lib/pam.d/greetd ]; } || [ ! -x /usr/local/bin/bookos-session ]; then
         echo "Hace falta la política PAM de greetd y BookOS instalado con session/instalar.sh." >&2
         exit 1
@@ -33,6 +35,12 @@ if [ -z "$destino" ]; then
 fi
 
 install -Dm755 "$binario" "$destino/usr/local/libexec/bookos-greeter"
+relevo_bin="${BOOKOS_RELEVO_BIN:-$aqui/../../target/release/bookos-relevo}"
+if [ ! -x "$relevo_bin" ]; then
+    echo "Compila primero: cargo build --release -p bookos-relevo" >&2
+    exit 1
+fi
+install -Dm755 "$relevo_bin" "$destino/usr/local/libexec/bookos-relevo"
 # Contraseña o huella a la vez: ver README.md.
 modulo="${BOOKOS_PAM_HUELLA:-$aqui/../../target/release/libpam_bookos_huella.so}"
 if [ ! -f "$modulo" ]; then
@@ -75,6 +83,8 @@ install -Dm644 "$aqui/50-bookos-greeter.rules" "$destino/etc/polkit-1/rules.d/50
 install -Dm755 "$aqui/bookos-cambiar-usuario" "$destino/usr/local/bin/bookos-cambiar-usuario"
 install -Dm644 "$aqui/51-bookos-cambiar-usuario.rules" "$destino/etc/polkit-1/rules.d/51-bookos-cambiar-usuario.rules"
 install -d "$destino/etc/systemd/system"
+install -Dm644 "$aqui/bookos-relevo.socket" "$destino/etc/systemd/system/bookos-relevo.socket"
+install -Dm644 "$aqui/bookos-relevo.service" "$destino/etc/systemd/system/bookos-relevo.service"
 sed "s|@GREETD@|$greetd_bin|" "$aqui/bookos-greetd@.service" > "$destino/etc/systemd/system/bookos-greetd@.service.nuevo"
 mv "$destino/etc/systemd/system/bookos-greetd@.service.nuevo" "$destino/etc/systemd/system/bookos-greetd@.service"
 chmod 644 "$destino/etc/systemd/system/bookos-greetd@.service"
@@ -87,6 +97,7 @@ printf '[Service]\nTTYPath=/dev/tty1\nTTYReset=yes\nTTYVHangup=yes\nTTYVTDisallo
 chmod 644 "$destino/etc/systemd/system/greetd.service.d/bookos.conf"
 if [ -z "$destino" ]; then
     systemctl daemon-reload
+    systemctl enable --now bookos-relevo.socket
 fi
 echo "Greeter instalado. No se ha activado greetd ni detenido el gestor actual."
 echo "Consulta session/greeter/README.md para activarlo y volver al gestor anterior."

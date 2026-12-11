@@ -8,6 +8,19 @@ and Bluetooth so system operations don't delay desktop rendering.
 You can run BookOS inside an existing Linux desktop or install it as the **BookUI**
 session. The feature log tracks changes by version. [Feature log](FUNCIONES.md)
 
+![BookOS desktop with the panel, the activity island, and the dock over the default wallpaper](docs/capturas/escritorio.webp)
+
+| | |
+| --- | --- |
+| ![Launchpad with the app grid and search field](docs/capturas/launchpad.webp) | ![Activity island expanded into the player card](docs/capturas/isla.webp) |
+| **Launchpad.** Press Meta or pinch with five fingers. Apps can be grouped into folders and spread over pages. | **Activity island.** Live tasks sit in the panel; click to expand them. Playback, timers, recording, and Zenith publish here. |
+| ![Window overview with live cards for Calendar, Notes, Clock, and Calculator](docs/capturas/ventanas.webp) | ![Desktop overview with workspace thumbnails and the windows of the current workspace](docs/capturas/escritorios.webp) |
+| **Window overview.** Swipe up with three fingers. Cards follow your fingers until you let go. | **Desktop overview.** Swipe up with four fingers or press Meta+W to create, rename, and switch workspaces. |
+| ![Control Center with Wi-Fi, Bluetooth, focus, brightness, and sound controls](docs/capturas/centro.webp) | ![Search with app results for “calc”](docs/capturas/buscador.webp) |
+| **Control Center.** Meta+X or the panel button: Wi-Fi, Bluetooth, Do Not Disturb, night light, brightness, sound, and the current media. | **Search.** Meta+Space finds apps, settings, actions, and files. |
+
+Screenshots taken in nested mode at scale 2 with the default dark theme, using BookOS Calendar, Notes, Clock, and Calculator.
+
 ## Get the code
 
 ```bash
@@ -119,7 +132,11 @@ log is at `$XDG_RUNTIME_DIR/bookos-session.log`.
 
 Hold **Meta** for one second to see the shortcut and gesture sheet. On a touchpad,
 swipe up with three fingers to show windows, swipe sideways with four to switch
-workspaces, or pinch with five to open the Launchpad on supported hardware; on a
+workspaces, swipe up with four to open the desktop overview (or bring back windows
+you cleared), swipe down with four to clear the desktop, or pinch with five to open
+the Launchpad on supported hardware. Starting a four-finger swipe closes the window
+overview first, and any three- or four-finger swipe collapses the activity island;
+on a
 touchscreen, swipe from the top or bottom edge to reveal bars or Recent Apps, and
 swipe sideways with three fingers to switch workspaces.
 [Keyboard shortcuts](FUNCIONES.md#atajos-de-teclado) ·

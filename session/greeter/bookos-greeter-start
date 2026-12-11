@@ -29,6 +29,18 @@ fi
 export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-es}"
 export LANG="${LANG:-es_ES.UTF-8}"
 
+if [ -z "${XCURSOR_THEME:-}" ]; then
+    for tema in BookOS-Dark breeze_cursors Breeze_Light Adwaita; do
+        for base in "$HOME/.local/share/icons" /usr/share/icons; do
+            if [ -d "$base/$tema/cursors" ]; then
+                export XCURSOR_THEME="$tema"
+                break 2
+            fi
+        done
+    done
+fi
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+
 # El touchpad, como en la sesión. Lo publicado es de la primera cuenta de
 # persona, la misma de la que el greeter saca la escala; sin nada publicado,
 # los valores de serie de `Entrada` y escala 1. La raíz admite escritura de
@@ -95,13 +107,25 @@ else
 fi
 cage_pid=""
 trap '[ -n "$cage_pid" ] && kill "$cage_pid" 2>/dev/null || true' TERM INT HUP
-"$cage" -s -- /usr/local/libexec/bookos-greeter \
-    --session /usr/local/bin/bookos-session 3>&- &
+comp=""
+for candidato in /usr/local/bin/bookos-comp /usr/libexec/bookos-comp; do
+    [ -x "$candidato" ] && { comp="$candidato"; break; }
+done
+usando_comp=0
+if [ -n "$comp" ] && [ "${BOOKOS_GREETER_USAR_CAGE:-0}" != "1" ]; then
+    usando_comp=1
+    "$comp" --greeter "/usr/local/libexec/bookos-greeter --session /usr/local/bin/bookos-session" 3>&- &
+else
+    "$cage" -s -- /usr/local/libexec/bookos-greeter \
+        --session /usr/local/bin/bookos-session 3>&- &
+fi
 cage_pid=$!
 set +e
 wait "$cage_pid"
 estado=$?
 set -e
-limpiar_tty
+if [ "$usando_comp" = 0 ] || [ "$estado" -ne 0 ] || [ ! -S /run/bookos-relevo/socket ]; then
+    limpiar_tty
+fi
 exec 3>&-
 exit "$estado"

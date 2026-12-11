@@ -17,13 +17,17 @@ fn pintar(shell: &mut bookos_shell::Shell) -> (Vec<u8>, u32, u32) {
 #[test]
 fn el_ojo_destapa_el_numero_de_serie_y_lo_vuelve_a_tapar() {
     let mut shell = comun::shell(1.0);
+    // Sin animación: las letras entran una a una desde el color de la fila, y
+    // pintando justo tras el clic aún no se ve ninguna. Después de crear el
+    // shell, que aplica la configuración por defecto.
+    bookos_shell::tema::aplicar_efectos_reducidos(true);
     shell.abrir(Emergente::acerca());
     let (oculto, w, h) = pintar(&mut shell);
     comun::volcar("BOOKOS_ACERCA_PNG", &oculto, w, h);
 
-    // Sobre los puntos del número de serie: cuarto renglón de la ficha, que
-    // empieza a 310 px del borde, justo a la derecha de las etiquetas.
-    let (x, y) = (212.0, 401.0);
+    // Sobre los puntos del número de serie: sexto renglón de la ficha (antes
+    // cuarto; Gráficos y Pantalla lo bajaron), a la derecha de las etiquetas.
+    let (x, y) = (212.0, 496.0);
     assert_eq!(shell.emergente_pulsar(x, y), None, "el ojo no cierra nada");
     let (revelado, _, _) = pintar(&mut shell);
     comun::volcar("BOOKOS_ACERCA_REVELADO_PNG", &revelado, w, h);

@@ -185,7 +185,10 @@ fn autentica_con_varias_preguntas_y_sale_solo_tras_arrancar() -> anyhow::Result<
     let intro = intro_en_el_campo(&acceso);
     let tarea = acceso.actualizar(intro);
     assert!(acceso.respuesta.is_empty());
-    assert!(acceso.carga_sesion.is_some(), "Intro muestra el logo antes de esperar a PAM");
+    assert!(
+        acceso.carga_sesion.is_some(),
+        "Intro aparta la interfaz antes de esperar a PAM"
+    );
     let mensaje = recibir(tarea);
     let _ = acceso.actualizar(mensaje);
     assert!(matches!(
@@ -204,7 +207,13 @@ fn autentica_con_varias_preguntas_y_sale_solo_tras_arrancar() -> anyhow::Result<
     let tarea = acceso.actualizar(mensaje);
     assert!(matches!(acceso.estado, Estado::Aviso(_)));
     let mensaje = recibir(tarea);
-    let tarea = acceso.actualizar(mensaje);
+    let _ = acceso.actualizar(mensaje);
+    let _ = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
+    let tarea = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
     assert!(matches!(acceso.estado, Estado::Ocupado(Operacion::Iniciar)));
     let mensaje = recibir(tarea);
     let tarea = acceso.actualizar(mensaje);
@@ -261,6 +270,7 @@ fn cancela_pam_antes_de_permitir_cambiar_de_usuario() -> anyhow::Result<()> {
 
 #[test]
 // 0.1.1
+// modified 0.2.4 -- comprueba que el fallo no corta el fundido
 fn un_fallo_al_arrancar_mantiene_el_greeter_abierto() -> anyhow::Result<()> {
     let (mut acceso, servidor) = Servidor::nuevo(|mut socket| {
         assert!(matches!(
@@ -286,15 +296,46 @@ fn un_fallo_al_arrancar_mantiene_el_greeter_abierto() -> anyhow::Result<()> {
         iced_runtime::task::into_stream(confirmacion).is_none(),
         "aunque PAM confirme enseguida, el compositor espera al primer dibujo"
     );
-    let inicio = acceso.carga_sesion.as_ref().expect("el logo queda preparado").desde;
-    assert!(iced_runtime::task::into_stream(
-        acceso.actualizar(Mensaje::FotogramaCarga(inicio - Duration::from_millis(1)))
-    ).is_none());
-    let arranque = acceso.actualizar(Mensaje::FotogramaCarga(Instant::now()));
+    let inicio = acceso
+        .carga_sesion
+        .as_ref()
+        .expect("la carga queda preparada")
+        .desde;
+    assert!(
+        iced_runtime::task::into_stream(
+            acceso.actualizar(Mensaje::FotogramaCarga(inicio - Duration::from_millis(1)))
+        )
+        .is_none()
+    );
+    assert!(
+        iced_runtime::task::into_stream(acceso.actualizar(Mensaje::FotogramaCarga(Instant::now())))
+            .is_none(),
+        "el VT no se cede hasta que el fondo llega a negro"
+    );
+    let _ = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
+    let arranque = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
     let mensaje = recibir(arranque);
     let tarea = acceso.actualizar(mensaje);
     assert!(matches!(acceso.estado, Estado::Usuario));
     assert!(acceso.carga_sesion.is_none(), "el fallo revela el formulario y su mensaje");
+    if !bookos_shell::tema::efectos_reducidos() {
+        assert!(
+            acceso.vuelta_desde.is_some(),
+            "el formulario vuelve animado"
+        );
+        assert!(
+            acceso.entradas()[1] < 0.5,
+            "el bloque de acceso empieza a entrar"
+        );
+        assert!(
+            acceso.atenuado_de_vuelta() > 0.0,
+            "el fondo se va aclarando"
+        );
+    }
     assert!(
         acceso
             .error
@@ -429,10 +470,19 @@ fn la_huella_suelta_la_pregunta_de_pam_bookos_huella() -> anyhow::Result<()> {
     assert!(matches!(acceso.estado, Estado::Pregunta { .. }));
     assert!(acceso.carga_sesion.is_none(), "una huella rechazada conserva la contraseña");
     let tarea = acceso.actualizar(Mensaje::Huella("coincide".into()));
-    assert!(acceso.carga_sesion.is_some(), "una huella válida también muestra el logo");
+    assert!(
+        acceso.carga_sesion.is_some(),
+        "una huella válida también aparta la interfaz"
+    );
     let _ = acceso.actualizar(Mensaje::FotogramaCarga(Instant::now()));
     let mensaje = recibir(tarea);
-    let inicio = acceso.actualizar(mensaje);
+    let _ = acceso.actualizar(mensaje);
+    let _ = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
+    let inicio = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
     let _ = acceso.actualizar(recibir(inicio));
     servidor.terminar()
 }
@@ -483,13 +533,19 @@ fn la_apariencia_publicada_viste_a_su_usuario() -> anyhow::Result<()> {
     std::fs::create_dir_all(&carpeta)?;
     std::fs::write(
         carpeta.join("panel.conf"),
-        "tema = claro\nacento = rojo\nbloqueo_reloj_fuente = mono\n",
+        concat!(
+            "tema = claro\nacento = rojo\nbloqueo_reloj_fuente = mono\n",
+            "superficies = cristal\ncristal_transparencia = 83\nalto_contraste = si\n",
+        ),
     )?;
     std::fs::write(carpeta.join("fondo-claro"), b"no es una imagen")?;
     let yo = std::fs::metadata(&carpeta)?.uid();
     let propia = Persona::nueva("laura", "Laura", Some(yo), &raiz);
     assert_eq!(propia.apariencia.tema, bookos_shell::tema::Tema::Claro);
     assert_eq!(propia.apariencia.acento, bookos_shell::tema::Acento::Rojo);
+    assert_eq!(propia.apariencia.superficies, Superficies::Cristal);
+    assert_eq!(propia.apariencia.cristal_transparencia, 83);
+    assert!(propia.apariencia.alto_contraste);
     assert_eq!(
         propia.apariencia.bloqueo.reloj_fuente,
         bookos_shell::FuenteReloj::Mono
@@ -499,6 +555,7 @@ fn la_apariencia_publicada_viste_a_su_usuario() -> anyhow::Result<()> {
     // por Laura: se ignora entera.
     let ajena = Persona::nueva("laura", "Laura", Some(yo + 1), &raiz);
     assert_eq!(ajena.apariencia.tema, bookos_shell::tema::Tema::Oscuro);
+    assert_eq!(ajena.apariencia.superficies, Superficies::Opaco);
     assert!(ajena.apariencia.fondo.is_none());
     std::fs::remove_dir_all(&raiz)?;
     Ok(())
@@ -550,6 +607,7 @@ fn un_clic_sobre_una_fila_elige_esa_cuenta() {
 
 #[test]
 // 0.1.1
+// modified 0.2.4 -- la vuelta conserva parte del velo y altera los píxeles de las losas
 fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
     use bookos_shell::tema::Tema;
     use iced::mouse::Cursor;
@@ -567,10 +625,12 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
     let (ancho, alto, escala) = (2880, 1800, 2.0);
     let solo = std::env::var("BOOKOS_GREETER_PREVIEW_VISTA").ok();
     let publicada = std::env::var_os("BOOKOS_GREETER_PREVIEW_PUBLICADO").map(PathBuf::from);
-    let pregunta = || Estado::Pregunta {
-        texto: "Contraseña:".into(),
-        tipo: TipoEntrada::Secreta,
-    };
+    fn pregunta() -> Estado {
+        Estado::Pregunta {
+            texto: "Contraseña:".into(),
+            tipo: TipoEntrada::Secreta,
+        }
+    }
     for (nombre, tema_de, preparar) in [
         ("lista", Tema::Oscuro, (|_| {}) as fn(&mut Acceso)),
         ("lente", Tema::Oscuro, |a| {
@@ -583,9 +643,18 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         }),
         ("acceso", Tema::Oscuro, |a| a.usuario = "laura".into()),
         ("acceso-claro", Tema::Claro, |a| a.usuario = "laura".into()),
+        ("acceso-vacio", Tema::Oscuro, |a| {
+            a.usuario = "laura".into();
+            a.estado = pregunta();
+        }),
+        ("acceso-vacio-claro", Tema::Claro, |a| {
+            a.usuario = "laura".into();
+            a.estado = pregunta();
+        }),
         ("fallo", Tema::Oscuro, |a| {
             a.usuario = "laura".into();
-            a.error = Some("No se ha podido autenticar. Comprueba tus datos.".into());
+            a.estado = pregunta();
+            a.error = Some("No se pudo entrar. Inténtalo de nuevo.".into());
         }),
         ("confirmar", Tema::Oscuro, |a| {
             a.usuario = "laura".into();
@@ -640,13 +709,30 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
             a.menu.fijar(1.0);
         }),
         ("otro", Tema::Claro, |a| a.manual = true),
+        ("apartando", Tema::Oscuro, |a| {
+            // A media salida de la interfaz (D_TARJETA). La última pasada se
+            // construye ~280 ms después de esto (medido), así que se adelanta
+            // el inicio: la imagen es aproximada, depende de lo que tarde.
+            a.usuario = "laura".into();
+            a.estado = Estado::Ocupado(Operacion::Autenticar);
+            a.mostrar_carga_sesion().desde = Instant::now() + Duration::from_millis(170);
+        }),
+        ("vuelta", Tema::Oscuro, |a| {
+            // A media vuelta del formulario tras una contraseña mal; mismo
+            // adelanto que «apartando».
+            a.usuario = "laura".into();
+            a.fallo_desde = Some(Instant::now());
+            a.vuelta_desde = Some(Instant::now() - Duration::from_millis(60));
+        }),
         ("verificando", Tema::Oscuro, |a| {
             a.estado = Estado::Ocupado(Operacion::Autenticar);
             a.mostrar_carga_sesion();
         }),
         ("iniciando", Tema::Claro, |a| {
             a.estado = Estado::Ocupado(Operacion::Iniciar);
-            a.mostrar_carga_sesion();
+            // A medio camino del negro con el que se cede el VT.
+            a.mostrar_carga_sesion().confirmado =
+                Some(Instant::now() - bookos_shell::tema::D_PAGINA / 2);
         }),
     ] {
         if solo.as_deref().is_some_and(|elegida| elegida != nombre) {
@@ -685,12 +771,20 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         let cargar = |densidad| {
             ruta_fondo
                 .as_deref()
-                .and_then(|ruta| usuarios::cargar_fondo(ruta, (ancho, alto), densidad, false))
+                .and_then(|ruta| {
+                    usuarios::cargar_fondo(
+                        ruta,
+                        (ancho, alto),
+                        densidad,
+                        false,
+                        bookos_shell::EncajeFondo::Rellenar,
+                    )
+                })
         };
         acceso.fondo = cargar(1.0);
         acceso.teclado = Some("ES".into());
         preparar(&mut acceso);
-        if !acceso.usuario.is_empty() {
+        if !acceso.usuario.is_empty() && matches!(acceso.estado, Estado::Usuario) {
             acceso.estado = pregunta();
             acceso.respuesta = "Prueba123".into();
         }
@@ -752,17 +846,19 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         // Las losas tienen que dar el mismo fondo que la imagen en una pieza:
         // una fila y una columna que las cruzan todas delatan una costura o
         // una losa corrida un píxel.
-        if acceso.carga_sesion.is_some() {
-            use bookos_shell::carga_sesion as carga;
-            let y = alto as f32 / 2.0
-                + (carga::LOGO + carga::SEPARACION) as f32 * escala / 2.0
-                - carga::DESFASE_Y as f32 * escala;
-            let x = (ancho as f32 - carga::ANCHO_BARRA as f32 * escala) / 2.0;
-            let brillo = |x: f32, y: f32| pixmap.data()[((y as u32 * ancho + x as u32) * 4) as usize];
-            assert_eq!(brillo(0.0, 0.0), 0, "el relevo parte de negro");
-            assert!(brillo(x + 16.0, y) > 160, "la barra ya se ve en el primer dibujo");
-            assert!(brillo(ancho as f32 / 2.0, y - 100.0) > 50, "el logo conserva su eje");
-        } else if let Some(usuarios::Fondo { losas }) = cargar(64.0)
+        if let Some(carga) = &acceso.carga_sesion
+            && let Some(usuarios::Fondo { losas }) = cargar(64.0)
+            && let iced::widget::image::Handle::Rgba { pixels, .. } = &losas[0][0].0
+        {
+            // El fondo sigue detrás, atenuado; al iniciar, camino del negro.
+            let suma = |datos: &[u8]| datos[..3].iter().map(|&c| u32::from(c)).sum::<u32>();
+            let (pintado, original) = (suma(&pixmap.data()[..4]), suma(&pixels[..4]));
+            assert!(pintado <= original, "{nombre}: el fondo no se aclara");
+            if carga.confirmado.is_some() {
+                assert!(pintado < original / 2, "{nombre}: va hacia negro");
+            }
+        } else if acceso.vuelta_desde.is_none()
+            && let Some(usuarios::Fondo { losas }) = cargar(64.0)
             && let iced::widget::image::Handle::Rgba { pixels, .. } = &losas[0][0].0
         {
             let en = |x: u32, y: u32| ((y * ancho + x) * 4) as usize;
@@ -922,5 +1018,83 @@ fn la_entrada_del_greeter_se_funde_desde_negro_y_respeta_efectos_reducidos() {
         acceso.velo_entrada_para(std::time::Duration::ZERO, true),
         0.0
     );
+}
+
+#[test]
+fn relevo_escribe_marcador_al_iniciar_y_cede_en_efectos_reducidos() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("bookos-greeter-relevo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let listo = dir.join("listo");
+    let (mut acceso, servidor) = Servidor::nuevo(|mut socket| {
+        assert!(matches!(
+            comenzar(&mut socket)?,
+            Request::CreateSession { .. }
+        ));
+        Response::Success.write_to(&mut socket)?;
+        assert!(matches!(
+            Request::read_from(&mut socket)?,
+            Request::StartSession { .. }
+        ));
+        Response::Success.write_to(&mut socket)?;
+        Ok(())
+    })?;
+    acceso.relevo = true;
+    acceso.listo_ruta = Some(listo.clone());
+
+    let _ = acceso.actualizar(Mensaje::Usuario("eve".into()));
+    let confirmar = recibir(acceso.actualizar(Mensaje::Continuar));
+    let _ = acceso.actualizar(confirmar);
+    assert!(matches!(
+        acceso.carga_sesion.as_ref().map(|c| &c.fase),
+        Some(FaseCarga::ArranquePendiente)
+    ));
+
+    // Primer fotograma: pasa a Cediendo (pinta el fotograma limpio) sin llamar aún a StartSession.
+    let primer = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
+    assert!(iced_runtime::task::into_stream(primer).is_none());
+    assert!(matches!(
+        acceso.carga_sesion.as_ref().map(|c| &c.fase),
+        Some(FaseCarga::Cediendo)
+    ));
+
+    // Segundo fotograma: dispara StartSession.
+    let segundo = acceso.actualizar(Mensaje::FotogramaCarga(
+        Instant::now() + bookos_shell::tema::D_PAGINA,
+    ));
+    let msg = recibir(segundo);
+    let salida = acceso.actualizar(msg);
+    let mut acciones = iced_runtime::task::into_stream(salida).expect("cierra greeter");
+    assert!(matches!(block_on(acciones.next()), Some(Action::Exit)));
+    assert_eq!(std::fs::read_to_string(&listo)?, "ok");
+
+    // Comprueba también el comportamiento inmediato en efectos reducidos.
+    bookos_shell::tema::aplicar_efectos_reducidos(true);
+    let carga = CargaSesion {
+        desde: Instant::now(),
+        fase: FaseCarga::ArranquePendiente,
+        confirmado: Some(Instant::now()),
+    };
+    assert_eq!(carga.progreso_confirmado(Instant::now()), 1.0);
+    assert!(carga.puede_ceder(Instant::now()));
+    bookos_shell::tema::aplicar_efectos_reducidos(false);
+
+    std::fs::remove_dir_all(&dir)?;
+    servidor.terminar()
+}
+
+#[test]
+fn evita_doble_escalado_con_compositor_o_densidad_mayor_que_uno() {
+    let (mut acceso, _) = Acceso::nuevo(None, "/s".into(), Vec::new());
+    acceso.escala_fijada = false;
+    let _ = acceso.actualizar(Mensaje::Densidad(2.0));
+    let _ = acceso.actualizar(Mensaje::Pantalla(Size::new(1440.0, 900.0)));
+    assert_eq!(acceso.escala, 1.0);
+
+    acceso.escala_fijada = true;
+    let _ = acceso.actualizar(Mensaje::Densidad(1.0));
+    let _ = acceso.actualizar(Mensaje::Pantalla(Size::new(2880.0, 1800.0)));
+    assert_eq!(acceso.escala, 1.0);
 }
 

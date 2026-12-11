@@ -77,13 +77,62 @@ const TIPO_MONITOR: u32 = 1;
 const TIPO_VENTANA: u32 = 2;
 const TIPOS_DISPONIBLES: u32 = TIPO_MONITOR | TIPO_VENTANA;
 
+/// Firma de `restore_data`. El portal entrega lo último que guardó para la
+/// app, sea de quien sea: si vienen datos de GNOME o KDE (otra sesión en la
+/// misma cuenta) no se reconocen y se pregunta como siempre.
+const PROVEEDOR: &str = "BookOS";
+const VERSION_RESTAURAR: u32 = 1;
+
+/// La fuente que se recuerda cuando la app pide `persist_mode` (OBS lo pide
+/// siempre, y sin esto preguntaba la pantalla cada vez que se abría).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuenteGuardada {
+    /// Por nombre de conector y no por posición en la lista, que cambia al
+    /// enchufar o quitar un monitor.
+    Pantalla(String),
+    /// Por `app_id`: el título cambia con cada pestaña, y la ventana como
+    /// objeto no sobrevive a reiniciar la app.
+    Ventana { app_id: String, audio: bool },
+}
+
+impl FuenteGuardada {
+    // 0.2.4
+    fn escribir(&self) -> String {
+        match self {
+            Self::Pantalla(conector) => format!("pantalla:{conector}"),
+            Self::Ventana { app_id, audio } => format!("ventana:{}:{app_id}", u8::from(*audio)),
+        }
+    }
+
+    // 0.2.4
+    fn leer(datos: &str) -> Option<Self> {
+        match datos.split_once(':')? {
+            ("pantalla", conector) if !conector.is_empty() => {
+                Some(Self::Pantalla(conector.to_string()))
+            }
+            // El `app_id` va al final porque puede llevar `:`.
+            ("ventana", resto) => match resto.split_once(':')? {
+                (audio @ ("0" | "1"), app_id) if !app_id.is_empty() => Some(Self::Ventana {
+                    app_id: app_id.to_string(),
+                    audio: audio == "1",
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// Resolución, tipo de fuente y posición inicial negociados tras el consentimiento.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RespuestaConsentir {
     pub ancho: u32,
     pub alto: u32,
     pub source_type: u32,
     pub posicion: Option<(i32, i32)>,
+    /// Lo que se puede recordar de la fuente elegida. `None` para una ventana
+    /// sin `app_id`: no habría forma de volver a encontrarla.
+    pub guardar: Option<FuenteGuardada>,
 }
 
 /// El buzón compartido entre quien espera y quien contesta.
@@ -177,6 +226,8 @@ pub enum Aviso {
         app: String,
         app_id: String,
         tipos: u32,
+        /// La fuente de una sesión anterior que el portal pide restaurar.
+        restaurar: Option<FuenteGuardada>,
         /// La fuente elegida (`RespuestaConsentir`). Soltarlo sin contestar es la negativa.
         respuesta: Emisario<RespuestaConsentir>,
         /// Va tal cual al hilo de PipeWire, que contesta con el `node_id`.
@@ -224,11 +275,20 @@ struct Estado {
     /// PipeWire. Se comparte con las tarjetas de `Session`, que solo saben la
     /// suya.
     sesiones: Mutex<HashMap<OwnedObjectPath, u32>>,
-    /// Máscara de tipos (`MONITOR | WINDOW`) pedida por `SelectSources` para cada sesión.
-    tipos_sesion: Mutex<HashMap<u32, u32>>,
+    /// Lo pedido en `SelectSources` para cada sesión.
+    selecciones: Mutex<HashMap<u32, Seleccion>>,
     /// Peticiones `AppChooser` vivas para resolver `UpdateChoices(handle, choices)`.
     elegir_apps: Mutex<HashMap<OwnedObjectPath, u32>>,
     siguiente: AtomicU32,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Seleccion {
+    /// Máscara de tipos (`MONITOR | WINDOW`).
+    tipos: u32,
+    /// `persist_mode`: 0 no recordar, 1 mientras la app viva, 2 hasta revocarlo.
+    persistir: u32,
+    restaurar: Option<FuenteGuardada>,
 }
 
 impl Estado {
@@ -314,9 +374,11 @@ impl ScreenCast {
     }
 
     /// Guarda la máscara de fuentes solicitada (`MONITOR` / `WINDOW`) para
-    /// que `Start` enseñe las pestañas que correspondan.
+    /// que `Start` enseñe las pestañas que correspondan, y si la app quiere
+    /// recordar la fuente o trae una de antes.
     // 0.1.0
     // modified 0.2.4 -- lee y almacena `types` por sesión
+    // modified 0.2.4 -- `persist_mode` y `restore_data`: OBS deja de preguntar la fuente al abrirse
     fn select_sources(
         &self,
         _handle: ObjectPath<'_>,
@@ -333,12 +395,12 @@ impl ScreenCast {
             .get(&ruta)
             .copied();
         if let Some(sesion) = sesion {
-            let tipos = parsear_tipos_fuente(&mut options);
+            let seleccion = parsear_seleccion(&mut options);
             self.estado
-                .tipos_sesion
+                .selecciones
                 .lock()
-                .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
-                .insert(sesion, tipos);
+                .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
+                .insert(sesion, seleccion);
         }
         (CORRECTO, HashMap::new())
     }
@@ -365,14 +427,22 @@ impl ScreenCast {
             tracing::warn!(%ruta, "Start sobre una sesión que no existe");
             return (FALLO, HashMap::new());
         };
-        let tipos = self
+        // Se saca del mapa: un segundo `Start` sobre la misma sesión no está
+        // en el protocolo, y así la sesión no arrastra lo pedido al cerrarse.
+        let Seleccion {
+            tipos,
+            persistir,
+            restaurar,
+        } = self
             .estado
-            .tipos_sesion
+            .selecciones
             .lock()
-            .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
-            .get(&sesion)
-            .copied()
-            .unwrap_or(TIPO_MONITOR);
+            .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
+            .remove(&sesion)
+            .unwrap_or(Seleccion {
+                tipos: TIPO_MONITOR,
+                ..Seleccion::default()
+            });
 
         let ruta_solicitud: OwnedObjectPath = handle.to_owned().into();
         let cancelada = Arc::new(AtomicBool::new(false));
@@ -398,6 +468,7 @@ impl ScreenCast {
             app,
             app_id: app_id.to_string(),
             tipos,
+            restaurar,
             respuesta,
             nodo,
         }) {
@@ -413,7 +484,7 @@ impl ScreenCast {
         } else if let Some(resp) = respuesta_usuario {
             match espera_nodo.await {
                 Some(node_id) if !cancelada.load(Ordering::Acquire) => {
-                    respuesta_start(sesion, node_id, resp)
+                    respuesta_start(sesion, node_id, resp, persistir)
                 }
                 Some(_) => {
                     self.estado.avisar(Aviso::Cerrar { sesion });
@@ -460,6 +531,42 @@ impl ScreenCast {
     }
 }
 
+// 0.2.4
+fn parsear_seleccion(options: &mut HashMap<String, OwnedValue>) -> Seleccion {
+    Seleccion {
+        tipos: parsear_tipos_fuente(options),
+        persistir: options
+            .remove("persist_mode")
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|modo| *modo <= 2)
+            .unwrap_or(0),
+        restaurar: options
+            .remove("restore_data")
+            .and_then(parsear_restauracion),
+    }
+}
+
+/// `restore_data` es `(suv)`: proveedor, versión y los datos propios. Lo que
+/// no sea de BookOS o de esta versión se ignora y se pregunta como siempre,
+/// que es lo que pide la especificación para datos que no se entienden.
+// 0.2.4
+fn parsear_restauracion(valor: OwnedValue) -> Option<FuenteGuardada> {
+    let Value::Structure(estructura) = Value::from(valor) else {
+        return None;
+    };
+    match estructura.fields() {
+        [
+            Value::Str(proveedor),
+            Value::U32(VERSION_RESTAURAR),
+            Value::Value(datos),
+        ] if proveedor.as_str() == PROVEEDOR => match &**datos {
+            Value::Str(datos) => FuenteGuardada::leer(datos.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn parsear_tipos_fuente(options: &mut HashMap<String, OwnedValue>) -> u32 {
     let pedido = options
         .remove("types")
@@ -474,10 +581,12 @@ fn parsear_tipos_fuente(options: &mut HashMap<String, OwnedValue>) -> u32 {
 }
 
 // 0.1.0
+// modified 0.2.4 -- devuelve `persist_mode` y `restore_data` para que el portal guarde la fuente
 fn respuesta_start(
     sesion: u32,
     node_id: u32,
     resp: RespuestaConsentir,
+    persistir: u32,
 ) -> (u32, HashMap<String, OwnedValue>) {
     // `streams` es `a(ua{sv})`: una tupla por flujo con su nodo y sus
     // propiedades. `source_type = 1` es MONITOR, `2` es WINDOW.
@@ -501,12 +610,26 @@ fn respuesta_start(
             return (FALLO, HashMap::new());
         }
     }
+    // `persist_mode` va siempre, también a 0: según la especificación, si se
+    // omite vale el que pidió la app, y una ventana sin `app_id` no deja nada
+    // con que restaurarla.
+    let guardado = resp.guardar.as_ref().filter(|_| persistir != 0);
+    let persistido = if guardado.is_some() { persistir } else { 0 };
+    resultados.insert("persist_mode".to_string(), OwnedValue::from(persistido));
+    if let Some(fuente) = guardado {
+        let datos = Value::from((PROVEEDOR, VERSION_RESTAURAR, Value::from(fuente.escribir())));
+        resultados.insert(
+            "restore_data".to_string(),
+            OwnedValue::try_from(datos).expect("solo falla con descriptores y aquí no hay"),
+        );
+    }
     tracing::info!(
         sesion,
         node_id,
         ancho = resp.ancho,
         alto = resp.alto,
         source_type = resp.source_type,
+        persistido,
         "compartiendo flujo de pantalla/ventana"
     );
     (CORRECTO, resultados)
@@ -593,9 +716,9 @@ impl Sesion {
             .remove(&self.ruta);
         if let Some(sesion) = sesion {
             self.estado
-                .tipos_sesion
+                .selecciones
                 .lock()
-                .expect("el mutex de tipos_sesion no se comparte con nada que entre en pánico")
+                .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
                 .remove(&sesion);
             tracing::info!(sesion, "la aplicación cerró la sesión de captura");
             // modified 0.2.0 -- `Cancelar` y no `Cerrar`: si la tarjeta de
@@ -1727,7 +1850,7 @@ pub fn arrancar(
     let estado = Arc::new(Estado {
         canal,
         sesiones: Mutex::new(HashMap::new()),
-        tipos_sesion: Mutex::new(HashMap::new()),
+        selecciones: Mutex::new(HashMap::new()),
         elegir_apps: Mutex::new(HashMap::new()),
         siguiente: AtomicU32::new(1),
     });
@@ -1801,10 +1924,13 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             app,
             app_id,
             tipos,
+            restaurar,
             respuesta,
             nodo,
         } => {
-            consentir(state, sesion, ruta, app, app_id, tipos, respuesta, nodo);
+            consentir(
+                state, sesion, ruta, app, app_id, tipos, restaurar, respuesta, nodo,
+            );
         }
         Aviso::Cerrar { sesion } => {
             state.emisiones.quitar(sesion);
@@ -2046,6 +2172,7 @@ fn agregar_ventana_compartible(
 }
 
 // 0.1.0
+// modified 0.2.4 -- con una fuente que restaurar y que sigue ahí, se comparte sin diálogo
 #[allow(clippy::too_many_arguments)]
 fn consentir(
     state: &mut crate::state::BookosComp,
@@ -2054,6 +2181,7 @@ fn consentir(
     app: String,
     app_id: String,
     tipos: u32,
+    restaurar: Option<FuenteGuardada>,
     respuesta: Emisario<RespuestaConsentir>,
     nodo: Emisario<u32>,
 ) {
@@ -2128,18 +2256,23 @@ fn consentir(
         }
     }
 
-    let Some(shell) = state.shell.as_mut() else {
-        return;
-    };
-    shell.abrir_compartir(
-        sesion,
-        app.clone(),
-        pantallas,
-        ventanas_ui,
-        permitir_pantallas,
-        permitir_ventanas,
-    );
-    state.consentimiento = Some(crate::state::Consentimiento {
+    // La fuente de otra vez, si sigue existiendo y el tipo sigue permitido. Si
+    // no, se pregunta: la especificación deja a cada backend decidir qué hacer
+    // con una fuente que ya no está, y elegir otra sin preguntar sería
+    // compartir algo que el usuario no ha visto.
+    let restaurada = restaurar.and_then(|fuente| match fuente {
+        FuenteGuardada::Pantalla(conector) if permitir_pantallas => salidas
+            .iter()
+            .position(|o| o.name() == conector)
+            .map(bookos_shell::FuenteCompartir::Pantalla),
+        FuenteGuardada::Ventana { app_id, audio } if permitir_ventanas => ventanas
+            .iter()
+            .position(|w| crate::handlers::app_id(w).as_deref() == Some(app_id.as_str()))
+            .map(|indice| bookos_shell::FuenteCompartir::Ventana { indice, audio }),
+        FuenteGuardada::Pantalla(_) | FuenteGuardada::Ventana { .. } => None,
+    });
+
+    let consentimiento = crate::state::Consentimiento {
         sesion,
         ruta,
         respuesta,
@@ -2147,13 +2280,32 @@ fn consentir(
         salidas,
         ventanas,
         solicitante_app_id: app_id,
-        solicitante_app: app,
-    });
+        solicitante_app: app.clone(),
+    };
+    if let Some(fuente) = restaurada {
+        tracing::info!(sesion, app = %consentimiento.solicitante_app, ?fuente, "fuente restaurada sin diálogo");
+        emitir(state, consentimiento, fuente);
+        return;
+    }
+
+    let Some(shell) = state.shell.as_mut() else {
+        return;
+    };
+    shell.abrir_compartir(
+        sesion,
+        app,
+        pantallas,
+        ventanas_ui,
+        permitir_pantallas,
+        permitir_ventanas,
+    );
+    state.consentimiento = Some(consentimiento);
     state.needs_redraw = true;
 }
 
 /// La respuesta del usuario a la tarjeta.
 // 0.1.0
+// modified 0.2.4 -- la emisión pasa a `emitir`, que comparte con la fuente restaurada
 pub fn responder(
     state: &mut crate::state::BookosComp,
     sesion: u32,
@@ -2176,7 +2328,20 @@ pub fn responder(
         // Los dos emisarios se sueltan aquí sin contestar, que es la negativa.
         return;
     };
+    emitir(state, consentimiento, fuente);
+}
 
+/// Abre el nodo de PipeWire para la fuente aceptada y contesta a `Start`.
+///
+/// Aparte de [`responder`] porque una fuente restaurada llega sin tarjeta:
+/// pasar por allí cerraría el emergente que el usuario tuviera abierto.
+// 0.2.4
+fn emitir(
+    state: &mut crate::state::BookosComp,
+    consentimiento: crate::state::Consentimiento,
+    fuente: bookos_shell::FuenteCompartir,
+) {
+    let sesion = consentimiento.sesion;
     match fuente {
         bookos_shell::FuenteCompartir::Pantalla(i) => {
             let Some(output) = consentimiento.salidas.get(i).cloned() else {
@@ -2184,6 +2349,7 @@ pub fn responder(
             };
             let tamano = crate::captura::tamano_de(&output);
             let (ancho, alto) = (tamano.w.max(0) as u32, tamano.h.max(0) as u32);
+            let conector = output.name();
             // modified 0.2.0 -- techo subido de 60 a 120 para que el panel de 120 Hz
             // salga entero. Es el tope que se anuncia: el consumidor puede pedir menos
             // (Discord se queda en 60).
@@ -2227,6 +2393,7 @@ pub fn responder(
                 alto,
                 source_type: TIPO_MONITOR,
                 posicion: Some((loc.x, loc.y)),
+                guardar: Some(FuenteGuardada::Pantalla(conector)),
             });
         }
         bookos_shell::FuenteCompartir::Ventana { indice, audio } => {
@@ -2265,6 +2432,11 @@ pub fn responder(
                 .then(|| bookos_shell::nombre_de_app(&app_id))
                 .flatten()
                 .unwrap_or_else(|| nombre_legible(&app_id));
+            // Copia porque `app_id` se lo queda el objetivo de audio.
+            let guardar = (!app_id.is_empty()).then(|| FuenteGuardada::Ventana {
+                app_id: app_id.clone(),
+                audio,
+            });
             let titulo = crate::handlers::titulo(&window).unwrap_or_default();
             let descripcion = if titulo.trim().is_empty() {
                 app_nombre.clone()
@@ -2316,6 +2488,7 @@ pub fn responder(
                 alto,
                 source_type: TIPO_VENTANA,
                 posicion: None,
+                guardar,
             });
         }
     }
@@ -2685,7 +2858,7 @@ mod pruebas {
         let estado = Estado {
             canal: tx,
             sesiones: Mutex::new(HashMap::new()),
-            tipos_sesion: Mutex::new(HashMap::new()),
+            selecciones: Mutex::new(HashMap::new()),
             elegir_apps: Mutex::new(HashMap::new()),
             siguiente: AtomicU32::new(u32::MAX),
         };
@@ -2718,7 +2891,9 @@ mod pruebas {
                 alto: 1080,
                 source_type: TIPO_MONITOR,
                 posicion: Some((0, 0)),
+                guardar: None,
             },
+            0,
         );
         assert_eq!(cod_mon, CORRECTO);
         let streams_mon: Vec<(u32, HashMap<String, OwnedValue>)> =
@@ -2738,7 +2913,9 @@ mod pruebas {
                 alto: 720,
                 source_type: TIPO_VENTANA,
                 posicion: None,
+                guardar: None,
             },
+            0,
         );
         assert_eq!(cod_win, CORRECTO);
         let streams_win: Vec<(u32, HashMap<String, OwnedValue>)> =
@@ -2748,5 +2925,99 @@ mod pruebas {
             TIPO_VENTANA
         );
         assert!(!streams_win[0].1.contains_key("position"));
+    }
+
+    /// Lo que se guarda en `Start` tiene que volver a leerse igual en el
+    /// `SelectSources` de la próxima vez, pasando por el mismo empaquetado
+    /// D-Bus que hace el portal al sacarlo del almacén de permisos.
+    #[test]
+    fn la_fuente_guardada_vuelve_igual_en_la_siguiente_sesion() {
+        for fuente in [
+            FuenteGuardada::Pantalla("eDP-1".into()),
+            FuenteGuardada::Ventana {
+                app_id: "com.obsproject.Studio".into(),
+                audio: true,
+            },
+            FuenteGuardada::Ventana {
+                app_id: "raro:con:dos_puntos".into(),
+                audio: false,
+            },
+        ] {
+            let (codigo, resultados) = respuesta_start(
+                1,
+                7,
+                RespuestaConsentir {
+                    ancho: 2880,
+                    alto: 1800,
+                    source_type: TIPO_MONITOR,
+                    posicion: None,
+                    guardar: Some(fuente.clone()),
+                },
+                2,
+            );
+            assert_eq!(codigo, CORRECTO);
+            assert_eq!(
+                u32::try_from(resultados["persist_mode"].clone()).expect("u"),
+                2
+            );
+            let mut opciones = HashMap::from([
+                (
+                    "restore_data".to_string(),
+                    resultados["restore_data"].try_clone().expect("sin fd"),
+                ),
+                ("persist_mode".to_string(), OwnedValue::from(2u32)),
+            ]);
+            let seleccion = parsear_seleccion(&mut opciones);
+            assert_eq!(seleccion.persistir, 2);
+            assert_eq!(seleccion.restaurar, Some(fuente));
+        }
+    }
+
+    #[test]
+    fn sin_persistir_o_sin_app_id_no_se_guarda_nada() {
+        let pantalla = || RespuestaConsentir {
+            ancho: 1,
+            alto: 1,
+            source_type: TIPO_MONITOR,
+            posicion: None,
+            guardar: Some(FuenteGuardada::Pantalla("eDP-1".into())),
+        };
+        let (_, sin_persistir) = respuesta_start(1, 1, pantalla(), 0);
+        assert!(!sin_persistir.contains_key("restore_data"));
+
+        let ventana_anonima = RespuestaConsentir {
+            guardar: None,
+            ..pantalla()
+        };
+        let (_, anonima) = respuesta_start(1, 1, ventana_anonima, 2);
+        assert!(!anonima.contains_key("restore_data"));
+        assert_eq!(
+            u32::try_from(anonima["persist_mode"].clone()).expect("u"),
+            0
+        );
+    }
+
+    /// Datos de otro backend (otra sesión de escritorio en la misma cuenta) o
+    /// de una versión futura se ignoran: se pregunta como si no hubiera nada.
+    #[test]
+    fn restore_data_ajeno_o_roto_se_ignora() {
+        let ajeno = |proveedor: &str, version: u32, datos: Value<'static>| {
+            OwnedValue::try_from(Value::from((proveedor.to_string(), version, datos)))
+                .expect("sin fd")
+        };
+        for valor in [
+            ajeno("GNOME", 1, Value::from("pantalla:eDP-1")),
+            ajeno(PROVEEDOR, 99, Value::from("pantalla:eDP-1")),
+            ajeno(PROVEEDOR, VERSION_RESTAURAR, Value::from(5u32)),
+            ajeno(PROVEEDOR, VERSION_RESTAURAR, Value::from("pantalla:")),
+            ajeno(
+                PROVEEDOR,
+                VERSION_RESTAURAR,
+                Value::from("ventana:2:firefox"),
+            ),
+            OwnedValue::from(3u32),
+        ] {
+            assert_eq!(parsear_restauracion(valor), None);
+        }
     }
 }

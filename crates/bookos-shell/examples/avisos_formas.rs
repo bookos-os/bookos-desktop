@@ -156,7 +156,20 @@ fn main() {
     std::thread::sleep(std::time::Duration::from_millis(600));
     guardar(&mut shell, 10, &salida.join("buds-desplegado.png"));
     shell.confirmar_toast_boton(10, "desconectar");
-    guardar(&mut shell, 10, &salida.join("buds-hecho.png"));
+    // La desconexión dura 1,25 s y después entra el sello gris: un fotograma
+    // por momento clave del diseño, con `toasts_vivos` como el bucle real,
+    // que es quien rehace el lienzo cuando el aviso encoge.
+    let inicio = std::time::Instant::now();
+    for ms in [60u64, 200, 380, 560, 760, 1000, 1300, 1500, 1900] {
+        let falta = std::time::Duration::from_millis(ms).saturating_sub(inicio.elapsed());
+        std::thread::sleep(falta);
+        shell.toasts_vivos();
+        guardar(
+            &mut shell,
+            10,
+            &salida.join(format!("buds-desconecta-{ms:04}.png")),
+        );
+    }
     println!("guardados en {}", salida.display());
 }
 
