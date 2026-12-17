@@ -1,5 +1,6 @@
 //! Protocolo IPC compartido con el hook pasivo de `bookos-comp`.
 
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,78 @@ pub enum Evento {
         #[serde(default)]
         no_molestar: bool,
     },
+}
+
+// El compositor permite hasta 512 KiB en su cola de salida, incluido "\n".
+const LIMITE_LINEA: usize = 512 * 1024;
+// Un fd listo no desplaza indefinidamente a Wayland y a sus animaciones.
+const PRESUPUESTO_LECTURA: usize = 64 * 1024;
+
+#[derive(Default)]
+pub struct LectorEventos {
+    parcial: Vec<u8>,
+}
+
+impl LectorEventos {
+    /// Lee hasta el presupuesto de este turno. false indica EOF o que el
+    /// destinatario cerró la conexión. Un fd todavía listo despertará calloop
+    /// otra vez porque el registro usa Mode::Level.
+    pub fn leer_disponibles(
+        &mut self,
+        mut lector: impl Read,
+        mut recibir: impl FnMut(Evento) -> bool,
+    ) -> io::Result<bool> {
+        let mut buf = [0; 4096];
+        let mut restante = PRESUPUESTO_LECTURA;
+        while restante != 0 {
+            let max = restante.min(buf.len());
+            let n = match lector.read(&mut buf[..max]) {
+                Ok(0) => return Ok(false),
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                Err(err) => return Err(err),
+            };
+            restante -= n;
+            if !self.procesar(&buf[..n], &mut recibir)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn procesar(
+        &mut self,
+        bytes: &[u8],
+        mut recibir: impl FnMut(Evento) -> bool,
+    ) -> io::Result<bool> {
+        for parte in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if self.parcial.len() + parte.len() > LIMITE_LINEA {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "evento de Extras mayor que el límite IPC",
+                ));
+            }
+            if parte.last() != Some(&b'\n') {
+                self.parcial.extend_from_slice(parte);
+                break;
+            }
+            let evento = if self.parcial.is_empty() {
+                serde_json::from_slice(parte)
+            } else {
+                self.parcial.extend_from_slice(parte);
+                let evento = serde_json::from_slice(&self.parcial);
+                self.parcial.clear();
+                evento
+            };
+            if let Ok(evento) = evento
+                && !recibir(evento)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Peticiones enviadas hacia `bookos-comp`.
@@ -186,4 +259,117 @@ pub fn ruta_socket() -> Option<PathBuf> {
         return Some(dir.join(format!("bookos-extras-{display}.sock")));
     }
     Some(dir.join("bookos-extras-wayland-0.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const EVENTO: &[u8] = b"{\"tipo\":\"toque_fuera\"}\n";
+
+    #[test]
+    fn conserva_fragmentos_y_omite_lineas_invalidas() {
+        let datos = b"{\"tipo\":\"toque_mueve\",\"slot\":2,\"x\":15,\"y\":3,\"tiempo\":10}\n\
+                     desconocido\n{\"tipo\":\"toque_fuera\"}\r\n";
+        let mut eventos = Vec::new();
+        let mut lector = LectorEventos::default();
+        for fragmento in datos.chunks(7) {
+            assert!(
+                lector
+                    .procesar(fragmento, |evento| {
+                        eventos.push(evento);
+                        true
+                    })
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            eventos.as_slice(),
+            [Evento::ToqueMueve { slot: 2, .. }, Evento::ToqueFuera]
+        ));
+        assert!(lector.parcial.is_empty());
+    }
+
+    #[test]
+    fn condicion_de_cierre_detiene_lote_sin_entregar_siguientes() {
+        let lote = [EVENTO, EVENTO].concat();
+        let mut total = 0;
+        assert!(
+            !LectorEventos::default()
+                .leer_disponibles(Cursor::new(lote), |_| {
+                    total += 1;
+                    false
+                })
+                .unwrap()
+        );
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn respeta_limite_del_emisor_incluso_en_varios_fragmentos() {
+        let mut lector = LectorEventos::default();
+        let espacios = vec![b' '; LIMITE_LINEA - EVENTO.len()];
+        assert!(lector.procesar(&espacios, |_| unreachable!()).unwrap());
+        let mut total = 0;
+        assert!(
+            lector
+                .procesar(EVENTO, |_| {
+                    total += 1;
+                    true
+                })
+                .unwrap()
+        );
+        assert_eq!(total, 1);
+
+        assert!(lector.procesar(&espacios, |_| unreachable!()).unwrap());
+        let err = lector
+            .procesar(&[b" ", EVENTO].concat(), |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(lector.parcial.len(), espacios.len());
+    }
+
+    #[test]
+    fn reparte_lotes_grandes_sin_perder_orden_entre_turnos() {
+        let n = 2048;
+        let mut datos = Vec::new();
+        for tiempo in 0..n {
+            serde_json::to_writer(&mut datos, &Evento::ToqueFin { slot: 1, tiempo }).unwrap();
+            datos.push(b'\n');
+        }
+        let mut cursor = Cursor::new(datos);
+        let mut lector = LectorEventos::default();
+        let mut siguiente = 0;
+        let mut recibir = |evento| {
+            assert!(matches!(evento, Evento::ToqueFin { tiempo, .. } if tiempo == siguiente));
+            siguiente += 1;
+            true
+        };
+        assert!(lector.leer_disponibles(&mut cursor, &mut recibir).unwrap());
+        assert_eq!(cursor.position(), PRESUPUESTO_LECTURA as u64);
+        assert!(!lector.leer_disponibles(&mut cursor, &mut recibir).unwrap());
+        assert_eq!(siguiente, n);
+    }
+
+    #[test]
+    fn socket_no_bloqueante_distingue_fragmento_pendiente_de_eof() -> io::Result<()> {
+        use std::{io::Write, os::unix::net::UnixStream};
+        let (entrada, mut salida) = UnixStream::pair()?;
+        entrada.set_nonblocking(true)?;
+        let mut lector = LectorEventos::default();
+        assert!(lector.leer_disponibles(&entrada, |_| unreachable!())?);
+        salida.write_all(&EVENTO[..7])?;
+        assert!(lector.leer_disponibles(&entrada, |_| unreachable!())?);
+        salida.write_all(&EVENTO[7..])?;
+        let mut total = 0;
+        assert!(lector.leer_disponibles(&entrada, |_| {
+            total += 1;
+            true
+        })?);
+        assert_eq!(total, 1);
+        drop(salida);
+        assert!(!lector.leer_disponibles(&entrada, |_| unreachable!())?);
+        Ok(())
+    }
 }

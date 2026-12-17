@@ -120,8 +120,13 @@ class ControlTermico:
         self.en_sueno: bool = False
 
     @staticmethod
-    def _objetivo_hw(ac: bool, choices: tuple[str, ...]) -> tuple[str, str]:
-        perfil_hw = "low-power" if "low-power" in choices or not choices else "quiet"
+    def _objetivo_hw(ac: bool, choices: tuple[str, ...]) -> tuple[str, str] | None:
+        if "low-power" in choices:
+            perfil_hw = "low-power"
+        elif "quiet" in choices:
+            perfil_hw = "quiet"
+        else:
+            return None
         if ac:
             return (perfil_hw, "balance_power")
         return (perfil_hw, "power")
@@ -144,6 +149,13 @@ class ControlTermico:
             self._reset_salidas()
             return None
 
+        objetivo = self._objetivo_hw(lectura.ac, lectura.choices)
+        if objetivo is None:
+            self.desde_baja_carga = None
+            if self.sosteniendo:
+                return self._soltar("perfil silencioso no disponible")
+            return None
+
         if not self.sosteniendo:
             if lectura.perfil_ppd != "balanced" or ahora < self.cooldown_hasta:
                 self.desde_baja_carga = None
@@ -153,7 +165,7 @@ class ControlTermico:
                 if self.desde_baja_carga is None:
                     self.desde_baja_carga = ahora
                 if ahora - self.desde_baja_carga >= ENTRAR_S:
-                    perfil_hw, epp = self._objetivo_hw(lectura.ac, lectura.choices)
+                    perfil_hw, epp = objetivo
                     self.sosteniendo = True
                     self.perfil_hw_actual = perfil_hw
                     self.epp_actual = epp
@@ -188,7 +200,7 @@ class ControlTermico:
         else:
             self.desde_carga = None
 
-        perfil_hw, epp = self._objetivo_hw(lectura.ac, lectura.choices)
+        perfil_hw, epp = objetivo
         if perfil_hw != self.perfil_hw_actual or epp != self.epp_actual:
             self.perfil_hw_actual = perfil_hw
             self.epp_actual = epp
@@ -306,7 +318,10 @@ class SysfsHardware:
     @staticmethod
     def _leer_muestra_cpu() -> tuple[int, int] | None:
         try:
-            return parsear_proc_stat(Path("/proc/stat").read_text(encoding="utf-8"))
+            # La línea de CPU agregada va primero; no cargar el resto de
+            # /proc/stat (por CPU, interrupciones, etc.) en cada muestreo.
+            with Path("/proc/stat").open(encoding="utf-8") as f:
+                return parsear_proc_stat(f.readline())
         except (OSError, ValueError):
             return None
 
@@ -405,6 +420,8 @@ class ServicioTermico:
         self.hw = SysfsHardware()
         self.control = ControlTermico()
         self.cookie: int | None = None
+        self._dueno_hold: str | None = None
+        self._ppd: Gio.DBusProxy | None = None
         self.loop = GLib.MainLoop()
         self._subscripciones: list[int] = []
         self._reg_id: int | None = None
@@ -457,6 +474,15 @@ class ServicioTermico:
             )
         )
 
+        # GDBus carga las propiedades una vez, sigue PropertiesChanged y
+        # descarta la caché cuando desaparece el dueño del nombre.
+        self._ppd = Gio.DBusProxy.new_sync(
+            self.bus,
+            Gio.DBusProxyFlags.GET_INVALIDATED_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_AUTO_START,
+            None,
+            BUS_PPD, OBJ_PPD, IFACE_PPD, None,
+        )
+        self._ppd.connect("notify::g-name-owner", self._on_dueno_ppd)
         GLib.timeout_add_seconds(POLL_S, self._on_tick)
 
     def _on_method_call(
@@ -486,10 +512,27 @@ class ServicioTermico:
                 f"Método desconocido: {method_name}",
             )
 
+    def _on_dueno_ppd(self, proxy: Gio.DBusProxy, _param: object) -> None:
+        if self.cookie is not None and self._dueno_hold != proxy.get_name_owner():
+            # Un cookie anterior no pertenece a la nueva instancia de PPD.
+            self.cookie = None
+            self._dueno_hold = None
+            self.control.al_soltar_externo(GLib.get_monotonic_time() / 1_000_000.0)
+            self.hw.escribir_estado("normal")
+        self.control.desde_baja_carga = None
+
     def _leer_perfil_ppd(self) -> str | None:
+        if self._ppd is None or self._ppd.get_name_owner() is None:
+            return None
+        valor = self._ppd.get_cached_property("ActiveProfile")
+        return valor.unpack() if valor is not None else None
+
+    def _confirmar_balanced(self, dueno: str) -> bool:
+        # Antes de tomar un hold sí comprobamos contra el dueño concreto;
+        # una notificación en tránsito no debe pisar un perfil manual.
         try:
             res = self.bus.call_sync(
-                BUS_PPD,
+                dueno,
                 OBJ_PPD,
                 IFACE_PROPS,
                 "Get",
@@ -499,16 +542,19 @@ class ServicioTermico:
                 1500,
                 None,
             )
-            return str(res.unpack()[0])
+            return res.unpack()[0] == "balanced"
         except GLib.Error:
-            return None
+            return False
 
     def _tomar_hold(self) -> bool:
         if self.cookie is not None:
             return True
+        dueno = self._ppd.get_name_owner() if self._ppd is not None else None
+        if dueno is None or not self._confirmar_balanced(dueno):
+            return False
         try:
             res = self.bus.call_sync(
-                BUS_PPD,
+                dueno,
                 OBJ_PPD,
                 IFACE_PPD,
                 "HoldProfile",
@@ -525,6 +571,7 @@ class ServicioTermico:
                 2000,
                 None,
             )
+            self._dueno_hold = dueno
             self.cookie = int(res.unpack()[0])
             return True
         except GLib.Error:
@@ -532,12 +579,12 @@ class ServicioTermico:
             return False
 
     def _liberar_hold(self) -> None:
-        cookie = self.cookie
-        self.cookie = None
-        if cookie is not None:
+        cookie, dueno = self.cookie, self._dueno_hold
+        self.cookie = self._dueno_hold = None
+        if cookie is not None and dueno is not None:
             try:
                 self.bus.call_sync(
-                    BUS_PPD,
+                    dueno,
                     OBJ_PPD,
                     IFACE_PPD,
                     "ReleaseProfile",
@@ -569,8 +616,8 @@ class ServicioTermico:
         _user_data: object,
     ) -> None:
         cookie_soltada = int(parameters.unpack()[0])
-        if self.cookie is not None and cookie_soltada == self.cookie:
-            self.cookie = None
+        if self.cookie is not None and cookie_soltada == self.cookie and _sender == self._dueno_hold:
+            self.cookie = self._dueno_hold = None
             ahora = GLib.get_monotonic_time() / 1_000_000.0
             self.control.al_soltar_externo(ahora)
             self.hw.escribir_estado("normal")
@@ -598,6 +645,10 @@ class ServicioTermico:
             return True
         perfil_ppd = self._leer_perfil_ppd()
         if perfil_ppd is None:
+            self.control.desde_baja_carga = None
+            if self.control.sosteniendo:
+                self.control.al_soltar_externo(GLib.get_monotonic_time() / 1_000_000.0)
+                self._liberar_hold()
             return True
 
         lectura = Lectura(

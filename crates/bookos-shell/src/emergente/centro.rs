@@ -3210,18 +3210,20 @@ fn salidas_de_audio(audio: &serde_json::Value) -> Vec<OpcionSalida> {
         let bajo = nombre.to_lowercase();
         let puerto = s["activePort"].as_str().unwrap_or_default().to_lowercase();
         let descripcion = s["description"].as_str().unwrap_or(nombre);
-        let (titulo, via, glifo) = if let Some(codec) = s["codec"].as_str() {
-            // BASC se anuncia a 24 bits por decisión de producto: es la
-            // precisión de su codificador de rango, no del audio (ver basc/docs).
-            let bits = if codec.eq_ignore_ascii_case("basc") {
-                Some(24)
+        let codec = s["codec"].as_str().map(str::trim).filter(|c| !c.is_empty());
+        let es_bluetooth =
+            codec.is_some() || bajo.starts_with("bluez_output.") || bajo.starts_with("bluez_sink.");
+        let (titulo, via, glifo) = if es_bluetooth {
+            let via = if let Some(codec) = codec {
+                let codec = codec.to_uppercase();
+                // `spec` describe las muestras PCM que recibe el sumidero.
+                // No informa de la precisión ni la calidad del códec por radio.
+                match bits_de(s["spec"].as_str().unwrap_or_default()) {
+                    Some(b) => format!("Bluetooth · {codec} · PCM {b} bits"),
+                    None => format!("Bluetooth · {codec}"),
+                }
             } else {
-                bits_de(s["spec"].as_str().unwrap_or_default())
-            };
-            let codec = codec.to_uppercase();
-            let via = match bits {
-                Some(b) => format!("Bluetooth · {codec} · {b} bits"),
-                None => format!("Bluetooth · {codec}"),
+                "Bluetooth".to_owned()
             };
             let glifo = if descripcion.to_lowercase().contains("buds") {
                 "buds"
@@ -3266,16 +3268,16 @@ fn salidas_de_audio(audio: &serde_json::Value) -> Vec<OpcionSalida> {
     lista
 }
 
-/// Los bits del formato de un sumidero (`s16le 2ch 48000Hz` → 16).
+/// Bits de las muestras PCM del sumidero (`s16le 2ch 48000Hz` → 16).
 // añadido en la 0.2.2
 fn bits_de(spec: &str) -> Option<u32> {
-    let formato = spec.split_whitespace().next()?;
-    let cifras: String = formato
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    cifras.parse().ok()
+    match spec.split_whitespace().next()? {
+        "u8" => Some(8),
+        "s16le" | "s16be" => Some(16),
+        "s24le" | "s24be" | "s24-32le" | "s24-32be" => Some(24),
+        "s32le" | "s32be" | "float32le" | "float32be" => Some(32),
+        _ => None,
+    }
 }
 
 /// Una salida de audio que se puede elegir.
@@ -3285,7 +3287,7 @@ struct OpcionSalida {
     /// El sumidero de PipeWire, para `pactl set-default-sink`.
     sink: String,
     titulo: String,
-    /// Cómo llega: «Bluetooth · BASC · 24 bits», «Del portátil»…
+    /// Cómo llega: «Bluetooth · AAC · PCM 16 bits», «Del portátil»…
     via: String,
     glifo: &'static str,
     actual: bool,
@@ -3710,12 +3712,12 @@ mod tests {
         assert_eq!(c.sonando.as_ref().expect("hay música").posicion, Some(10));
     }
 
-    fn salidas_buds_basc() -> Vec<OpcionSalida> {
+    fn salidas_buds_aac() -> Vec<OpcionSalida> {
         vec![
             OpcionSalida {
                 sink: "bluez_output.buds".into(),
                 titulo: "Buds3 Pro".into(),
-                via: "Bluetooth · BASC · 24 bits".into(),
+                via: "Bluetooth · AAC · PCM 16 bits".into(),
                 glifo: "buds",
                 actual: true,
             },
@@ -3762,7 +3764,7 @@ mod tests {
     fn grande_con_flac() -> Centro {
         let mut c = Centro::new();
         c.sonando = Some(sonando_flac());
-        c.salidas = salidas_buds_basc();
+        c.salidas = salidas_buds_aac();
         c.aleatorio = Some(false);
         c.repetir = Some(medios::Repetir::No);
         c.extras.favorito = Some(false);
@@ -3797,7 +3799,7 @@ mod tests {
         assert_eq!(origen, ("musica", "FLAC".into(), "24 bits · 96 kHz".into()));
         assert_eq!(
             destino,
-            ("buds", "Buds3 Pro".into(), "BASC · 24 bits".into())
+            ("buds", "Buds3 Pro".into(), "AAC · PCM 16 bits".into())
         );
     }
 
@@ -3945,10 +3947,10 @@ mod tests {
                  "ports": [{"availability": "not available"}]},
                 {"name": "alsa_output.x.HiFi__Speaker__sink", "description": "Speaker", "isDefault": true,
                  "ports": [{"availability": "availability unknown"}]},
-                {"name": "bluez_output.AA.1", "description": "Buds3 Pro de Evelyn", "codec": "basc",
-                 "spec": "float32le 2ch 48000Hz", "isDefault": false},
-                {"name": "bluez_output.BB.1", "description": "WH-1000XM5", "codec": "aac",
-                 "spec": "s16le 2ch 48000Hz", "isDefault": false}
+                {"name": "bluez_output.AA.1", "description": "Buds3 Pro", "codec": "aac",
+                 "spec": "s16le 2ch 48000Hz", "isDefault": false},
+                {"name": "bluez_output.BB.1", "description": "WH-1000XM5", "codec": "ldac",
+                 "spec": "float32le 2ch 48000Hz", "isDefault": false}
             ]
         });
         let lista = salidas_de_audio(&audio);
@@ -3965,19 +3967,38 @@ mod tests {
                     "volumen-alto",
                     true
                 ),
+                ("Buds3 Pro", "Bluetooth · AAC · PCM 16 bits", "buds", false),
                 (
-                    "Buds3 Pro de Evelyn",
-                    "Bluetooth · BASC · 24 bits",
-                    "buds",
+                    "WH-1000XM5",
+                    "Bluetooth · LDAC · PCM 32 bits",
+                    "casco",
                     false
                 ),
-                ("WH-1000XM5", "Bluetooth · AAC · 16 bits", "casco", false),
             ]
         );
         assert_eq!(
             lista[0].sink, "alsa_output.x.HiFi__Speaker__sink",
             "se queda el que está en uso"
         );
+    }
+
+    #[test]
+    fn el_codec_es_opcional_y_el_formato_pcm_no_se_inventa() {
+        let audio = serde_json::json!({"sinks": [
+            {"name": "bluez_output.a.1", "description": "Salida externa",
+             "codec": " x-lab ", "spec": "desconocido24 2ch 48000Hz"},
+            {"name": "bluez_sink.b.1", "description": "Auriculares sin códec",
+             "codec": " "},
+            {"name": "bluez_output.c.1", "description": "Auriculares sin metadatos"}
+        ]});
+        let salidas = salidas_de_audio(&audio);
+        assert_eq!(salidas.len(), 3);
+        assert_eq!(salidas[0].via, "Bluetooth · X-LAB");
+        assert_eq!(salidas[1].titulo, "Auriculares sin códec");
+        assert_eq!(salidas[1].via, "Bluetooth");
+        assert_eq!(salidas[2].titulo, "Auriculares sin metadatos");
+        assert_eq!(salidas[2].via, "Bluetooth");
+        assert_eq!(bits_de("s24-32be 2ch 48000Hz"), Some(24));
     }
 
     #[test]

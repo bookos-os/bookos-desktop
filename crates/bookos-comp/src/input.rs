@@ -955,7 +955,13 @@ fn remapeada(state: &mut BookosComp, accion: crate::keybinds::Accion) {
 // 0.1.0
 fn capturar(state: &mut BookosComp, evdev: u32) -> bool {
     const MODIFICADORES: [u32; 8] = [29, 97, 42, 54, 56, 100, 125, 126];
-    if MODIFICADORES.contains(&evdev) || state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
+    if crate::polkit::autenticacion_activa(state)
+        || state.shell.as_ref().is_none_or(|s| s.esta_bloqueado())
+    {
+        state.captura_tecla = None;
+        return false;
+    }
+    if MODIFICADORES.contains(&evdev) {
         return false;
     }
     let Some(destino) = state.captura_tecla.take() else {
@@ -1828,7 +1834,8 @@ pub(crate) fn toque_abajo_normal(
                 if state.toque_titulo_pendiente.is_some() {
                     // Un segundo dedo invalida el posible arrastre de título (p. ej. pellizco o scroll).
                     state.toque_titulo_pendiente = None;
-                } else if state.arrastre.is_none()
+                } else if state.contactos.es_dedo_unico(slot)
+                    && state.arrastre.is_none()
                     && !es_capa
                     && !crate::ventanas::completa(&window)
                     && !crate::decoracion::decorada(&window)
@@ -3275,15 +3282,25 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
     // miraba la x, así que llevar el ratón al borde de **cualquier** monitor
     // sacaba la barra oculta de la principal.
     let mut repintar = false;
-    if let Some(shell) = state.shell.as_ref() {
+    let candidato = state.shell.as_ref().and_then(|shell| {
         let (ancho, alto) = shell.area_principal();
         let escala = shell.escala_principal();
         let dentro =
             location.x >= 0.0 && location.y >= 0.0 && location.x < ancho && location.y < alto;
-        if dentro {
-            let fisico = (location.x * escala, location.y * escala);
-            for cual in [crate::shell::Barra::Panel, crate::shell::Barra::Dock] {
-                if let Some(shell) = state.shell.as_mut() {
+        let fisico = (location.x * escala, location.y * escala);
+        (dentro && shell.puede_reclamar_barra(fisico.1)).then_some(fisico)
+    });
+    if let Some(fisico) = candidato {
+        let completa = state
+            .space
+            .output_under(location)
+            .next()
+            .is_some_and(|salida| state.hay_pantalla_completa_en(salida));
+        if let Some(shell) = state.shell.as_mut() {
+            if completa {
+                shell.cancelar_reclamo_barras();
+            } else {
+                for cual in [crate::shell::Barra::Panel, crate::shell::Barra::Dock] {
                     repintar |= shell.reclamada(cual, fisico);
                 }
             }

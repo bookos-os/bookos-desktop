@@ -40,6 +40,10 @@ enum ErrorPolkit {
     Failed(String),
 }
 
+pub(crate) fn autenticacion_activa(state: &crate::state::BookosComp) -> bool {
+    state.polkit.activa.is_some()
+}
+
 pub enum ResultadoAuth {
     Autorizado,
     Cancelado,
@@ -331,7 +335,12 @@ impl Agente {
         details: HashMap<String, String>,
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> Result<(), ErrorPolkit> {
+        if !crate::portal::de_autoridad_dbus(conexion, &cabecera, BUS_POLKIT).await {
+            return Err(ErrorPolkit::Failed("Untrusted authentication authority".into()));
+        }
         let uid_propio = unsafe { libc::geteuid() };
         let identidades = resolver_identidades(&identities, uid_propio);
         if identidades.is_empty() {
@@ -376,8 +385,15 @@ impl Agente {
         }
     }
 
-    fn cancel_authentication(&self, cookie: String) {
-        let _ = self.canal.send(Aviso::Cancelar { cookie });
+    async fn cancel_authentication(
+        &self,
+        cookie: String,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
+    ) {
+        if crate::portal::de_autoridad_dbus(conexion, &cabecera, BUS_POLKIT).await {
+            let _ = self.canal.send(Aviso::Cancelar { cookie });
+        }
     }
 }
 
@@ -793,6 +809,7 @@ fn spawn_helper_para(activa: &mut Activa, canal: &Sender<Aviso>) -> bool {
 }
 
 fn activar_peticion(state: &mut crate::state::BookosComp, p: Pendiente) {
+    state.captura_tecla = None;
     if state
         .shell
         .as_ref()

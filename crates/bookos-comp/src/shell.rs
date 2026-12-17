@@ -995,7 +995,7 @@ impl ShellHost {
         }
         .max(BORDE_SENSIBLE);
         let barra = self.barra_mut(cual);
-        if barra.modo != Visibilidad::Esquivando {
+        if barra.modo != Visibilidad::Esquivando || !barra.escondida {
             return false;
         }
         // Dos zonas distintas, y esa es la clave de que se pueda usar:
@@ -1016,6 +1016,33 @@ impl ShellHost {
         barra.arrancar();
         barra.pedida = pedida;
         true
+    }
+
+    /// Solo consultamos el estado de las ventanas si un borde puede cambiar
+    /// de visibilidad; el movimiento normal del puntero no necesita recorrerlas.
+    pub(crate) fn puede_reclamar_barra(&self, y: f64) -> bool {
+        let alto = f64::from(self.screen.1);
+        [(&self.panel_barra, y), (&self.dock_barra, alto - y)]
+            .into_iter()
+            .any(|(barra, distancia)| {
+                barra.modo == Visibilidad::Esquivando
+                    && barra.escondida
+                    && (barra.pedida || distancia <= BORDE_SENSIBLE)
+            })
+    }
+
+    pub(crate) fn cancelar_reclamo_barras(&mut self) {
+        for cual in [Barra::Panel, Barra::Dock] {
+            if !self.retenida_por_emergente(cual) && !self.barra_con_foco(cual) {
+                let barra = self.barra_mut(cual);
+                if barra.pedida {
+                    barra.pedida = false;
+                    // En fullscreen ya no se dibuja: no arrancar una animación
+                    // invisible que siga pidiendo fotogramas durante el juego.
+                    barra.desde_fraccion = barra.destino();
+                }
+            }
+        }
     }
 
     pub(crate) fn barra_visible_tactil(&self, cual: Barra, completa: bool) -> bool {
@@ -1149,6 +1176,9 @@ impl ShellHost {
         // que arrancar la transición no la hace parpadear: acaba donde estaba.
         barra.arrancar();
         barra.escondida = hay_ventana;
+        if !hay_ventana {
+            barra.pedida = false;
+        }
         true
     }
 
@@ -8976,6 +9006,24 @@ mod tests {
             "la franja del dock fantasma se tragaba el clic"
         );
         assert_eq!(host.pulsar(x, y), None);
+    }
+
+    #[test]
+    fn reclamar_barras_no_anima_el_escritorio_vacio_ni_el_fullscreen() {
+        let mut host = ShellHost::new(1280, 800, 1.0, Some(bookos_shell::Config::default()));
+        host.alternar_visibilidad(Barra::Panel);
+        host.estorbada(Barra::Panel, false);
+        assert!(!host.puede_reclamar_barra(2.0));
+        assert!(!host.reclamada(Barra::Panel, (640.0, 2.0)));
+
+        host.estorbada(Barra::Panel, true);
+        assert!(host.puede_reclamar_barra(2.0));
+        assert!(host.reclamada(Barra::Panel, (640.0, 2.0)));
+        assert!(host.puede_reclamar_barra(400.0));
+        host.cancelar_reclamo_barras();
+        assert_eq!(host.panel_barra.destino(), 1.0);
+        assert!(!host.panel_barra.animando());
+        assert!(!host.puede_reclamar_barra(400.0));
     }
 
     /// Cerrar una tarjeta pulsando fuera devuelve el panel a su sitio sin

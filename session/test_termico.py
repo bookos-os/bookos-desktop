@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 
 def cargar_modulo():
@@ -151,6 +152,60 @@ class TestControlTermico(unittest.TestCase):
         self.assertIsNone(ctrl.evaluar(lectura(), 109.0))
         self.assertIsNone(ctrl.evaluar(lectura(), 110.0))
         self.assertIsInstance(ctrl.evaluar(lectura(), 125.0), bt.ActivarSilencio)
+
+
+class TestAutonomia(unittest.TestCase):
+    def test_sin_perfil_silencioso_anunciado_no_toma_hold(self):
+        for choices in ((), ("balanced", "performance")):
+            ctrl = bt.ControlTermico()
+            for t in (0, 15, 30):
+                self.assertIsNone(ctrl.evaluar(lectura(choices=choices), t))
+            self.assertFalse(ctrl.sosteniendo)
+
+    def test_perder_perfil_anunciado_libera_hold(self):
+        ctrl = bt.ControlTermico()
+        ctrl.evaluar(lectura(), 0)
+        ctrl.evaluar(lectura(), 15)
+        self.assertIsInstance(ctrl.evaluar(lectura(choices=()), 18), bt.SoltarSilencio)
+
+    def test_datos_estables_no_consultan_bus_y_respetan_cambios(self):
+        s = object.__new__(bt.ServicioTermico)
+        s.bus = Mock()
+        s._ppd = Mock()
+        s._ppd.get_name_owner.return_value = ":1.5"
+        dato = s._ppd.get_cached_property.return_value
+        dato.unpack.return_value = "balanced"
+        for _ in range(20):
+            self.assertEqual(s._leer_perfil_ppd(), "balanced")
+        dato.unpack.return_value = "performance"
+        self.assertEqual(s._leer_perfil_ppd(), "performance")
+        s._ppd.get_cached_property.return_value = None
+        self.assertIsNone(s._leer_perfil_ppd())
+        s._ppd.get_name_owner.return_value = None
+        self.assertIsNone(s._leer_perfil_ppd())
+        s.bus.call_sync.assert_not_called()
+
+    def test_hold_manual_y_cambio_de_dueno(self):
+        s = object.__new__(bt.ServicioTermico)
+        s._ppd = Mock()
+        s._ppd.get_name_owner.return_value = ":1.5"
+        s.bus, s.hw, s.control = Mock(), Mock(), bt.ControlTermico()
+        s.cookie = s._dueno_hold = None
+        with patch.object(bt, "GLib", Mock()), patch.object(bt, "Gio", Mock()):
+            s.bus.call_sync.return_value.unpack.return_value = ("performance",)
+            self.assertFalse(s._tomar_hold())
+            self.assertEqual([x.args[3] for x in s.bus.call_sync.call_args_list], ["Get"])
+            s.bus.call_sync.reset_mock()
+            s.bus.call_sync.return_value.unpack.side_effect = [("balanced",), (10,)]
+            self.assertTrue(s._tomar_hold())
+            self.assertEqual([x.args[3] for x in s.bus.call_sync.call_args_list], ["Get", "HoldProfile"])
+            self.assertEqual(s._dueno_hold, ":1.5")
+            s._ppd.get_name_owner.return_value = ":1.8"
+            with patch.object(bt.GLib, "get_monotonic_time", return_value=3_000_000):
+                s._on_dueno_ppd(s._ppd, None)
+            self.assertIsNone(s.cookie)
+            s._liberar_hold()
+            self.assertNotIn("ReleaseProfile", [x.args[3] for x in s.bus.call_sync.call_args_list])
 
 
 class TestSysfsHelpers(unittest.TestCase):

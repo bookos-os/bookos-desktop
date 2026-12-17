@@ -10,6 +10,7 @@ use crate::state::BookosComp;
 
 const TIEMPO_BARRA: Duration = Duration::from_secs(3);
 const UMBRAL: f64 = 10.0;
+const DOMINIO_HORIZONTAL: f64 = 1.25;
 type Punto = Point<f64, Logical>;
 
 fn pantalla_completa(state: &BookosComp) -> Option<bool> {
@@ -107,19 +108,37 @@ impl Contactos {
         if self.dedos.len() == 3 && !self.consumidos {
             // El gesto comienza al apoyar el tercer dedo, aunque los otros
             // dos ya estuvieran desplazando contenido dentro de la aplicación.
-            for (_, origen, actual) in &mut self.dedos {
-                *origen = *actual;
-            }
-            self.inicio_tiempo = time;
+            self.reanclar(time);
         }
         self.consumidos
     }
 
-    fn actualizar_sin_gesto(&mut self, slot: TouchSlot, punto: Punto) {
-        if let Some(d) = self.dedos.iter_mut().find(|(s, _, _)| *s == slot) {
-            d.1 = punto;
-            d.2 = punto;
+    fn reanclar(&mut self, time: u32) {
+        for (_, origen, actual) in &mut self.dedos {
+            *origen = *actual;
         }
+        self.inicio_tiempo = time;
+    }
+
+    pub(crate) fn es_dedo_unico(&self, slot: TouchSlot) -> bool {
+        matches!(self.dedos.as_slice(), [(s, _, _)] if *s == slot)
+    }
+
+    fn puede_evaluar(&self) -> bool {
+        self.escritorio.is_some() || (!self.consumidos && self.dedos.len() == 3)
+    }
+
+    fn actualizar(&mut self, slot: TouchSlot, punto: Punto) -> Option<usize> {
+        let (indice, (_, _, actual)) = self
+            .dedos
+            .iter_mut()
+            .enumerate()
+            .find(|(_, (s, _, _))| *s == slot)?;
+        if *actual == punto {
+            return None;
+        }
+        *actual = punto;
+        Some(indice)
     }
 
     fn mover(
@@ -129,35 +148,41 @@ impl Contactos {
         ancho: f64,
         time: u32,
     ) -> Option<(bool, f32)> {
-        self.dedos.iter_mut().find(|(s, _, _)| *s == slot)?.2 = punto;
+        let indice = self.actualizar(slot, punto)?;
+        if indice >= 3 || !self.puede_evaluar() {
+            return None;
+        }
         let [(_, a, x), (_, b, y), (_, c, z), ..] = self.dedos.as_slice() else {
             return None;
         };
-        let d = ((*x - *a) + (*y - *b) + (*z - *c)).downscale(3.0);
+        let deltas = [*x - *a, *y - *b, *z - *c];
+        let d = (deltas[0] + deltas[1] + deltas[2]).downscale(3.0);
         let inicio = self.escritorio.is_none();
+        // La intención es común a los tres dedos. El centro por sí solo
+        // confunde una mano quieta (o un pellizco) y un dedo que se desplaza.
+        // Después de reconocer el eje se puede corregir y volver hacia atrás.
         if inicio
-            && (self.consumidos
-                || self.dedos.len() != 3
-                || d.x.abs() < UMBRAL
-                || d.x.abs() < d.y.abs() * 1.25
-                || [x.x - a.x, y.x - b.x, z.x - c.x]
-                    .iter()
-                    .any(|dx| dx * d.x.signum() <= 0.0))
+            && !deltas.iter().all(|delta| {
+                delta.x * d.x.signum() >= UMBRAL
+                    && delta.x.abs() >= delta.y.abs() * DOMINIO_HORIZONTAL
+            })
         {
             return None;
         }
         let progreso = (-d.x / (ancho.max(1.0) * 0.38)) as f32;
-        let inicio_us = u64::from(self.inicio_tiempo) * 1000;
+        // libinput entrega milisegundos u32: medir desde el inicio conserva el
+        // orden de las muestras aunque el reloj dé la vuelta durante el gesto.
+        let tiempo_us = u64::from(time.wrapping_sub(self.inicio_tiempo)) * 1000;
         let gesto = self.escritorio.get_or_insert_with(|| {
             let mut velocidad = Velocidad::default();
-            velocidad.anotar(inicio_us, 0.0);
+            velocidad.anotar(0, 0.0);
             Deslizamiento {
                 progreso: 0.0,
                 velocidad,
             }
         });
         gesto.progreso = progreso;
-        gesto.velocidad.anotar(u64::from(time) * 1000, progreso);
+        gesto.velocidad.anotar(tiempo_us, progreso);
         self.consumidos = true;
         Some((inicio, progreso))
     }
@@ -169,10 +194,7 @@ impl Contactos {
         if self.dedos.is_empty() {
             self.consumidos = false;
         } else if self.escritorio.is_none() && !self.consumidos && self.dedos.len() == 3 {
-            for (_, origen, actual) in &mut self.dedos {
-                *origen = *actual;
-            }
-            self.inicio_tiempo = time;
+            self.reanclar(time);
         }
         let suelta = nuestro.then(|| self.terminar(time, false)).flatten();
         (consumido, suelta)
@@ -186,7 +208,7 @@ impl Contactos {
             velocidad: if cancelada {
                 0.0
             } else {
-                gesto.velocidad.al_soltar(u64::from(time) * 1000)
+                gesto.velocidad.al_soltar(u64::from(time.wrapping_sub(self.inicio_tiempo)) * 1000)
             },
             cancelada,
         })
@@ -199,7 +221,10 @@ pub(crate) fn mover_escritorio(
     punto: Punto,
     time: u32,
 ) -> bool {
-    if state.contactos.dedos.len() < 3 {
+    if !state.contactos.puede_evaluar() {
+        // El cliente sigue recibiendo el toque. Si se apoya entonces un tercer
+        // dedo, su nueva referencia debe usar las posiciones actuales.
+        state.contactos.actualizar(slot, punto);
         return state.contactos.consumidos;
     }
     let habilitado = state.vista_tactil.is_none()
@@ -209,10 +234,13 @@ pub(crate) fn mover_escritorio(
         && !state.shell.as_ref().is_some_and(|s| {
             s.esta_bloqueado() || s.hay_captura() || s.hay_conmutador() || s.hay_emergente()
         });
-    if state.contactos.escritorio.is_some() || habilitado {
-        let ancho = crate::input::salida_tactil(state)
+    let ancho = habilitado
+        .then(|| crate::input::salida_tactil(state)
             .and_then(|o| state.space.output_geometry(o))
-            .map_or(1.0, |r| f64::from(r.size.w).max(1.0));
+            .map(|r| f64::from(r.size.w)))
+        .flatten()
+        .filter(|ancho| *ancho > 0.0);
+    if let Some(ancho) = ancho {
         if let Some((inicio, progreso)) = state.contactos.mover(slot, punto, ancho, time) {
             if inicio {
                 crate::input::cancelar_toques_cliente(state, time);
@@ -222,7 +250,11 @@ pub(crate) fn mover_escritorio(
             crate::escritorios::seguir_dedos(state, progreso);
         }
     } else {
-        state.contactos.actualizar_sin_gesto(slot, punto);
+        state.contactos.actualizar(slot, punto);
+        if let Some(suelta) = state.contactos.terminar(time, true) {
+            crate::escritorios::soltar_dedos(state, suelta);
+        }
+        state.contactos.reanclar(time);
     }
     state.contactos.consumidos
 }
@@ -281,6 +313,74 @@ mod tests {
         assert!(matches!(contactos.soltar(b, 150), (true, None)));
         assert!(matches!(contactos.soltar(c, 150), (true, None)));
         assert!(!contactos.apoyar(a, (320.0, 400.0).into(), 200));
+    }
+
+    #[test]
+    fn el_tercer_dedo_no_hereda_el_desplazamiento_de_un_scroll() {
+        let mut contactos = Contactos::default();
+        let [a, b, c] = [0, 1, 2].map(|i| TouchSlot::from(Some(i)));
+        assert!(!contactos.apoyar(a, (100.0, 300.0).into(), 10));
+        assert!(contactos.es_dedo_unico(a));
+        assert!(!contactos.apoyar(b, (200.0, 300.0).into(), 11));
+        assert!(!contactos.es_dedo_unico(a));
+        assert!(!contactos.puede_evaluar());
+        // En producción la ruta de uno o dos dedos solo actualiza la posición.
+        contactos.actualizar(a, (150.0, 300.0).into());
+        contactos.actualizar(b, (250.0, 300.0).into());
+        assert!(!contactos.apoyar(c, (350.0, 300.0).into(), 20));
+        for (slot, x) in [(a, 150.0), (b, 250.0), (c, 350.0)] {
+            assert!(contactos.mover(slot, (x + 2.0, 300.0).into(), 1000.0, 30).is_none());
+        }
+        assert!(!contactos.consumidos);
+        assert!(contactos.mover(a, (165.0, 300.0).into(), 1000.0, 40).is_none());
+        assert!(contactos.mover(b, (265.0, 300.0).into(), 1000.0, 40).is_none());
+        assert!(matches!(
+            contactos.mover(c, (365.0, 300.0).into(), 1000.0, 40),
+            Some((true, progreso)) if progreso < 0.0
+        ));
+    }
+
+    #[test]
+    fn un_dedo_rapido_no_convierte_pellizco_o_scroll_en_cambio_de_escritorio() {
+        let mut contactos = Contactos::default();
+        let [a, b, c] = [0, 1, 2].map(|i| TouchSlot::from(Some(i)));
+        for (slot, x) in [(a, 100.0), (b, 200.0), (c, 300.0)] {
+            contactos.apoyar(slot, (x, 300.0).into(), 10);
+        }
+        assert!(contactos.mover(a, (160.0, 300.0).into(), 1000.0, 20).is_none());
+        assert!(contactos.mover(b, (202.0, 300.0).into(), 1000.0, 20).is_none());
+        assert!(contactos.mover(c, (302.0, 300.0).into(), 1000.0, 20).is_none());
+        assert!(contactos.mover(b, (221.0, 331.0).into(), 1000.0, 30).is_none());
+        assert!(contactos.mover(c, (321.0, 300.0).into(), 1000.0, 30).is_none());
+        assert!(!contactos.consumidos);
+        assert!(contactos.mover(b, (233.0, 331.0).into(), 1000.0, 30).is_none());
+        assert!(matches!(contactos.soltar(c, 40), (false, None)));
+    }
+
+    #[test]
+    fn un_cuarto_contacto_no_avanza_el_gesto_y_el_reloj_puede_dar_la_vuelta() {
+        let mut contactos = Contactos::default();
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| TouchSlot::from(Some(i)));
+        let inicio = u32::MAX - 25;
+        for (slot, x) in [(a, 100.0), (b, 200.0), (c, 300.0)] {
+            contactos.apoyar(slot, (x, 300.0).into(), inicio);
+        }
+        for (slot, x) in [(a, 80.0), (b, 180.0)] {
+            assert!(contactos.mover(slot, (x, 300.0).into(), 1000.0, u32::MAX - 5).is_none());
+        }
+        let Some((true, avance)) = contactos.mover(c, (280.0, 300.0).into(), 1000.0, u32::MAX - 5) else {
+            panic!("debe comenzar el barrido");
+        };
+        assert!(contactos.apoyar(d, (400.0, 300.0).into(), u32::MAX - 3));
+        assert!(contactos.mover(d, (450.0, 300.0).into(), 1000.0, 2).is_none());
+        assert!(contactos.mover(a, (80.0, 300.0).into(), 1000.0, 2).is_none());
+        assert_eq!(contactos.escritorio.as_ref().unwrap().progreso, avance);
+        assert!(matches!(contactos.soltar(d, 3), (true, None)));
+        let (_, suelta) = contactos.soltar(c, 5);
+        let suelta = suelta.expect("solo uno de los tres dedos puede terminar el gesto");
+        assert!(suelta.velocidad > 0.0 && suelta.velocidad < 2.0);
+        assert!(matches!(contactos.soltar(a, 6), (true, None)));
+        assert!(matches!(contactos.soltar(b, 7), (true, None)));
     }
 
     #[test]

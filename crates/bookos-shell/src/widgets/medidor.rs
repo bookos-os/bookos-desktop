@@ -38,6 +38,47 @@ const TRAFICO_QUIETO: f64 = 2048.0;
 /// aportar información, y uno mayor deja el porcentaje de CPU obsoleto.
 const INTERVALO: Duration = Duration::from_secs(2);
 
+/// Los ticks de los otros widgets no cambian nuestro plazo. Un tick atrasado
+/// toma una sola muestra: no intentamos recuperar las que ya pasaron.
+#[derive(Default)]
+struct Cadencia {
+    ultima: Option<Instant>,
+}
+
+impl Cadencia {
+    fn falta(&self, ahora: Instant) -> Duration {
+        self.ultima.map_or(Duration::ZERO, |t| {
+            INTERVALO.saturating_sub(ahora.saturating_duration_since(t))
+        })
+    }
+
+    fn turno(&mut self, ahora: Instant) -> Instant {
+        if self.falta(ahora).is_zero() {
+            self.ultima = Some(ahora);
+        }
+        self.ultima.unwrap_or(ahora)
+    }
+}
+
+// Todos los medidores del hilo de UI comparten un plazo; uno nuevo puede
+// mostrar su primera lectura sin armar otro temporizador junto al de los demás.
+thread_local! {
+    static CADENCIA: std::cell::RefCell<Cadencia> = const {
+        std::cell::RefCell::new(Cadencia { ultima: None })
+    };
+}
+
+#[derive(Default)]
+struct Muestreo {
+    turno_leido: Option<Instant>,
+}
+
+impl Muestreo {
+    fn tomar(&mut self, turno: Instant) -> bool {
+        self.turno_leido.replace(turno) != Some(turno)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tipo {
     Monitor,
@@ -48,6 +89,7 @@ enum Tipo {
 pub struct Medidor {
     tipo: Tipo,
     texto: String,
+    muestreo: Muestreo,
     /// (total, ocioso) de `/proc/stat` en la lectura anterior: el uso de la CPU
     /// es la diferencia entre dos lecturas, no un valor que se pueda leer.
     cpu: Option<(u64, u64)>,
@@ -87,6 +129,7 @@ impl Medidor {
         let mut medidor = Self {
             tipo,
             texto: String::new(),
+            muestreo: Muestreo::default(),
             cpu: None,
             red: None,
             capas: match tipo {
@@ -164,6 +207,7 @@ impl Medidor {
             .ok()
             .and_then(|t| parsear_red(&t))
         else {
+            self.red = None; // Al reconectar no comparar con una interfaz que ya no existe.
             return (String::new(), vec![TENUE, TENUE]);
         };
         let ahora = Instant::now();
@@ -212,6 +256,10 @@ impl Widget for Medidor {
     // añadido en la 0.2.0
     // modified 0.2.4 -- también mueve el icono
     fn refrescar(&mut self) -> bool {
+        let turno = CADENCIA.with_borrow_mut(|reloj| reloj.turno(Instant::now()));
+        if !self.muestreo.tomar(turno) {
+            return false;
+        }
         let (texto, destinos) = self.leer();
         let animar = std::mem::replace(&mut self.dibujado, true);
         let antes = self.capas.as_ref().is_some_and(Capas::animando);
@@ -233,7 +281,7 @@ impl Widget for Medidor {
 
     // añadido en la 0.2.0
     fn proxima_alarma(&self) -> Option<Duration> {
-        Some(INTERVALO)
+        Some(CADENCIA.with_borrow(|reloj| reloj.falta(Instant::now())))
     }
 
     // añadido en la 0.2.0
@@ -347,42 +395,48 @@ fn parsear_red(texto: &str) -> Option<(u64, u64)> {
     hay.then_some((rx, tx))
 }
 
-fn lector_sensores() -> &'static (
-    std::sync::Mutex<(Option<i64>, Option<f64>)>,
-    std::sync::mpsc::SyncSender<()>,
-) {
-    use std::sync::{Mutex, OnceLock, mpsc};
-    static LECTOR: OnceLock<(Mutex<(Option<i64>, Option<f64>)>, mpsc::SyncSender<()>)> =
-        OnceLock::new();
-    LECTOR.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let estado = Mutex::new((None, None));
-        let _ = tx.try_send(());
+/// Cada tipo de sensor tiene su propio lector perezoso: mostrar los vatios
+/// no justifica sondear la temperatura, ni mostrar la CPU sondear la batería.
+struct Lector<T> {
+    estado: std::sync::Arc<std::sync::Mutex<Option<T>>>,
+    pedir: std::sync::mpsc::SyncSender<()>,
+}
+
+impl<T: Copy + Send + 'static> Lector<T> {
+    fn nuevo(nombre: &str, leer: fn() -> Option<T>) -> Self {
+        use std::sync::{Arc, Mutex, mpsc};
+        let estado = Arc::new(Mutex::new(None));
+        let compartido = Arc::clone(&estado);
+        let (pedir, rx) = mpsc::sync_channel::<()>(1);
         let _ = std::thread::Builder::new()
-            .name("bookos-medidor-ec".into())
+            .name(nombre.to_owned())
             .spawn(move || {
                 while rx.recv().is_ok() {
-                    let temp = temperatura_sincrona();
-                    let vatios = leer_consumo_sincrono();
-                    if let Some((mtx, _)) = LECTOR.get() {
-                        *mtx.lock().unwrap_or_else(|e| e.into_inner()) = (temp, vatios);
-                    }
+                    let valor = leer();
+                    *compartido.lock().unwrap_or_else(|e| e.into_inner()) = valor;
                 }
             });
-        (estado, tx)
-    })
+        Self { estado, pedir }
+    }
+
+    fn muestra(&self) -> Option<T> {
+        let _ = self.pedir.try_send(());
+        *self.estado.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 fn temperatura() -> Option<i64> {
-    let (mtx, tx) = lector_sensores();
-    let _ = tx.try_send(());
-    mtx.lock().unwrap_or_else(|e| e.into_inner()).0
+    static LECTOR: std::sync::OnceLock<Lector<i64>> = std::sync::OnceLock::new();
+    LECTOR
+        .get_or_init(|| Lector::nuevo("bookos-med-temp", temperatura_sincrona))
+        .muestra()
 }
 
 fn leer_consumo() -> Option<f64> {
-    let (mtx, tx) = lector_sensores();
-    let _ = tx.try_send(());
-    mtx.lock().unwrap_or_else(|e| e.into_inner()).1
+    static LECTOR: std::sync::OnceLock<Lector<f64>> = std::sync::OnceLock::new();
+    LECTOR
+        .get_or_init(|| Lector::nuevo("bookos-med-watt", leer_consumo_sincrono))
+        .muestra()
 }
 
 /// La temperatura que se enseña, en grados.
@@ -470,6 +524,55 @@ fn leer_consumo_sincrono() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sesenta_segundos_de_animacion_no_aceleran_los_sensores() {
+        let t = Instant::now();
+        let mut reloj = Cadencia::default();
+        let mut medidor = Muestreo::default();
+        let mut muestras = 0;
+        for i in 0..=1800 {
+            let ahora = t + Duration::from_nanos(i * 1_000_000_000 / 30);
+            if medidor.tomar(reloj.turno(ahora)) {
+                muestras += 1;
+            }
+        }
+        assert_eq!(muestras, 31); // Primera muestra inmediata y luego cada dos segundos.
+    }
+
+    #[test]
+    fn un_evento_temprano_no_pospone_la_alarma_ni_hay_rafaga_al_volver() {
+        let t = Instant::now();
+        let mut reloj = Cadencia::default();
+        let mut medidor = Muestreo::default();
+        assert_eq!(reloj.falta(t), Duration::ZERO);
+        assert!(medidor.tomar(reloj.turno(t)));
+        let parcial = t + Duration::from_millis(1700);
+        assert!(!medidor.tomar(reloj.turno(parcial)));
+        assert_eq!(reloj.falta(parcial), Duration::from_millis(300));
+        let tarde = t + Duration::from_secs(30);
+        assert!(medidor.tomar(reloj.turno(tarde)));
+        assert!(!medidor.tomar(reloj.turno(tarde)));
+        assert_eq!(reloj.falta(tarde), INTERVALO);
+    }
+
+    #[test]
+    fn dos_medidores_no_programan_dos_despertares() {
+        let t = Instant::now();
+        let mut reloj = Cadencia::default();
+        let (mut cpu, mut bateria) = (Muestreo::default(), Muestreo::default());
+        assert!(cpu.tomar(reloj.turno(t)));
+        // La batería se añade en caliente y se incorpora al plazo del panel.
+        assert!(bateria.tomar(reloj.turno(t + Duration::from_millis(700))));
+        assert_eq!(
+            reloj.falta(t + Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        let pulso = t + INTERVALO;
+        assert!(cpu.tomar(reloj.turno(pulso)));
+        assert!(bateria.tomar(reloj.turno(pulso + Duration::from_millis(1))));
+        assert!(!bateria.tomar(reloj.turno(pulso + Duration::from_millis(700))));
+    }
 
     #[test]
     fn el_uso_de_cpu_es_la_diferencia_entre_dos_lecturas() {

@@ -328,7 +328,7 @@ fn leer_cliente(
     let Some(elegido) = elegir_mime(&tipos) else {
         return;
     };
-    let Ok((lectura, escritura)) = smithay::reexports::rustix::pipe::pipe() else {
+    let Ok((lectura, escritura)) = pipe_portapapeles() else {
         return;
     };
     if let Err(err) = request_data_device_client_selection(&state.seat, elegido.mime.clone(), escritura)
@@ -374,7 +374,7 @@ fn leer_x11(
     let Some(xwm) = state.xwm.as_mut() else {
         return;
     };
-    let Ok((lectura, escritura)) = smithay::reexports::rustix::pipe::pipe() else {
+    let Ok((lectura, escritura)) = pipe_portapapeles() else {
         return;
     };
     if let Err(err) = xwm.send_selection(
@@ -932,5 +932,23 @@ mod tests {
         );
         assert_eq!(estado.entradas.len(), 3);
         assert!(estado.entradas[0].fijada);
+    }
+}
+
+fn pipe_portapapeles() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use smithay::reexports::rustix::pipe::{self, PipeFlags};
+    Ok(pipe::pipe_with(PipeFlags::CLOEXEC)?)
+}
+
+#[cfg(test)]
+#[test]
+fn los_descriptores_del_portapapeles_no_se_heredan() {
+    use std::os::fd::AsRawFd;
+    let (lectura, escritura) = pipe_portapapeles().unwrap();
+    for fd in [lectura, escritura] {
+        // SAFETY: el descriptor sigue vivo; F_GETFD no necesita tercer argumento.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
 }

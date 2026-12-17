@@ -309,13 +309,44 @@ async fn watch_bus(
             .build();
         if let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &c, Some(128)).await {
             let _ = tx.send(domain.into()).await;
-            while stream.next().await.is_some() {
+            while let Some(evento) = stream.next().await {
+                if domain == "bluetooth" && evento.as_ref().is_ok_and(solo_telemetria_radio) {
+                    continue;
+                }
                 let _ = tx.try_send(domain.into());
             }
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
+
+// El inventario no publica RSSI ni potencia de radio. No reconstruirlo por
+// cada anuncio de descubrimiento; ante mensajes desconocidos, resincronizar.
+fn solo_telemetria_radio(msg: &zbus::Message) -> bool {
+    let h = msg.header();
+    if h.interface().map(|n| n.as_str()) != Some("org.freedesktop.DBus.Properties")
+        || h.member().map(|n| n.as_str()) != Some("PropertiesChanged")
+    {
+        return false;
+    }
+    let body = msg.body();
+    type Cambio<'a> = (
+        &'a str,
+        std::collections::HashMap<&'a str, zbus::zvariant::Value<'a>>,
+        Vec<&'a str>,
+    );
+    let Ok((iface, cambiadas, invalidadas)) = body.deserialize::<Cambio<'_>>() else {
+        return false;
+    };
+    iface == "org.bluez.Device1"
+        && !(cambiadas.is_empty() && invalidadas.is_empty())
+        && cambiadas
+            .keys()
+            .copied()
+            .chain(invalidadas)
+            .all(|k| matches!(k, "RSSI" | "TxPower"))
+}
+
 // 0.1.0
 async fn watch_audio(tx: mpsc::Sender<Change>) {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -386,6 +417,84 @@ fn audio_event(line: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
+
+    fn propiedades(iface: &str, cambiadas: &[&str], invalidadas: &[&str]) -> zbus::Message {
+        let mapa: std::collections::HashMap<_, _> = cambiadas
+            .iter()
+            .map(|&k| (k, zbus::zvariant::Value::I16(-50)))
+            .collect();
+        zbus::Message::signal(
+            "/org/bluez/hci0/dev_01",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&(iface, mapa, invalidadas))
+        .unwrap()
+    }
+
+    #[test]
+    fn solo_se_omite_la_telemetria_de_radio_del_dispositivo() {
+        let dev = "org.bluez.Device1";
+        for (c, i) in [
+            (vec!["RSSI"], vec![]),
+            (vec![], vec!["TxPower"]),
+            (vec!["TxPower"], vec!["RSSI"]),
+        ] {
+            assert!(super::solo_telemetria_radio(&propiedades(dev, &c, &i)));
+        }
+        for campo in [
+            "Connected",
+            "Alias",
+            "Address",
+            "Trusted",
+            "Paired",
+            "Icon",
+            "PropiedadFutura",
+        ] {
+            assert!(!super::solo_telemetria_radio(&propiedades(
+                dev,
+                &["RSSI", campo],
+                &[]
+            )));
+            assert!(!super::solo_telemetria_radio(&propiedades(
+                dev,
+                &["TxPower"],
+                &[campo]
+            )));
+        }
+        assert!(!super::solo_telemetria_radio(&propiedades(dev, &[], &[])));
+        assert!(!super::solo_telemetria_radio(&propiedades(
+            "org.bluez.Adapter1",
+            &["Powered"],
+            &[]
+        )));
+        assert!(!super::solo_telemetria_radio(&propiedades(
+            "org.bluez.Battery1",
+            &["Percentage"],
+            &[]
+        )));
+        assert!(!super::solo_telemetria_radio(&propiedades(
+            "org.bluez.Battery1",
+            &["RSSI"],
+            &[]
+        )));
+    }
+
+    #[test]
+    fn altas_bajas_y_senales_desconocidas_resincronizan() {
+        for (iface, miembro) in [
+            ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded"),
+            ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved"),
+            ("org.freedesktop.DBus.Properties", "PropertiesChanged"), // cuerpo no reconocido
+        ] {
+            let msg = zbus::Message::signal("/", iface, miembro)
+                .unwrap()
+                .build(&())
+                .unwrap();
+            assert!(!super::solo_telemetria_radio(&msg));
+        }
+    }
     #[test]
     fn queries_do_not_trigger_new_queries() {
         assert!(!super::audio_event("Event 'new' on client #123"));

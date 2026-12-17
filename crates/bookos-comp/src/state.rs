@@ -1137,7 +1137,7 @@ impl BookosComp {
     /// 48 Hz; en batería tras 1,5 s sin entrada ni animaciones ni pantalla
     /// completa baja a 60 Hz estilo ProMotion.
     // añadido en la 0.2.4
-    pub fn refresco_max_efectivo(&self) -> u32 {
+    pub fn refresco_max_efectivo(&self, animando: bool) -> u32 {
         let en_bateria = self.enchufado == Some(false);
         let inactivo = self
             .last_input
@@ -1147,8 +1147,8 @@ impl BookosComp {
             self.vrr_refresco_max,
             en_bateria,
             inactivo,
-            self.hay_animacion(),
-            self.hay_pantalla_completa(),
+            animando,
+            || self.hay_pantalla_completa(),
         )
     }
 
@@ -1170,11 +1170,10 @@ impl BookosComp {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        // Se le pasa la selección primaria para que un cliente de data-control
-        // pueda leer también esa, no solo el portapapeles: `wl-paste
-        // --primary` es justo para lo que existe el protocolo.
+        // La selección ordinaria ya se entrega al cliente enfocado. Reservar
+        // los protocolos de control global hasta tener un canal privilegiado.
         let data_control_state =
-            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| false);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&dh);
         let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
         // Linux CLOCK_MONOTONIC. DRM usa este mismo reloj cuando el driver
@@ -1197,7 +1196,7 @@ impl BookosComp {
         let pointer_gestures_state =
             smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let text_input_state = TextInputManagerState::new::<Self>(&dh);
-        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| true);
+        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| false);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
@@ -2068,6 +2067,8 @@ impl BookosComp {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Solo existe en la conexión privada que crea el grabador del shell.
+    pub(crate) salida_grabador: Option<smithay::output::Output>,
 }
 
 impl ClientData for ClientState {
@@ -2088,7 +2089,7 @@ pub(crate) fn refresco_vrr_objetivo(
     en_bateria: bool,
     inactivo: bool,
     animando: bool,
-    pantalla_completa: bool,
+    pantalla_completa: impl FnOnce() -> bool,
 ) -> u32 {
     let topar = |techo: u32| {
         if vrr_refresco_max > 0 {
@@ -2099,8 +2100,13 @@ pub(crate) fn refresco_vrr_objetivo(
     };
     if bajo_consumo {
         topar(48)
-    } else if en_bateria && inactivo && !animando && !pantalla_completa {
-        topar(60)
+    // Si el tope manual ya es <= 60 Hz, el resultado tampoco depende de
+    // las ventanas. Consultar fullscreen puede recorrer todas las salidas.
+    } else if en_bateria && inactivo && !animando
+        && (vrr_refresco_max == 0 || vrr_refresco_max > 60)
+        && !pantalla_completa()
+    {
+        60
     } else {
         vrr_refresco_max
     }
@@ -2111,18 +2117,31 @@ mod tests {
     use super::refresco_vrr_objetivo;
 
     #[test]
+    fn vrr_solo_consulta_las_ventanas_si_pueden_cambiar_el_tope() {
+        let no_consultar = || panic!("no hace falta recorrer las ventanas");
+        assert_eq!(refresco_vrr_objetivo(true, 0, true, true, false, no_consultar), 48);
+        assert_eq!(refresco_vrr_objetivo(false, 0, false, true, false, no_consultar), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, false, false, no_consultar), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, true, no_consultar), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 60, true, true, false, no_consultar), 60);
+        assert_eq!(refresco_vrr_objetivo(false, 40, true, true, false, no_consultar), 40);
+        assert_eq!(refresco_vrr_objetivo(false, 120, true, true, false, || true), 120);
+        assert_eq!(refresco_vrr_objetivo(false, 120, true, true, false, || false), 60);
+    }
+
+    #[test]
     fn vrr_adaptativo_baja_en_reposo_con_bateria_y_sube_al_interactuar() {
         // En CA o interactuando: sin límite adicional.
-        assert_eq!(refresco_vrr_objetivo(false, 0, false, true, false, false), 0);
-        assert_eq!(refresco_vrr_objetivo(false, 0, true, false, false, false), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, false, true, false, || false), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, false, false, || false), 0);
         // En batería, inactivo y sin animaciones ni pantalla completa: 60 Hz.
-        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, false, false), 60);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, false, || false), 60);
         // Animando o en pantalla completa recupera el refresco completo.
-        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, true, false), 0);
-        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, false, true), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, true, || false), 0);
+        assert_eq!(refresco_vrr_objetivo(false, 0, true, true, false, || true), 0);
         // Respeta un límite manual más bajo y el modo bajo consumo (48 Hz).
-        assert_eq!(refresco_vrr_objetivo(false, 50, true, true, false, false), 50);
-        assert_eq!(refresco_vrr_objetivo(true, 0, false, false, true, true), 48);
-        assert_eq!(refresco_vrr_objetivo(true, 36, true, true, false, false), 36);
+        assert_eq!(refresco_vrr_objetivo(false, 50, true, true, false, || false), 50);
+        assert_eq!(refresco_vrr_objetivo(true, 0, false, false, true, || true), 48);
+        assert_eq!(refresco_vrr_objetivo(true, 36, true, true, false, || false), 36);
     }
 }

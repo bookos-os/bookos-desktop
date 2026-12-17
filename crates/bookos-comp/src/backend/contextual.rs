@@ -283,7 +283,9 @@ pub(super) fn enviar_muestreados(
     estados: Option<&RenderElementStates>,
     periodo: std::time::Duration,
 ) {
-    let Some(estados) = estados else { return };
+    let Some(estados) = estados.filter(|estados| !estados.states.is_empty()) else {
+        return;
+    };
     for ventana in state.space.elements() {
         let mut muestreada = false;
         ventana.with_surfaces(|surface, _| {
