@@ -349,7 +349,7 @@ impl Drop for Conexion {
 /// por HCI el 12-11-2026: [1, 1 (ClientDeviceTypes::Samsung), 36 (SDK)].
 /// Antes se mandaba [1, 2 (Other), 34]. Se cambia para que los Buds traten al
 /// PC como a un móvil Samsung, por si el firmware ajusta algo según el
-/// cliente; sin comprobar todavía que cambie el sonido (basc/docs/research.md).
+/// cliente. Es un saludo del canal de control, no una selección de códec.
 const MANAGER_INFO: [u8; 3] = [1, 1, 36];
 
 // 0.1.0

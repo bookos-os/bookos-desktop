@@ -2197,10 +2197,38 @@ fn iniciar_grabacion(
         capacidades_grabacion(),
     );
 
-    let mut cmd = std::process::Command::new("wf-recorder");
+    let Some(salida_privada) = state.space.outputs()
+        .find(|o| salida.as_ref().is_some_and(|nombre| o.name() == *nombre))
+        .cloned()
+    else {
+        tracing::warn!("falta una salida activa para el grabador");
+        return;
+    };
+    if !state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()) {
+        return;
+    }
+    let Ok((servidor, cliente)) = std::os::unix::net::UnixStream::pair() else {
+        tracing::warn!("no se pudo abrir la conexión privada del grabador");
+        return;
+    };
+    let mut dh = state.display_handle.clone();
+    if let Err(err) = dh.insert_client(servidor, std::sync::Arc::new(crate::state::ClientState {
+        salida_grabador: Some(salida_privada),
+        ..Default::default()
+    })) {
+        tracing::warn!(%err, "no se pudo autorizar la conexión del grabador");
+        return;
+    }
+    // El descriptor solo se hereda en el proceso lanzado por el shell. Usar
+    // el binario de sistema evita conceder captura a un nombre sacado de PATH.
+    let mut cmd = std::process::Command::new("/usr/bin/wf-recorder");
     cmd.args(&args)
-        .env("WAYLAND_DISPLAY", &state.socket_name)
-        .stdin(Stdio::null())
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_AUDIT")
+        .env("WAYLAND_SOCKET", "0")
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(cliente)))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
@@ -3086,13 +3114,17 @@ fn echar_bloqueo(state: &mut BookosComp) -> bool {
 /// armará al reanudar en `reanudar_huella`).
 // añadido en la 0.2.3
 fn echar_bloqueo_con(state: &mut BookosComp, con_huella: bool) -> bool {
+    state.captura_tecla = None;
     crate::salvapantallas::retirar(state);
     if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
         return false;
     }
     // modificado en la 0.2.0 -- levantar los dedos bajo el bloqueo se filtra; no puede quedar un gesto sujeto.
     state.gestos = crate::gestos::Gestos::default();
-    state.cinco_dedos = crate::cinco_dedos::Cinco::default();
+    #[cfg(feature = "udev")]
+    {
+        state.cinco_dedos = crate::cinco_dedos::Cinco::default();
+    }
     crate::escritorios::terminar_todos(state);
     if state.cuentagotas {
         crate::cuentagotas::cancelar(state);

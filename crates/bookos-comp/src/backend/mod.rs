@@ -495,6 +495,26 @@ pub fn escena(
     elementos
 }
 
+// No borrar la marca cuando no se usa el cristal: si el usuario lo muestra
+// después, el primer fotograma tiene que muestrear el fondo actual.
+fn consumir_fondo_cristal_pendiente(pendiente: &mut bool, usa_cristal: bool) -> bool {
+    usa_cristal && std::mem::take(pendiente)
+}
+
+fn preparar_fondo_cristal_pendiente(
+    state: &mut BookosComp,
+    renderer: &mut GlesRenderer,
+    usa_cristal: bool,
+) {
+    if consumir_fondo_cristal_pendiente(&mut state.fondo_cristal_pendiente, usa_cristal)
+        && let (Some(fondo), Some(cristal)) = (state.fondo.as_ref(), state.cristal.as_ref())
+    {
+        let (rgba, tam) = fondo.rgba();
+        cristal.borrow_mut().preparar(renderer, rgba, tam);
+        state.cristal_commit.increment();
+    }
+}
+
 /// La escena de un fotograma, de delante hacia atrás.
 // 0.1.0
 // modified 0.1.1 -- exposición que sale de las ventanas, separador del grupo, ventanas asomadas, banda en GPU y cristal sobre pantalla completa
@@ -504,13 +524,6 @@ fn componer(
     renderer: &mut GlesRenderer,
     output: &Output,
 ) -> Vec<OverlayElement> {
-    if std::mem::take(&mut state.fondo_cristal_pendiente)
-        && let (Some(fondo), Some(cristal)) = (state.fondo.as_ref(), state.cristal.as_ref())
-    {
-        let (rgba, tam) = fondo.rgba();
-        cristal.borrow_mut().preparar(renderer, rgba, tam);
-        state.cristal_commit.increment();
-    }
     let scale = output.current_scale().fractional_scale();
     let es_principal = output.current_location() == (0, 0).into();
     let origen_fisico: Point<i32, smithay::utils::Physical> = output
@@ -522,6 +535,53 @@ fn componer(
         .map(|m| output.current_transform().transform_size(m.size))
         .unwrap_or_else(|| (1, 1).into());
     let pantalla_tam = (pantalla_tam_fisico.w, pantalla_tam_fisico.h);
+    // Con una ventana a pantalla completa no se dibujan el panel, el dock ni la
+    // isla: un vídeo con el panel encima no está a pantalla completa, está
+    // maximizado. Lo que se abre a propósito —captura, launchpad, emergentes,
+    // OSD— sí sale encima, y el cursor también, que es lo que hace todo el
+    // mundo.
+    //
+    // Salvo con el bloqueo echado: el bloqueo es parte del shell, y las
+    // ventanas no se pintan mientras está puesto. Con un vídeo a pantalla
+    // completa no quedaba nada que dibujar y el bloqueo salía en negro.
+    let bloqueado = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
+    let vista_tactil = !bloqueado
+        && state
+            .vista_tactil
+            .as_ref()
+            .is_some_and(|vista| vista.en_salida(output) && vista.visible());
+    let completa = !bloqueado && state.hay_pantalla_completa_en(output);
+    let ocultar_barras = completa
+        || (vista_tactil
+            && state
+                .vista_tactil
+                .as_ref()
+                .is_some_and(|v| v.ocultar_barras()));
+    let vista_escritorios = state
+        .shell
+        .as_ref()
+        .is_some_and(|s| s.vista_escritorios_visible())
+        && !bloqueado;
+
+    let cristal_activo = bookos_shell::tema::cristal();
+    let zonas_cristal = if es_principal && !bookos_shell::tema::efectos_reducidos() {
+        state
+            .shell
+            .as_ref()
+            .map(|s| s.zonas_cristal(completa && !vista_escritorios))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // En Opaco aún pueden desenfocar el Launchpad y diálogos a pantalla
+    // completa. Las zonas del shell ya contemplan esas excepciones. En el
+    // resto de cuadros sin cristal basta recordar que el fondo ha avanzado.
+    let hay_zona_visible = zonas_cristal.iter().any(|zona| {
+        zona.alfa > 0.001 && zona.rect.size.w > 0 && zona.rect.size.h > 0
+    });
+    preparar_fondo_cristal_pendiente(state, renderer, cristal_activo || hay_zona_visible);
+
     let cursor_en = (
         state.pointer_location.x * scale,
         state.pointer_location.y * scale,
@@ -602,33 +662,6 @@ fn componer(
 
     let t_cursor = _t.elapsed();
     let _t = std::time::Instant::now();
-    // Con una ventana a pantalla completa no se dibujan el panel, el dock ni la
-    // isla: un vídeo con el panel encima no está a pantalla completa, está
-    // maximizado. Lo que se abre a propósito —captura, launchpad, emergentes,
-    // OSD— sí sale encima, y el cursor también, que es lo que hace todo el
-    // mundo.
-    //
-    // Salvo con el bloqueo echado: el bloqueo es parte del shell, y las
-    // ventanas no se pintan mientras está puesto. Con un vídeo a pantalla
-    // completa no quedaba nada que dibujar y el bloqueo salía en negro.
-    let bloqueado = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
-    let vista_tactil = !bloqueado
-        && state
-            .vista_tactil
-            .as_ref()
-            .is_some_and(|vista| vista.en_salida(output) && vista.visible());
-    let completa = !bloqueado && state.hay_pantalla_completa_en(output);
-    let ocultar_barras = completa
-        || (vista_tactil
-            && state
-                .vista_tactil
-                .as_ref()
-                .is_some_and(|v| v.ocultar_barras()));
-    let vista_escritorios = state
-        .shell
-        .as_ref()
-        .is_some_and(|s| s.vista_escritorios_visible())
-        && !bloqueado;
 
     // Capas externas por encima de las ventanas. El bloqueo siempre manda:
     // ninguna superficie de cliente puede cubrirlo.
@@ -646,7 +679,6 @@ fn componer(
         elementos.extend(capas_arriba.take().into_iter().flatten());
     }
 
-    let cristal_activo = bookos_shell::tema::cristal();
     let mostrando_ventanas =
         state.conmutador_modo == Some(bookos_shell::conmutador::Modo::Ventanas);
     let entrada = state
@@ -660,16 +692,6 @@ fn componer(
         .map_or(0.0, |m| m.valor().clamp(0.0, 1.0) as f64);
     let alfa_mini = (1.0 - salida_esc as f32).clamp(0.0, 1.0);
     let alfa_tarjeta = (((entrada as f32 - 0.15) / 0.70).clamp(0.0, 1.0)) * alfa_mini;
-    let zonas_cristal = if es_principal && !bookos_shell::tema::efectos_reducidos() {
-        state
-            .shell
-            .as_ref()
-            .map(|s| s.zonas_cristal(completa && !vista_escritorios))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
     if !bookos_shell::tema::efectos_reducidos() && state.cristal.is_some() {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
@@ -1948,8 +1970,50 @@ pub struct EstadoSensores {
 /// directos.
 pub struct MonitorPrivacidad {
     pw: pipewire::channel::Sender<OrdenPrivacidad>,
+    revision_pw_pendiente: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cadencia_panel: CadenciaSensores,
     sondeo: std::sync::mpsc::SyncSender<()>,
     usar_pw: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+// Los cambios del grafo PipeWire y las peticiones explícitas no pasan por este
+// reloj. Solo agrupa el respaldo V4L2/ALSA que antes se pedía en cada tick de
+// animación. Sin peticiones no se arma ningún temporizador periódico.
+#[derive(Default)]
+struct CadenciaSensores {
+    ultimo: Option<std::time::Instant>,
+    armado: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PasoSensores {
+    Revisar,
+    Programar(std::time::Instant),
+    Esperar,
+}
+
+impl CadenciaSensores {
+    const INTERVALO: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn pedir(&mut self, ahora: std::time::Instant) -> PasoSensores {
+        if self.armado {
+            return PasoSensores::Esperar;
+        }
+        if let Some(ultimo) = self.ultimo {
+            let plazo = ultimo + Self::INTERVALO;
+            if ahora < plazo {
+                self.armado = true;
+                return PasoSensores::Programar(plazo);
+            }
+        }
+        self.registrar(ahora);
+        PasoSensores::Revisar
+    }
+
+    fn registrar(&mut self, ahora: std::time::Instant) {
+        self.armado = false;
+        self.ultimo = Some(ahora);
+    }
 }
 
 enum OrdenPrivacidad {
@@ -1960,7 +2024,14 @@ enum OrdenPrivacidad {
 impl MonitorPrivacidad {
     pub fn solicitar(&self) {
         if self.usar_pw.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = self.pw.send(OrdenPrivacidad::Revisar);
+            use std::sync::atomic::Ordering;
+            // Solo una orden sin procesar. El receptor libera la marca *antes*
+            // de escanear, para admitir una revisión posterior si hay cambios.
+            if !self.revision_pw_pendiente.swap(true, Ordering::Relaxed)
+                && self.pw.send(OrdenPrivacidad::Revisar).is_err()
+            {
+                self.revision_pw_pendiente.store(false, Ordering::Relaxed);
+            }
         } else {
             let _ = self.sondeo.try_send(());
         }
@@ -2492,6 +2563,7 @@ fn actualizar_props_cliente(
 fn bucle_privacidad_pw(
     aviso: smithay::reexports::calloop::channel::Sender<EstadoSensores>,
     receptor: pipewire::channel::Receiver<OrdenPrivacidad>,
+    revision_pw_pendiente: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usar_pw: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     use pipewire as pw;
@@ -2654,6 +2726,7 @@ fn bucle_privacidad_pw(
         receptor.attach(bucle.loop_(), move |orden| match orden {
             OrdenPrivacidad::Parar => bucle_rx.quit(),
             OrdenPrivacidad::Revisar => {
+                revision_pw_pendiente.store(false, std::sync::atomic::Ordering::Relaxed);
                 let estado = {
                     let mut g = grafo_rx.borrow_mut();
                     g.respaldo_camara = apps_camara_proc(true);
@@ -2678,11 +2751,15 @@ pub fn arrancar_monitor_privacidad(
     let (sondeo_tx, sondeo_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let usar_pw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let usar_pw_hilo = usar_pw.clone();
+    let revision_pw_pendiente = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let revision_hilo = revision_pw_pendiente.clone();
 
     match std::thread::Builder::new()
         .name("bookos-privacidad".into())
         .spawn(move || {
-            if let Err(err) = bucle_privacidad_pw(aviso.clone(), pw_rx, usar_pw_hilo.clone()) {
+            if let Err(err) =
+                bucle_privacidad_pw(aviso.clone(), pw_rx, revision_hilo, usar_pw_hilo.clone())
+            {
                 tracing::debug!("monitor de privacidad sin PipeWire, usando respaldo: {err}");
                 usar_pw_hilo.store(false, std::sync::atomic::Ordering::Relaxed);
                 let mut ultimo: Option<EstadoSensores> = None;
@@ -2701,6 +2778,8 @@ pub fn arrancar_monitor_privacidad(
         }) {
         Ok(_) => Some(MonitorPrivacidad {
             pw: pw_tx,
+            revision_pw_pendiente,
+            cadencia_panel: CadenciaSensores::default(),
             sondeo: sondeo_tx,
             usar_pw,
         }),
@@ -2960,14 +3039,47 @@ pub fn aplicar_privacidad_sensores(state: &mut BookosComp, sensores: EstadoSenso
 /// sin bloquear el bucle del compositor.
 // añadido en la 0.2.4
 pub fn actualizar_privacidad(state: &mut BookosComp) {
+    actualizar_privacidad_en_memoria(state);
+    if let Some(monitor) = state.privacidad_monitor.as_ref() {
+        monitor.solicitar();
+    }
+}
+
+fn actualizar_privacidad_en_memoria(state: &mut BookosComp) {
     let nuevo = bookos_shell::Privacidad {
         microfono: state.privacidad.microfono,
         camara: state.privacidad.camara,
         pantalla: state.emisiones.hay() || state.grabacion_activa.is_some(),
     };
     aplicar_privacidad(state, nuevo);
-    if let Some(monitor) = state.privacidad_monitor.as_ref() {
-        monitor.solicitar();
+}
+
+// No descarta el último tick de una ráfaga: el usuario puede haber abierto la
+// cámara justo después de la última revisión aunque la animación ya termine.
+fn revisar_sensores_del_panel(state: &mut BookosComp) {
+    let Some(monitor) = state.privacidad_monitor.as_mut() else {
+        return;
+    };
+    match monitor.cadencia_panel.pedir(std::time::Instant::now()) {
+        PasoSensores::Revisar => monitor.solicitar(),
+        PasoSensores::Esperar => {}
+        PasoSensores::Programar(plazo) => {
+            let resultado = state.loop_handle.insert_source(
+                Timer::from_deadline(plazo),
+                |_, _, state| {
+                    if let Some(monitor) = state.privacidad_monitor.as_mut() {
+                        monitor.cadencia_panel.registrar(std::time::Instant::now());
+                        monitor.solicitar();
+                    }
+                    TimeoutAction::Drop
+                },
+            );
+            if resultado.is_err() {
+                // Si falla el temporizador, favorecer el aviso de privacidad.
+                monitor.cadencia_panel.registrar(std::time::Instant::now());
+                monitor.solicitar();
+            }
+        }
     }
 }
 
@@ -3276,6 +3388,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
     use smithay::backend::renderer::{ExportMem, Offscreen};
 
     crate::portal::purgar_emisiones_muertas(state);
+    // Las peticiones pueden haberse concedido antes del bloqueo. Comprobar
+    // de nuevo al servir, antes de componer o exportar píxeles de la sesión.
+    if !state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()) {
+        for pendiente in state.capturas_pantalla.drain(..) {
+            pendiente.frame.failed();
+        }
+        return;
+    }
 
     // Solo las de esta salida; las de otra esperan a que le toque dibujar.
     let mias: Vec<usize> = state
@@ -3287,19 +3407,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
         .collect();
     let ahora = std::time::Instant::now();
     let es_principal = output.current_location() == (0, 0).into();
-    let bloqueado_emision = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
     let emisiones = state.emisiones.tocan(output, ahora);
-    let emisiones_ventanas = if bloqueado_emision {
-        Vec::new()
-    } else {
-        state.emisiones.tocan_ventanas(
-            output,
-            es_principal,
-            &state.space,
-            state.pointer_location,
-            ahora,
-        )
-    };
+    let emisiones_ventanas = state.emisiones.tocan_ventanas(
+        output,
+        es_principal,
+        &state.space,
+        state.pointer_location,
+        ahora,
+    );
     if mias.is_empty() && emisiones.is_empty() && emisiones_ventanas.is_empty() {
         return;
     }
@@ -3321,6 +3436,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
             escena(state, renderer, output)
         };
         state.ocultar_pill_grabacion = false;
+        // La escena es global, pero el buffer que se entrega solo representa
+        // esta salida. Aplicar el mismo traslado que la presentación en KMS.
+        use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+        let origen: Point<i32, smithay::utils::Physical> = output.current_location().to_f64()
+            .to_physical_precise_round(output.current_scale().fractional_scale());
+        let elementos: Vec<_> = elementos.into_iter().map(|el| {
+            RelocateRenderElement::from_element(el, (-origen.x, -origen.y), Relocate::Relative)
+        }).collect();
 
         // añadido en la 0.2.3 -- las copias por dmabuf se componen directamente en
         // el buffer del cliente: sin buffer intermedio y sin pasar por la CPU, que
@@ -3653,6 +3776,11 @@ pub(super) fn servir_captura_propia_con_escena(
         return;
     };
     state.captura_pedida = None;
+    if !state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()) {
+        state.captura_portal = None;
+        state.color_portal = None;
+        return;
+    }
 
     let escala = output.current_scale().fractional_scale();
     let tamano = crate::captura::tamano_de(output);
@@ -4263,6 +4391,10 @@ pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
     };
     let inicio = std::time::Instant::now();
     let animar = !bookos_shell::tema::efectos_reducidos();
+    // El saliente debe corresponder al último fotograma del fondo anterior,
+    // aunque ese fotograma no se hubiera muestreado en modo Opaco.
+    preparar_fondo_cristal_pendiente(state, renderer, animar);
+    state.fondo_cristal_pendiente = false;
     if let Some(cristal) = state.cristal.as_ref() {
         let mut cristal = cristal.borrow_mut();
         if animar && let Some(anterior) = state.fondo.as_ref() {
@@ -4486,6 +4618,7 @@ fn avance_fundido(state: &mut BookosComp) -> Option<f32> {
 /// para salir del paso si un driver importa mal. Los clientes vuelven a
 /// `wl_shm`, que es exactamente lo que había antes de esto.
 // 0.1.0
+#[cfg(feature = "udev")]
 pub fn anunciar_dmabuf(
     state: &mut BookosComp,
     display: &smithay::backend::egl::EGLDisplay,
@@ -4522,6 +4655,17 @@ pub fn anunciar_dmabuf(
         // Sin el global la sesión sigue, con los clientes por shm.
         Err(err) => tracing::error!("no se pudo construir el feedback de dmabuf: {err}"),
     }
+}
+
+// El build solo winit no tiene soporte para consultar el nodo DRM del EGLDevice.
+// En modo anidado sigue funcionando por memoria compartida.
+#[cfg(all(feature = "winit", not(feature = "udev")))]
+pub fn anunciar_dmabuf(
+    _state: &mut BookosComp,
+    _display: &smithay::backend::egl::EGLDisplay,
+    _formatos: smithay::backend::allocator::format::FormatSet,
+) {
+    tracing::debug!("compilación sin backend DRM: se usa wl_shm");
 }
 
 // 0.1.0
@@ -4576,7 +4720,8 @@ pub fn schedule_panel_tick(state: &mut BookosComp) {
             // Antes de refrescar: si el refresco reprograma, no tiene que
             // quitar esta fuente, que es la que está corriendo.
             state.tick_panel = None;
-            actualizar_privacidad(state);
+            actualizar_privacidad_en_memoria(state);
+            revisar_sensores_del_panel(state);
             refresh_panel(state);
             schedule_panel_tick(state);
             TimeoutAction::Drop
@@ -5096,6 +5241,23 @@ pub fn watch_hardware(state: &mut BookosComp) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cristal_del_fondo_prepara_solo_el_ultimo_fotograma_cuando_se_usa() {
+        use super::consumir_fondo_cristal_pendiente;
+        let mut pendiente = false;
+        // Mil fotogramas de un fondo animado en modo Opaco, sin blur visible.
+        for _ in 0..1000 {
+            pendiente = true;
+            assert!(!consumir_fondo_cristal_pendiente(&mut pendiente, false));
+            assert!(pendiente);
+        }
+        // Al abrir un diálogo con blur o al reactivar Cristal, se actualiza
+        // una sola vez. La siguiente salida ya usa esa misma textura.
+        assert!(consumir_fondo_cristal_pendiente(&mut pendiente, true));
+        assert!(!pendiente);
+        assert!(!consumir_fondo_cristal_pendiente(&mut pendiente, true));
+    }
+
+    #[test]
     fn cristal_combina_cambios_de_fondo_y_forma_sin_dano_en_reposo() {
         use smithay::backend::renderer::utils::CommitCounter;
         let mut fondo = CommitCounter::default();
@@ -5234,6 +5396,34 @@ mod tests {
         assert_eq!(
             clasificar_nodo_pw(Some("Stream/Output/Audio"), None, None),
             None
+        );
+    }
+
+    #[test]
+    fn respaldo_del_panel_agrupa_rafagas_sin_olvidar_la_ultima_peticion() {
+        use super::{CadenciaSensores, PasoSensores};
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let mut cadencia = CadenciaSensores::default();
+        assert_eq!(cadencia.pedir(t), PasoSensores::Revisar);
+        let fin = t + Duration::from_millis(250);
+        assert_eq!(
+            cadencia.pedir(t + Duration::from_millis(1)),
+            PasoSensores::Programar(fin)
+        );
+        for n in 2..250 {
+            assert_eq!(
+                cadencia.pedir(t + Duration::from_millis(n)),
+                PasoSensores::Esperar
+            );
+        }
+        cadencia.registrar(fin);
+        // Tras el timer de cola no queda otra alarma. Un tick aislado y tardío
+        // se atiende en el acto, sin esperar otros 250 ms.
+        assert!(!cadencia.armado);
+        assert_eq!(
+            cadencia.pedir(t + Duration::from_secs(60)),
+            PasoSensores::Revisar
         );
     }
 

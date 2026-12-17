@@ -661,7 +661,9 @@ pub fn run(
                     // Igual que en winit: una animación en marcha pide el
                     // siguiente fotograma aunque nadie haya marcado nada, porque
                     // su paso se calcula al componer.
-                    if state.needs_redraw || state.hay_animacion() || u.hay_pendiente() {
+                    if u.activa && state.dpms_encendido && !state.congelar_relevo
+                        && (state.needs_redraw || u.hay_pendiente() || state.hay_animacion())
+                    {
                         dibujar_todas(state, &mut u);
                     }
                 }
@@ -774,8 +776,11 @@ pub fn run(
         // Si hay trabajo pendiente y no hay frame en el aire, se dibuja al
         // cerrar la vuelta del bucle. El resto del tiempo el proceso duerme en
         // epoll: no hay sondeo de ningún tipo.
-        let pendiente = udev_loop.try_borrow().is_ok_and(|u| u.hay_pendiente());
-        if state.needs_redraw || state.hay_animacion() || pendiente {
+        if state.dpms_encendido && !state.congelar_relevo
+            && (state.needs_redraw
+                || udev_loop.try_borrow().is_ok_and(|u| u.hay_pendiente())
+                || state.hay_animacion())
+        {
             match udev_loop.try_borrow_mut() {
                 Ok(mut u) => dibujar_todas(state, &mut u),
                 // No debería pasar: este callback corre entre vueltas del
@@ -1634,8 +1639,12 @@ fn asignar_crtcs(opciones: &[Vec<crtc::Handle>]) -> Option<Vec<crtc::Handle>> {
     buscar(0, opciones, &mut usados, &mut resultado).then_some(resultado)
 }
 
-fn intervalo_vrr_salida(vrr_activo: bool, limite_hz: u32) -> Option<Duration> {
-    (vrr_activo && limite_hz > 0)
+fn intervalo_vrr_salida(vrr_activo: bool, limite: impl FnOnce() -> u32) -> Option<Duration> {
+    if !vrr_activo {
+        return None;
+    }
+    let limite_hz = limite();
+    (limite_hz > 0)
         .then(|| Duration::from_nanos(1_000_000_000u64 / u64::from(limite_hz)))
 }
 
@@ -1732,7 +1741,9 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
     // VRR, no se avanza ninguna animación ni se rasteriza el shell en CPU: la
     // entrada a 1 kHz se queda acumulada hasta el siguiente vblank real.
     if !u.salidas.is_empty() {
-        let limite_hz = state.refresco_max_efectivo();
+        // Una sola decisión por pasada; cero consultas de política si
+        // las salidas listas tienen refresco fijo o todas están ocupadas.
+        let mut limite_hz = None;
         let mut hay_lista = false;
         for salida in u.salidas.iter_mut() {
             if salida.en_vuelo {
@@ -1745,7 +1756,9 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
                 continue;
             }
             let vrr_activo = salida.surface.with_compositor(|c| c.vrr_enabled());
-            if let Some(intervalo) = intervalo_vrr_salida(vrr_activo, limite_hz)
+            if let Some(intervalo) = intervalo_vrr_salida(vrr_activo, || {
+                *limite_hz.get_or_insert_with(|| state.refresco_max_efectivo(animando_antes))
+            })
                 && let Some(ultimo) = salida.ultimo_envio
             {
                 let transcurrido = ultimo.elapsed();
@@ -1796,6 +1809,8 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
         }
     }
     let device = manager.device();
+    // Se han avanzado las animaciones: no reutilizar la decisión anterior.
+    let mut limite_hz = None;
     for salida in salidas.iter_mut() {
         if *repintado_completo {
             // Edad 0 obliga a dibujar la salida entera sin reasignar buffers.
@@ -1806,7 +1821,7 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
         if salida.en_vuelo {
             continue;
         }
-        dibujar_salida(state, device, renderer, salida, animando);
+        dibujar_salida(state, device, renderer, salida, animando, &mut limite_hz);
     }
     if necesita_despertar_animacion(
         animando,
@@ -1868,6 +1883,7 @@ fn dibujar_salida(
     renderer: &mut GlesRenderer,
     salida: &mut SalidaKms,
     animando: bool,
+    limite_hz: &mut Option<u32>,
 ) {
     if salida.en_vuelo {
         if salida.pendiente || animando {
@@ -1883,8 +1899,9 @@ fn dibujar_salida(
     // bajo consumo o fijado por el usuario): si aún no ha pasado el intervalo
     // desde el último envío, se arma un único temporizador y el bucle vuelve a
     // dormir en epoll (0 % CPU).
-    let limite_hz = state.refresco_max_efectivo();
-    let intervalo_vrr = intervalo_vrr_salida(vrr_activo, limite_hz);
+    let intervalo_vrr = intervalo_vrr_salida(vrr_activo, || {
+        *limite_hz.get_or_insert_with(|| state.refresco_max_efectivo(animando))
+    });
     if let (Some(intervalo), Some(ultimo)) = (intervalo_vrr, salida.ultimo_envio) {
         let transcurrido = ultimo.elapsed();
         if transcurrido < intervalo {
@@ -2336,6 +2353,13 @@ fn luces(leds: smithay::input::keyboard::LedState) -> smithay::reexports::input:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn una_salida_sin_vrr_no_consulta_la_politica_de_refresco() {
+        assert_eq!(super::intervalo_vrr_salida(false, || panic!("salida fija")), None);
+        assert_eq!(super::intervalo_vrr_salida(true, || 0), None);
+        assert_eq!(super::intervalo_vrr_salida(true, || 50), Some(std::time::Duration::from_millis(20)));
+    }
+
     use super::puede_actualizar_en_vivo;
     use crate::pantallas::Peticion;
 

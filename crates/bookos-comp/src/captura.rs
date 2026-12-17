@@ -106,6 +106,12 @@ pub struct Pendiente {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for BookosComp {
+    fn can_view(client: Client, _: &()) -> bool {
+        client
+            .get_data::<crate::state::ClientState>()
+            .is_some_and(|datos| datos.salida_grabador.is_some())
+    }
+
     // 0.1.0
     fn bind(
         _state: &mut Self,
@@ -123,7 +129,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for BookosComp {
     // 0.1.0
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _recurso: &ZwlrScreencopyManagerV1,
         peticion: zwlr_screencopy_manager_v1::Request,
         _datos: &(),
@@ -162,6 +168,11 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for BookosComp {
             frame.failed();
             return;
         };
+        if !autorizar_grabador(state, client, &output) {
+            let frame = init.init(frame, DatosFrame::muerto());
+            frame.failed();
+            return;
+        }
         let tamano = tamano_de(&output);
         let completa = Rectangle::from_size(tamano);
         // Recortada contra la salida: una región que se sale devolvería filas
@@ -205,8 +216,31 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for BookosComp {
             }
             frame.buffer_done();
         }
-        let _ = state;
     }
+}
+
+fn autorizar_grabador(state: &BookosComp, client: &Client, salida: &Output) -> bool {
+    let concedida = client
+        .get_data::<crate::state::ClientState>()
+        .and_then(|datos| datos.salida_grabador.as_ref());
+    grabador_en_salida(
+        state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()),
+        concedida,
+        salida,
+    ) && state.space.outputs().any(|activa| activa == salida)
+}
+
+fn grabador_en_salida<T: PartialEq>(desbloqueado: bool, concedida: Option<&T>, salida: &T) -> bool {
+    desbloqueado && concedida == Some(salida)
+}
+
+#[cfg(test)]
+#[test]
+fn grabador_requiere_salida_concedida_y_sesion_abierta() {
+    assert!(grabador_en_salida(true, Some(&1), &1));
+    assert!(!grabador_en_salida(true, None, &1));
+    assert!(!grabador_en_salida(true, Some(&1), &2));
+    assert!(!grabador_en_salida(false, Some(&1), &1));
 }
 
 fn escalar_region(
@@ -268,7 +302,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, DatosFrame> for BookosComp {
     // 0.1.0
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         recurso: &ZwlrScreencopyFrameV1,
         peticion: zwlr_screencopy_frame_v1::Request,
         datos: &DatosFrame,
@@ -286,6 +320,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, DatosFrame> for BookosComp {
             }
             _ => return,
         };
+
+        if !autorizar_grabador(state, client, &datos.output) {
+            recurso.failed();
+            return;
+        }
 
         {
             let mut servido = datos.servido.lock().expect("cerrojo del frame de captura");
@@ -466,43 +505,75 @@ pub fn tamano_de(output: &Output) -> Size<i32, BufferCoord> {
 /// cliente se va justo después de pedir la copia.
 // 0.1.0
 pub fn volcar(pendiente: &Pendiente, pixeles: &[u8], invertida: bool) -> bool {
-    let (ancho, alto) = (
-        pendiente.region.size.w as usize,
-        pendiente.region.size.h as usize,
-    );
-    let fila = ancho * 4;
-    if pixeles.len() < fila * alto {
-        tracing::error!(
-            tiene = pixeles.len(),
-            hacen_falta = fila * alto,
-            "la copia de la pantalla salió más corta de lo que mide la región"
-        );
-        pendiente.frame.failed();
-        return false;
-    }
+    let region = pendiente.region.size;
     let escrito = smithay::wayland::shm::with_buffer_contents_mut(
         &pendiente.buffer,
         |destino, largo, datos| {
-            let stride = datos.stride as usize;
-            // SAFETY: `with_buffer_contents_mut` da un puntero al mapeo del
-            // cliente y su largo; se escribe solo dentro de esos límites, que
-            // es lo que comprueban el `min` y el `largo` de abajo.
-            let destino = unsafe { std::slice::from_raw_parts_mut(destino, largo) };
+            if datos.width != region.w || datos.height != region.h || datos.format != FORMATO {
+                return false;
+            }
+            let Some((fila, alto, stride, offset)) = plan_volcado(
+                datos.width, datos.height, datos.stride, datos.offset, largo, pixeles.len(),
+            ) else {
+                return false;
+            };
             for y in 0..alto {
                 let origen = if invertida { alto - 1 - y } else { y };
-                let (o, d) = (origen * fila, y * stride);
-                if d + fila > destino.len() {
-                    break;
+                // SAFETY: el plan comprueba todas las filas; los píxeles
+                // provienen del renderizador, no del pool del cliente. No se
+                // crea ninguna referencia Rust a la memoria compartida.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pixeles.as_ptr().add(origen * fila),
+                        destino.add(offset + y * stride),
+                        fila,
+                    );
                 }
-                destino[d..d + fila].copy_from_slice(&pixeles[o..o + fila]);
             }
+            true
         },
     );
-    if escrito.is_err() {
-        // El buffer se fue con su cliente: no hay a quién contestarle.
-        return false;
+    match escrito {
+        Ok(true) => true,
+        Ok(false) => {
+            pendiente.frame.failed();
+            false
+        }
+        Err(_) => false,
     }
-    true
+}
+
+fn plan_volcado(
+    ancho: i32,
+    alto: i32,
+    stride: i32,
+    offset: i32,
+    largo: usize,
+    pixeles: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let ancho = usize::try_from(ancho).ok()?;
+    let alto = usize::try_from(alto).ok()?;
+    let stride = usize::try_from(stride).ok()?;
+    let offset = usize::try_from(offset).ok()?;
+    let fila = ancho.checked_mul(4)?;
+    if fila == 0 || alto == 0 || stride < fila || fila.checked_mul(alto)? > pixeles {
+        return None;
+    }
+    let fin = offset.checked_add((alto - 1).checked_mul(stride)?)?.checked_add(fila)?;
+    if fin > largo || fin > isize::MAX as usize {
+        return None;
+    }
+    Some((fila, alto, stride, offset))
+}
+
+#[cfg(test)]
+#[test]
+fn el_volcado_shm_respeta_el_offset_y_todas_las_filas() {
+    assert_eq!(plan_volcado(3, 2, 16, 8, 36, 24), Some((12, 2, 16, 8)));
+    assert_eq!(plan_volcado(3, 2, 16, 8, 35, 24), None);
+    assert_eq!(plan_volcado(3, 2, 16, 8, 36, 23), None);
+    assert_eq!(plan_volcado(3, 2, 11, 0, 36, 24), None);
+    assert_eq!(plan_volcado(3, 2, 16, -1, 36, 24), None);
 }
 
 /// Le dice al cliente que su copia está lista.

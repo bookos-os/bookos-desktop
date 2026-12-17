@@ -12,6 +12,23 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 aqui="$(cd "$(dirname "$0")" && pwd)"
+release_dir="$aqui/../target/release"
+extras=0
+actualizar=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --release-dir)
+            if [ "$#" -lt 2 ] || [[ "$2" != /* ]] || [ ! -d "$2" ]; then
+                echo "--release-dir requiere una ruta absoluta a un directorio existente." >&2
+                exit 2
+            fi
+            release_dir="$2"; shift ;;
+        --extras) extras=1 ;;
+        --actualizar) actualizar=1 ;;
+        *) printf 'Opción desconocida: %s\n' "$1" >&2; exit 2 ;;
+    esac
+    shift
+done
 # La recuperación gráfica necesita un compositor independiente y Qt/Python.
 if ! command -v kwin_wayland >/dev/null 2>&1 || ! python3 -c 'import PySide6.QtWidgets' >/dev/null 2>&1; then
     echo "La recuperación gráfica requiere kwin_wayland, python3 y PySide6 (QtWidgets)." >&2
@@ -33,7 +50,7 @@ fi
 # depuración: cargo no reenlaza en release lo que no ha cambiado, y quedaría
 # «más viejo» estando al día.
 binario_release() {
-    local release="$aqui/../target/release/$1"
+    local release="$release_dir/$1"
     if [ ! -x "$release" ]; then
         echo "Compila primero: cargo build --release -p $1" >&2
         exit 1
@@ -44,6 +61,13 @@ comp_bin="$(binario_release bookos-comp)"
 # Build before installing so D-Bus never points to a missing executable.
 system_bin="$(binario_release bookos-system)"
 budsd_bin="$(binario_release bookos-budsd)"
+if [ "$extras" -eq 1 ]; then
+    extras_bin="$(binario_release bookos-extras)"
+    if [ ! -r "$aqui/../extras-pkg/bookos-extras.service" ]; then
+        echo "Falta la unidad local de BookOS Extras." >&2
+        exit 1
+    fi
+fi
 # Las unidades vienen con la ruta del RPM (/usr/libexec); en desarrollo el
 # binario va a /usr/local/libexec, así que aquí se reescribe al vuelo. Antes
 # era al revés y el paquete instalado quedaba apuntando a /usr/local.
@@ -67,6 +91,21 @@ install -Dm644 "$temporal_unidad" /usr/local/share/dbus-1/services/org.bookos.Bu
 sed 's|/usr/libexec/bookos-budsd|/usr/local/libexec/bookos-budsd|' \
     "$aqui/bookos-budsd.service" > "$temporal_unidad"
 install -Dm644 "$temporal_unidad" /usr/local/lib/systemd/user/bookos-budsd.service
+if [ "$extras" -eq 1 ]; then
+    # No sobrescribir archivos gestionados por RPM/DEB ni crear otro daemon.
+    # Si hay una unidad del paquete, cambiar solo su destino con un drop-in;
+    # de otro modo quedar disponible para que cada usuario lo habilite.
+    install -Dm755 "$extras_bin" /usr/local/bin/bookos-extras
+    if [ -f /usr/lib/systemd/user/bookos-extras.service ] &&
+        [ ! -f /usr/local/lib/systemd/user/bookos-extras.service ]; then
+        printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/bookos-extras daemon\n' > "$temporal_unidad"
+        install -Dm644 "$temporal_unidad" /usr/local/lib/systemd/user/bookos-extras.service.d/10-bookos-local.conf
+    else
+        sed 's|^ExecStart=/usr/bin/bookos-extras |ExecStart=/usr/local/bin/bookos-extras |' \
+            "$aqui/../extras-pkg/bookos-extras.service" > "$temporal_unidad"
+        install -Dm644 "$temporal_unidad" /usr/local/lib/systemd/user/bookos-extras.service
+    fi
+fi
 rm -f -- "$temporal_unidad"
 # El target que declara la sesión gráfica. Sin él no arranca el portal: ver el
 # comentario de bookos-session.target.
@@ -149,11 +188,15 @@ install -Dm644 "$aqui/org.bookos.Termico.conf" /etc/dbus-1/system.d/org.bookos.T
 install -Dm644 "$aqui/bookos-termico.service" /etc/systemd/system/bookos-termico.service
 systemctl reload dbus-broker.service 2>/dev/null || systemctl reload dbus.service 2>/dev/null || true
 systemctl daemon-reload || true
-systemctl disable bookos-termico.service 2>/dev/null || true
-systemctl enable bookos-termico.service || true
-systemctl restart bookos-termico.service || true
-systemctl enable bookos-camara.service || true
-systemctl restart bookos-camara.service || true
+if [ "$actualizar" -eq 1 ]; then
+    # Una actualización no cambia si estos servicios estaban habilitados.
+    systemctl try-restart bookos-termico.service bookos-camara.service || true
+else
+    systemctl enable bookos-termico.service || true
+    systemctl restart bookos-termico.service || true
+    systemctl enable bookos-camara.service || true
+    systemctl restart bookos-camara.service || true
+fi
 
 echo "Instalado. En la pantalla de login ya sale 'BookOS' en la lista de sesiones."
 echo "El registro de cada arranque queda en ~/.local/state/bookos/sesion.log (enlazado desde \$XDG_RUNTIME_DIR/bookos-session.log); el de la sesión anterior, en sesion-anterior.log"

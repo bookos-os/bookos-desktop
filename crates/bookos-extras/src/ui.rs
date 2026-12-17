@@ -383,6 +383,17 @@ impl UiState {
         }
     }
 
+    /// Tras perder el canal, evita que sobrevivan acciones o IDs de la sesión
+    /// anterior. La nueva conexión traerá una instantánea completa.
+    pub fn descartar_sesion_remota(&mut self) {
+        self.cortina = None;
+        self.indicador = None;
+        self.notificaciones.clear();
+        self.expandidas.clear();
+        self.acciones_pendientes.clear();
+        self.no_molestar = false;
+    }
+
     pub fn actualizar_gestos_activos(&mut self, activo: bool) {
         self.gestos_activos = activo;
         let red = self.efectos_reducidos;
@@ -794,8 +805,8 @@ impl UiState {
         let toggle_p = c.toggle_muelle.valor().clamp(0.0, 1.0);
         let pal = self.paleta;
         let oscuro = self.oscuro;
-        let notifs = self.notificaciones.clone();
-        let expandidas = self.expandidas.clone();
+        let notifs = &self.notificaciones;
+        let expandidas = &self.expandidas;
         let no_molestar = self.no_molestar;
         let espanol = es_espanol();
         let textos = textos_idioma(espanol);
@@ -803,7 +814,7 @@ impl UiState {
         let panel_w = ancho as f32;
         let panel_h = alto as f32;
         let (contenido_h, scroll_max) =
-            medidas_lista_notifs(&notifs, &expandidas, panel_h, espanol);
+            medidas_lista_notifs(notifs, expandidas, panel_h, espanol);
         let scroll_y = c.scroll_y.clamp(0.0, scroll_max);
 
         let stride = (buf_w * 4) as i32;
@@ -1030,7 +1041,7 @@ impl UiState {
                 ));
                 let scroll_px = (scroll_y * scale_f).round() / scale_f;
                 let mut cy = LISTA_Y - scroll_px;
-                for n in &notifs {
+                for n in notifs {
                     let expandida = expandidas.contains(&n.id);
                     let tiene_cuerpo = !n.cuerpo.trim().is_empty();
                     let acciones = acciones_visibles(n, expandida, espanol);

@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SOCKET_RUTA: &str = "/run/bookos-relevo/socket";
 const MAGIA: [u8; 4] = *b"BKR1";
@@ -205,13 +205,21 @@ pub fn enviar_peticion(
     }
 }
 
-pub fn recibir_peticion(stream: &UnixStream) -> io::Result<(Peticion, Option<OwnedFd>)> {
+pub fn recibir_peticion_antes(
+    stream: &UnixStream,
+    limite: Instant,
+) -> io::Result<(Peticion, Option<OwnedFd>)> {
     let mut payload = [0u8; Peticion::TAM];
     let mut cmsg_storage = CmsgBuf { buf: [0u8; 64] };
     let mut recibido = 0usize;
     let mut fds: Vec<OwnedFd> = Vec::new();
 
     while recibido < payload.len() {
+        let restante = limite.saturating_duration_since(Instant::now());
+        if restante.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        stream.set_read_timeout(Some(restante))?;
         let mut iov = libc::iovec {
             iov_base: payload[recibido..].as_mut_ptr().cast(),
             iov_len: payload.len() - recibido,
@@ -294,7 +302,7 @@ pub fn recibir_respuesta(stream: &UnixStream) -> io::Result<Respuesta> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "respuesta inválida"))
 }
 
-pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub fn peer_credenciales(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
     // SAFETY: `ucred` es POD y `getsockopt` escribe exactamente `len` bytes.
     unsafe {
         let mut cred: libc::ucred = std::mem::zeroed();
@@ -309,7 +317,10 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(cred.uid)
+        if len as usize != std::mem::size_of::<libc::ucred>() || cred.pid <= 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok((cred.uid, cred.pid))
     }
 }
 
@@ -340,9 +351,7 @@ fn conectar(ruta: &Path, timeout: Duration) -> io::Result<UnixStream> {
 }
 
 fn normalizar_cursor(cursor: Option<(f64, f64)>) -> Option<(f32, f32)> {
-    cursor.and_then(|(x, y)| {
-        (x.is_finite() && y.is_finite()).then_some((x as f32, y as f32))
-    })
+    cursor.and_then(|(x, y)| (x.is_finite() && y.is_finite()).then_some((x as f32, y as f32)))
 }
 
 pub fn retener(drm_fd: BorrowedFd<'_>, vt: u32, cursor: Option<(f64, f64)>) -> io::Result<()> {
@@ -425,6 +434,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recibe_peticion_propia_dentro_del_plazo_y_rechaza_un_plazo_vencido() {
+        use std::io::Write;
+        let (servidor, mut cliente) = UnixStream::pair().unwrap();
+        let peticion = Peticion { operacion: Operacion::Query, vt: 1, cursor: None };
+        cliente.write_all(&peticion.codificar()).unwrap();
+        let (recibida, descriptor) =
+            recibir_peticion_antes(&servidor, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(recibida, peticion);
+        assert!(descriptor.is_none());
+        let err = recibir_peticion_antes(&servidor, Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn codifica_y_decodifica_peticion_y_respuesta() {
         let pet = Peticion {
             operacion: Operacion::Hold,
@@ -439,7 +462,10 @@ mod tests {
             vt: 2,
             cursor: None,
         };
-        assert_eq!(Peticion::decodificar(&sin_cursor.codificar()), Some(sin_cursor));
+        assert_eq!(
+            Peticion::decodificar(&sin_cursor.codificar()),
+            Some(sin_cursor)
+        );
 
         let resp = Respuesta {
             codigo: Codigo::Ok,

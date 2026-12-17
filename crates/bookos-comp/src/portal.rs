@@ -66,6 +66,28 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 pub const NOMBRE: &str = "org.bookos.portal.desktop";
 const RUTA: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_PUBLICO: &str = "org.freedesktop.portal.Desktop";
+
+fn mismo_remitente(remitente: Option<&str>, propietario: Option<&str>) -> bool {
+    matches!((remitente, propietario), (Some(r), Some(p)) if r == p && r.starts_with(':'))
+}
+
+/// El bus autentica el nombre único; los argumentos de la petición no son credenciales.
+async fn del_portal(conexion: &zbus::Connection, cabecera: &zbus::message::Header<'_>) -> bool {
+    de_autoridad_dbus(conexion, cabecera, PORTAL_PUBLICO).await
+}
+
+pub(crate) async fn de_autoridad_dbus(
+    conexion: &zbus::Connection,
+    cabecera: &zbus::message::Header<'_>,
+    autoridad: &str,
+) -> bool {
+    let Some(remitente) = cabecera.sender() else { return false; };
+    let Ok(bus) = zbus::fdo::DBusProxy::new(conexion).await else { return false; };
+    let Ok(nombre) = zbus::names::BusName::try_from(autoridad) else { return false; };
+    let Ok(propietario) = bus.get_name_owner(nombre).await else { return false; };
+    mismo_remitente(Some(remitente.as_str()), Some(propietario.as_str()))
+}
 
 /// Códigos de respuesta del protocolo: 0 correcto, 1 cancelado por el usuario,
 /// 2 fallo.
@@ -238,7 +260,7 @@ pub enum Aviso {
     /// El portal canceló la interacción antes de que `Start` terminara.
     Cancelar { sesion: u32 },
     /// Un socket de PipeWire ya conectado para dárselo al cliente.
-    Descriptor { respuesta: Emisario<OwnedFd> },
+    Descriptor { sesion: u32, respuesta: Emisario<OwnedFd> },
     /// Una captura de la pantalla entera a un fichero.
     Captura { respuesta: Emisario<PathBuf> },
     /// Elegir un píxel con el cuentagotas del compositor.
@@ -274,7 +296,7 @@ struct Estado {
     /// De la ruta de sesión del portal al identificador que conoce el hilo de
     /// PipeWire. Se comparte con las tarjetas de `Session`, que solo saben la
     /// suya.
-    sesiones: Mutex<HashMap<OwnedObjectPath, u32>>,
+    sesiones: Mutex<HashMap<OwnedObjectPath, SesionRegistrada>>,
     /// Lo pedido en `SelectSources` para cada sesión.
     selecciones: Mutex<HashMap<u32, Seleccion>>,
     /// Peticiones `AppChooser` vivas para resolver `UpdateChoices(handle, choices)`.
@@ -289,6 +311,17 @@ struct Seleccion {
     /// `persist_mode`: 0 no recordar, 1 mientras la app viva, 2 hasta revocarlo.
     persistir: u32,
     restaurar: Option<FuenteGuardada>,
+}
+
+struct SesionRegistrada {
+    id: u32,
+    app_id: String,
+}
+
+impl SesionRegistrada {
+    fn id_de(&self, app_id: &str) -> Option<u32> {
+        (self.app_id == app_id).then_some(self.id)
+    }
 }
 
 impl Estado {
@@ -342,17 +375,27 @@ impl ScreenCast {
         &self,
         _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
-        _app_id: &str,
+        app_id: &str,
         _options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let sesion = self.estado.siguiente_id();
         let ruta: OwnedObjectPath = session_handle.to_owned().into();
-        self.estado
-            .sesiones
-            .lock()
-            .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
-            .insert(ruta.clone(), sesion);
+        {
+            use std::collections::hash_map::Entry;
+            let mut sesiones = self.estado.sesiones.lock().expect("sesiones del portal");
+            match sesiones.entry(ruta.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(SesionRegistrada { id: sesion, app_id: app_id.to_owned() });
+                }
+                Entry::Occupied(_) => return (FALLO, HashMap::new()),
+            }
+        }
 
         // La tarjeta `Session` vive en la ruta que manda el portal; es por
         // donde llega el `Close` cuando la aplicación termina la llamada.
@@ -379,13 +422,18 @@ impl ScreenCast {
     // 0.1.0
     // modified 0.2.4 -- lee y almacena `types` por sesión
     // modified 0.2.4 -- `persist_mode` y `restore_data`: OBS deja de preguntar la fuente al abrirse
-    fn select_sources(
+    async fn select_sources(
         &self,
         _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
-        _app_id: &str,
+        app_id: &str,
         mut options: HashMap<String, OwnedValue>,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let ruta: OwnedObjectPath = session_handle.to_owned().into();
         let sesion = self
             .estado
@@ -393,7 +441,7 @@ impl ScreenCast {
             .lock()
             .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
             .get(&ruta)
-            .copied();
+            .and_then(|registrada| registrada.id_de(app_id));
         if let Some(sesion) = sesion {
             let seleccion = parsear_seleccion(&mut options);
             self.estado
@@ -401,8 +449,10 @@ impl ScreenCast {
                 .lock()
                 .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
                 .insert(sesion, seleccion);
+            (CORRECTO, HashMap::new())
+        } else {
+            (FALLO, HashMap::new())
         }
-        (CORRECTO, HashMap::new())
     }
 
     // 0.1.0
@@ -414,7 +464,12 @@ impl ScreenCast {
         _parent_window: &str,
         _options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let ruta: OwnedObjectPath = session_handle.to_owned().into();
         let Some(sesion) = self
             .estado
@@ -422,7 +477,7 @@ impl ScreenCast {
             .lock()
             .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
             .get(&ruta)
-            .copied()
+            .and_then(|registrada| registrada.id_de(app_id))
         else {
             tracing::warn!(%ruta, "Start sobre una sesión que no existe");
             return (FALLO, HashMap::new());
@@ -431,7 +486,7 @@ impl ScreenCast {
         // en el protocolo, y así la sesión no arrastra lo pedido al cerrarse.
         let Seleccion {
             tipos,
-            persistir,
+            persistir: _,
             restaurar,
         } = self
             .estado
@@ -484,7 +539,7 @@ impl ScreenCast {
         } else if let Some(resp) = respuesta_usuario {
             match espera_nodo.await {
                 Some(node_id) if !cancelada.load(Ordering::Acquire) => {
-                    respuesta_start(sesion, node_id, resp, persistir)
+                    respuesta_start(sesion, node_id, resp, 0)
                 }
                 Some(_) => {
                     self.estado.avisar(Aviso::Cerrar { sesion });
@@ -512,12 +567,21 @@ impl ScreenCast {
     // 0.1.0
     async fn open_pipe_wire_remote(
         &self,
-        _session_handle: ObjectPath<'_>,
-        _app_id: &str,
+        session_handle: ObjectPath<'_>,
+        app_id: &str,
         _options: HashMap<String, OwnedValue>,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        if !del_portal(conexion, &cabecera).await {
+            return Err(zbus::fdo::Error::AccessDenied("Interfaz privada del portal".into()));
+        }
+        let ruta: OwnedObjectPath = session_handle.to_owned().into();
+        let sesion = self.estado.sesiones.lock().expect("sesiones del portal")
+            .get(&ruta).and_then(|registrada| registrada.id_de(app_id))
+            .ok_or_else(|| zbus::fdo::Error::AccessDenied("Sesión de captura ajena o ausente".into()))?;
         let (respuesta, espera) = promesa();
-        if !self.estado.avisar(Aviso::Descriptor { respuesta }) {
+        if !self.estado.avisar(Aviso::Descriptor { sesion, respuesta }) {
             return Err(zbus::fdo::Error::Failed(
                 "el compositor se está cerrando".into(),
             ));
@@ -661,7 +725,15 @@ enum AlCerrar {
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl Solicitud {
     // 0.1.0
-    async fn close(&self, #[zbus(object_server)] servidor: &zbus::ObjectServer) {
+    async fn close(
+        &self,
+        #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
+    ) {
+        if !del_portal(conexion, &cabecera).await {
+            return;
+        }
         self.cancelada.store(true, Ordering::Release);
         match &self.al_cerrar {
             AlCerrar::Captura { estado, sesion } => {
@@ -707,14 +779,22 @@ impl Sesion {
     }
 
     // 0.1.0
-    async fn close(&self, #[zbus(object_server)] servidor: &zbus::ObjectServer) {
+    async fn close(
+        &self,
+        #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
+    ) {
+        if !del_portal(conexion, &cabecera).await {
+            return;
+        }
         let sesion = self
             .estado
             .sesiones
             .lock()
             .expect("el mutex de sesiones no se comparte con nada que entre en pánico")
             .remove(&self.ruta);
-        if let Some(sesion) = sesion {
+        if let Some(SesionRegistrada { id: sesion, .. }) = sesion {
             self.estado
                 .selecciones
                 .lock()
@@ -1127,7 +1207,12 @@ impl Screenshot {
         _app_id: &str,
         _parent_window: &str,
         _options: HashMap<String, OwnedValue>,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let (respuesta, espera) = promesa();
         if !self.estado.avisar(Aviso::Captura { respuesta }) {
             return (FALLO, HashMap::new());
@@ -1156,7 +1241,12 @@ impl Screenshot {
         _parent_window: &str,
         _options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let id = self.estado.siguiente_id();
         let ruta_solicitud: OwnedObjectPath = handle.to_owned().into();
         let cancelada = Arc::new(AtomicBool::new(false));
@@ -1216,7 +1306,12 @@ impl Acceso {
         body: &str,
         mut options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let id = self.estado.siguiente_id();
         let denegar = cadena(&mut options, "deny_label")
             .map(|s| limpiar_mnemonico(&s))
@@ -1299,7 +1394,12 @@ impl ElegirApp {
         choices: Vec<String>,
         mut options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let id = self.estado.siguiente_id();
         let ultima = cadena(&mut options, "last_choice");
         let filename = cadena(&mut options, "filename");
@@ -1387,7 +1487,16 @@ impl ElegirApp {
         (CORRECTO, resultados)
     }
 
-    fn update_choices(&self, handle: ObjectPath<'_>, choices: Vec<String>) {
+    async fn update_choices(
+        &self,
+        handle: ObjectPath<'_>,
+        choices: Vec<String>,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
+    ) {
+        if !del_portal(conexion, &cabecera).await {
+            return;
+        }
         let ruta: OwnedObjectPath = handle.to_owned().into();
         let id = self
             .estado
@@ -1583,7 +1692,12 @@ impl Selector {
         title: &str,
         mut options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let modo = if booleano(&mut options, "directory") {
             Modo::Carpeta
         } else {
@@ -1606,7 +1720,12 @@ impl Selector {
         title: &str,
         options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         match self
             .elegir(handle, title, Modo::Guardar, options, servidor)
             .await
@@ -1627,7 +1746,12 @@ impl Selector {
         title: &str,
         mut options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] servidor: &zbus::ObjectServer,
+        #[zbus(connection)] conexion: &zbus::Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        if !del_portal(conexion, &cabecera).await {
+            return (FALLO, HashMap::new());
+        }
         let nombres: Vec<Vec<u8>> = options
             .remove("files")
             .and_then(|v| Vec::try_from(v).ok())
@@ -1937,7 +2061,12 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             crate::backend::actualizar_privacidad(state);
         }
         Aviso::Cancelar { sesion } => cancelar(state, sesion),
-        Aviso::Descriptor { respuesta } => {
+        Aviso::Descriptor { sesion, respuesta } => {
+            if !portal_desbloqueado(state)
+                || !state.emisiones.activas().iter().any(|e| e.sesion == sesion)
+            {
+                return;
+            }
             // Si el hilo de PipeWire no arranca, el portal se queda sin
             // respuesta y vence su plazo: mejor eso que contestarle con un
             // descriptor inventado.
@@ -2187,7 +2316,7 @@ fn consentir(
 ) {
     // Un diálogo cada vez. Dos tarjetas de permiso superpuestas no se pueden
     // contestar por separado, y la segunda taparía a la primera.
-    if state.consentimiento.is_some() {
+    if state.consentimiento.is_some() || !portal_desbloqueado(state) {
         return;
     }
     let salidas: Vec<smithay::output::Output> = state.space.outputs().cloned().collect();
@@ -2256,21 +2385,8 @@ fn consentir(
         }
     }
 
-    // La fuente de otra vez, si sigue existiendo y el tipo sigue permitido. Si
-    // no, se pregunta: la especificación deja a cada backend decidir qué hacer
-    // con una fuente que ya no está, y elegir otra sin preguntar sería
-    // compartir algo que el usuario no ha visto.
-    let restaurada = restaurar.and_then(|fuente| match fuente {
-        FuenteGuardada::Pantalla(conector) if permitir_pantallas => salidas
-            .iter()
-            .position(|o| o.name() == conector)
-            .map(bookos_shell::FuenteCompartir::Pantalla),
-        FuenteGuardada::Ventana { app_id, audio } if permitir_ventanas => ventanas
-            .iter()
-            .position(|w| crate::handlers::app_id(w).as_deref() == Some(app_id.as_str()))
-            .map(|indice| bookos_shell::FuenteCompartir::Ventana { indice, audio }),
-        FuenteGuardada::Pantalla(_) | FuenteGuardada::Ventana { .. } => None,
-    });
+    // Los datos de restauración v1 no prueban una concesión revocable.
+    let _ = restaurar;
 
     let consentimiento = crate::state::Consentimiento {
         sesion,
@@ -2282,12 +2398,6 @@ fn consentir(
         solicitante_app_id: app_id,
         solicitante_app: app.clone(),
     };
-    if let Some(fuente) = restaurada {
-        tracing::info!(sesion, app = %consentimiento.solicitante_app, ?fuente, "fuente restaurada sin diálogo");
-        emitir(state, consentimiento, fuente);
-        return;
-    }
-
     let Some(shell) = state.shell.as_mut() else {
         return;
     };
@@ -2341,6 +2451,9 @@ fn emitir(
     consentimiento: crate::state::Consentimiento,
     fuente: bookos_shell::FuenteCompartir,
 ) {
+    if !portal_desbloqueado(state) {
+        return;
+    }
     let sesion = consentimiento.sesion;
     match fuente {
         bookos_shell::FuenteCompartir::Pantalla(i) => {
@@ -2574,10 +2687,17 @@ pub fn denegar_si_se_cerro(state: &mut crate::state::BookosComp) {
     }
 }
 
+fn portal_desbloqueado(state: &crate::state::BookosComp) -> bool {
+    state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado())
+}
+
 /// La captura de pantalla que pide el portal: la principal entera, a fichero.
 // 0.1.0
 // modified 0.1.1 -- usa DestinoCaptura en vez de un booleano
 fn capturar(state: &mut crate::state::BookosComp, respuesta: Emisario<PathBuf>) {
+    if !portal_desbloqueado(state) || state.captura_portal.is_some() {
+        return;
+    }
     // La principal tiene el origen en (0,0); es la única que sabe capturar
     // `servir_captura_propia`, y sus coordenadas son las de esa pantalla.
     let principal = state
@@ -2605,6 +2725,22 @@ fn capturar(state: &mut crate::state::BookosComp, respuesta: Emisario<PathBuf>) 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn la_ruta_de_sesion_no_es_una_credencial_de_aplicacion() {
+        let alta = SesionRegistrada { id: 7, app_id: "org.example.Prueba".into() };
+        assert_eq!(alta.id_de("org.example.Prueba"), Some(7));
+        assert_eq!(alta.id_de("org.example.Otra"), None);
+    }
+
+    #[test]
+    fn solo_el_propietario_actual_del_nombre_puede_llamar_al_backend() {
+        assert!(mismo_remitente(Some(":1.10"), Some(":1.10")));
+        assert!(!mismo_remitente(Some(":1.11"), Some(":1.10")));
+        assert!(!mismo_remitente(Some(":1.10"), None));
+        assert!(!mismo_remitente(None, Some(":1.10")));
+        assert!(!mismo_remitente(Some(PORTAL_PUBLICO), Some(PORTAL_PUBLICO)));
+    }
 
     /// Cambia las claves en su sitio, añade las que faltan bajo `[Settings]` y
     /// deja intacto lo que escribió KDE.

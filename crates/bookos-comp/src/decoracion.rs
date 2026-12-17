@@ -161,7 +161,18 @@ pub fn barra_en(state: &BookosComp, punto: Point<f64, Logical>) -> Option<(Windo
 /// puede arrastrar.
 // 0.1.0
 pub fn area_util(state: &BookosComp, window: &Window) -> Rectangle<i32, Logical> {
-    let area = state.work_area();
+    ajustar_area(state.work_area(), window)
+}
+
+pub(crate) fn area_util_en(
+    state: &BookosComp,
+    window: &Window,
+    pantalla: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    ajustar_area(state.work_area_en(pantalla), window)
+}
+
+fn ajustar_area(area: Rectangle<i32, Logical>, window: &Window) -> Rectangle<i32, Logical> {
     if !decorada(window) {
         return area;
     }

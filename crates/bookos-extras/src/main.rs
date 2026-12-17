@@ -11,8 +11,9 @@ mod ui;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::fs::File;
+use std::os::fd::FromRawFd;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -24,13 +25,59 @@ use wayland_client::{Connection, QueueHandle, globals::registry_queue_init};
 
 use crate::config::Config;
 use crate::gestos::{EfectoLocal, MotorGestos};
-use crate::protocolo::{Evento, Peticion};
+use crate::protocolo::{Evento, LectorEventos, Peticion};
 use crate::ui::{AccionUi, UiState};
 
-static RECARGAR: AtomicBool = AtomicBool::new(false);
+/// Las órdenes enable/disable/toggle ya envían SIGUSR1. Tratarlo como una
+/// fuente de E/S evita sondear un indicador incluso cuando no hay actividad.
+fn fuente_recarga() -> std::io::Result<File> {
+    // SAFETY: sigemptyset inicializa el conjunto; SIGUSR1 es válido.
+    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mask = unsafe {
+        if libc::sigemptyset(mask.as_mut_ptr()) != 0
+            || libc::sigaddset(mask.as_mut_ptr(), libc::SIGUSR1) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        mask.assume_init()
+    };
+    // SAFETY: -1 pide un descriptor nuevo. File es su único dueño.
+    let fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    // Antes de publicar el PID o inicializar Wayland/UI: los hilos que se
+    // creen después heredarán la máscara; las señales pendientes activan el fd.
+    let err = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) };
+    if err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err));
+    }
+    Ok(file)
+}
 
-extern "C" fn manejar_sigusr1(_: libc::c_int) {
-    RECARGAR.store(true, Ordering::SeqCst);
+fn leer_recarga(mut fd: &File) -> std::io::Result<bool> {
+    let mut registro = [0; std::mem::size_of::<libc::signalfd_siginfo>()];
+    loop {
+        match fd.read(&mut registro) {
+            Ok(n) if n == registro.len() => return Ok(true),
+            Ok(_) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Conectado: calloop puede dormir sin plazo. Desconectado: los eventos de
+/// Wayland no posponen el próximo intento ni disparan intentos adicionales.
+fn espera_reconexion(conectado: bool, plazo: &mut Option<Instant>, ahora: Instant) -> Option<Duration> {
+    if conectado {
+        *plazo = None;
+        return None;
+    }
+    let siguiente = *plazo.get_or_insert_with(|| ahora + Duration::from_secs(1));
+    Some(siguiente.saturating_duration_since(ahora))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -148,7 +195,7 @@ struct App {
     read_token: Option<RegistrationToken>,
     write_token: Option<RegistrationToken>,
     conectado: bool,
-    timer_anim_activo: bool,
+    timer_anim: Option<RegistrationToken>,
 }
 
 impl App {
@@ -164,10 +211,13 @@ impl App {
         if let Some(t) = self.write_token.take() {
             self.handle.remove(t);
         }
-        let salida = self.motor.cancelar_todo();
-        self.aplicar_salida(salida);
-        self.ui.cerrar_cortina_animada(-1.8);
-        self.asegurar_timer_animacion();
+        // El compositor cancela el toque cuando cae su conexión. Cuando ya no
+        // hay socket, ni sus IDs ni las acciones pendientes siguen vigentes.
+        self.motor = MotorGestos::default();
+        self.ui.descartar_sesion_remota();
+        if let Some(t) = self.timer_anim.take() {
+            self.handle.remove(t);
+        }
     }
 
     fn asegurar_fuente_escritura(&mut self) {
@@ -252,21 +302,24 @@ impl App {
     /// Arranca el reloj de animación (~120 Hz) SOLO mientras haya algún muelle activo.
     /// Al asentarse, se apaga por completo (HIG §16.3: reposo = cero trabajo).
     fn asegurar_timer_animacion(&mut self) {
-        if self.timer_anim_activo || !self.ui.animando() {
+        if self.timer_anim.is_some() || !self.ui.animando() {
             return;
         }
-        self.timer_anim_activo = true;
-        let _ = self
+        match self
             .handle
             .insert_source(Timer::from_duration(Duration::from_millis(8)), |_, _, app| {
                 app.ui.tick_animaciones();
                 if app.ui.animando() {
                     TimeoutAction::ToDuration(Duration::from_millis(8))
                 } else {
-                    app.timer_anim_activo = false;
+                    app.timer_anim = None;
                     TimeoutAction::Drop
                 }
-            });
+            })
+        {
+            Ok(token) => self.timer_anim = Some(token),
+            Err(err) => tracing::warn!("no se pudo registrar animación de Extras: {err}"),
+        }
     }
 
     fn procesar_evento(&mut self, evento: Evento) {
@@ -329,6 +382,11 @@ impl App {
     fn aplicar_salida(&mut self, salida: crate::gestos::SalidaGesto) {
         for pet in salida.peticiones {
             self.enviar(&pet);
+        }
+        // Una escritura anterior puede haber cerrado el socket y retirado
+        // las superficies. No reabrirlas con los efectos de ese gesto viejo.
+        if !self.conectado {
+            return;
         }
         for ef in salida.locales {
             match ef {
@@ -400,44 +458,23 @@ fn conectar_compositor(loop_handle: &LoopHandle<'static, App>, app: &mut App) ->
         return false;
     };
     let fuente = Generic::new(stream, Interest::READ, Mode::Level);
-    let mut pendiente = Vec::<u8>::new();
+    let mut lector = LectorEventos::default();
     let res = loop_handle.insert_source(fuente, move |_, stream, app| {
-        let mut cerrar = false;
-        let mut buf = [0u8; 4096];
-        loop {
-            match (&**stream).read(&mut buf) {
-                Ok(0) => {
-                    cerrar = true;
-                    break;
-                }
-                Ok(n) => {
-                    pendiente.extend_from_slice(&buf[..n]);
-                    while let Some(pos) = pendiente.iter().position(|&b| b == b'\n') {
-                        let linea = pendiente.drain(..=pos).collect::<Vec<_>>();
-                        if let Ok(texto) = std::str::from_utf8(&linea) {
-                            let texto = texto.trim();
-                            if !texto.is_empty()
-                                && let Ok(ev) = serde_json::from_str::<Evento>(texto)
-                            {
-                                app.procesar_evento(ev);
-                            }
-                        }
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    cerrar = true;
-                    break;
-                }
-            }
+        let lectura = lector.leer_disponibles(&**stream, |evento| {
+            app.procesar_evento(evento);
+            app.conectado
+        });
+        if matches!(lectura, Ok(true)) {
+            return Ok(PostAction::Continue);
         }
-        if cerrar {
+        if let Err(err) = lectura {
+            tracing::debug!("lectura de Extras cerrada: {err}");
+        }
+        if app.conectado {
             app.desconectar(false);
-            tracing::info!("desconectado de bookos-comp; esperando reconexión");
-            Ok(PostAction::Remove)
-        } else {
-            Ok(PostAction::Continue)
         }
+        tracing::info!("desconectado de bookos-comp; esperando reconexión");
+        Ok(PostAction::Remove)
     });
     let Ok(read_token) = res else {
         return false;
@@ -448,18 +485,14 @@ fn conectar_compositor(loop_handle: &LoopHandle<'static, App>, app: &mut App) ->
     app.conectado = true;
     app.enviar_config();
     app.enviar(&Peticion::PedirNotificaciones);
-    tracing::info!(ruta = %ruta.display(), "conectado a bookos-comp");
-    true
+    if app.conectado {
+        tracing::info!(ruta = %ruta.display(), "conectado a bookos-comp");
+    }
+    app.conectado
 }
 
 fn ejecutar_demonio() -> anyhow::Result<()> {
-    // SAFETY: manejador simple que solo escribe un AtomicBool.
-    unsafe {
-        libc::signal(
-            libc::SIGUSR1,
-            manejar_sigusr1 as *const () as libc::sighandler_t,
-        );
-    }
+    let recarga = fuente_recarga()?;
     let _ = std::fs::write(config::ruta_pid(), std::process::id().to_string());
 
     let cfg = config::cargar();
@@ -488,32 +521,29 @@ fn ejecutar_demonio() -> anyhow::Result<()> {
         read_token: None,
         write_token: None,
         conectado: false,
-        timer_anim_activo: false,
+        timer_anim: None,
     };
 
     conectar_compositor(&handle, &mut app);
 
-    let handle_recon = handle.clone();
     handle
-        .insert_source(
-            Timer::from_duration(Duration::from_millis(750)),
-            move |_, _, app| {
-                if RECARGAR.swap(false, Ordering::SeqCst) {
-                    app.recargar_config();
-                }
-                if !app.conectado {
-                    conectar_compositor(&handle_recon, app);
-                }
-                TimeoutAction::ToDuration(Duration::from_secs(1))
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("Timer: {e}"))?;
+        .insert_source(Generic::new(recarga, Interest::READ, Mode::Level), |_, fd, app| {
+            if leer_recarga(fd)? {
+                app.recargar_config();
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| anyhow::anyhow!("SIGUSR1: {e}"))?;
 
+    let mut plazo = None;
     loop {
-        event_loop.dispatch(None, &mut app)?;
-        if RECARGAR.swap(false, Ordering::SeqCst) {
-            app.recargar_config();
+        let espera = espera_reconexion(app.conectado, &mut plazo, Instant::now());
+        if espera == Some(Duration::ZERO) {
+            plazo = None;
+            conectar_compositor(&handle, &mut app);
+            continue;
         }
+        event_loop.dispatch(espera, &mut app)?;
         app.drenar_acciones_ui();
     }
 }
@@ -521,6 +551,35 @@ fn ejecutar_demonio() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conectado_duerme_sin_timer_y_desconexion_conserva_el_plazo() {
+        let t = Instant::now();
+        let seg = Duration::from_secs(1);
+        let mut plazo = None;
+        assert_eq!(espera_reconexion(true, &mut plazo, t), None);
+        assert_eq!(espera_reconexion(false, &mut plazo, t), Some(seg));
+        assert_eq!(espera_reconexion(false, &mut plazo, t + seg / 2), Some(seg / 2));
+        assert_eq!(espera_reconexion(false, &mut plazo, t + seg), Some(Duration::ZERO));
+        assert_eq!(espera_reconexion(true, &mut plazo, t + seg), None);
+        assert_eq!(espera_reconexion(false, &mut plazo, t + seg * 10), Some(seg));
+    }
+
+    #[test]
+    fn sigusr1_despierta_calloop_sin_timer() {
+        // raise dirige la señal al hilo de esta prueba, no a otros hilos.
+        let fd = fuente_recarga().expect("fuente SIGUSR1");
+        assert!(!leer_recarga(&fd).unwrap());
+        let mut bucle: EventLoop<bool> = EventLoop::try_new().unwrap();
+        bucle.handle().insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, fd, ok| {
+            *ok = leer_recarga(fd)?;
+            Ok(PostAction::Continue)
+        }).unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+        let mut recibido = false;
+        bucle.dispatch(Some(Duration::from_secs(1)), &mut recibido).unwrap();
+        assert!(recibido);
+    }
 
     #[test]
     fn cola_escritura_reintenta_tras_would_block_y_parcial() {
