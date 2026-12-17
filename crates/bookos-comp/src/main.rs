@@ -24,6 +24,7 @@ mod cursor;
 mod decoracion;
 mod desenfoque;
 mod fuente_cristal;
+#[cfg(feature = "udev")]
 mod drminfo;
 mod emision;
 mod emojis;
@@ -96,7 +97,10 @@ fn main() -> anyhow::Result<()> {
             "--fullscreen" | "-f" => fullscreen = true,
             "--kiosko" => modo = Modo::Kiosko { salida: None, greeter: false },
             "--greeter" => modo = Modo::Kiosko { salida: None, greeter: true },
+            #[cfg(feature = "udev")]
             "--drm-info" => return drminfo::run(),
+            #[cfg(not(feature = "udev"))]
+            "--drm-info" => anyhow::bail!("--drm-info requiere una compilación con udev"),
             "--cursor-info" => return cursor::info(),
             // Igual que --drm-info, pero para el otro lado del escritorio: qué
             // está leyendo el panel ahora mismo. Sirve para saber si un estado

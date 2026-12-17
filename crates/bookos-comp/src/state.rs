@@ -1170,11 +1170,10 @@ impl BookosComp {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        // Se le pasa la selección primaria para que un cliente de data-control
-        // pueda leer también esa, no solo el portapapeles: `wl-paste
-        // --primary` es justo para lo que existe el protocolo.
+        // La selección ordinaria ya se entrega al cliente enfocado. Reservar
+        // los protocolos de control global hasta tener un canal privilegiado.
         let data_control_state =
-            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| false);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&dh);
         let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
         // Linux CLOCK_MONOTONIC. DRM usa este mismo reloj cuando el driver
@@ -1197,7 +1196,7 @@ impl BookosComp {
         let pointer_gestures_state =
             smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let text_input_state = TextInputManagerState::new::<Self>(&dh);
-        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| true);
+        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| false);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
@@ -2068,6 +2067,8 @@ impl BookosComp {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Solo existe en la conexión privada que crea el grabador del shell.
+    pub(crate) salida_grabador: Option<smithay::output::Output>,
 }
 
 impl ClientData for ClientState {

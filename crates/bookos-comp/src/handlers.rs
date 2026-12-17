@@ -419,7 +419,7 @@ impl BookosComp {
         });
         if !pending {
             let area = crate::decoracion::area_util(self, window);
-            let pantalla = self.pantalla();
+            let pantalla = self.pantalla_de_ventana(window);
             let es_principal = toplevel.parent().is_none();
             let quiere_completa = self.modo.kiosko()
                 || crate::ventanas::completa(window)
@@ -732,16 +732,17 @@ impl XdgShellHandler for BookosComp {
     }
 
     /// Pantalla completa: el cliente la pide con F11, con su propio botón o al
-    /// darle a "reproducir a pantalla completa". La salida `output` se ignora
-    /// porque de momento solo hay una pantalla.
+    /// darle a "reproducir a pantalla completa". Si propone una salida,
+    /// se le concede mientras siga activa.
     // 0.1.0
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
         if let Some(window) = self.window_de_toplevel(&surface) {
-            self.pantalla_completa(&window, true);
+            let salida = output.as_ref().and_then(smithay::output::Output::from_resource);
+            self.pantalla_completa_en(&window, true, salida.as_ref());
         }
     }
 

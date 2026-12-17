@@ -1,14 +1,14 @@
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bookos_relevo::{
-    Codigo, Operacion, Respuesta, enviar_respuesta, es_dispositivo_drm, peer_uid,
-    recibir_peticion,
+    Codigo, Operacion, Respuesta, enviar_respuesta, es_dispositivo_drm, peer_credenciales,
+    recibir_peticion_antes,
 };
 
 static SALIR: AtomicBool = AtomicBool::new(false);
@@ -214,6 +214,72 @@ fn autorizado_hold(uid: u32, greeter_uid: Option<u32>, extra: Option<u32>) -> bo
     uid == 0 || greeter_uid == Some(uid) || extra == Some(uid)
 }
 
+// Solo el binario del servicio enlaza libsystemd, disponible en BookOS.
+#[link(name = "libsystemd.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn sd_pid_get_session(pid: libc::pid_t, sesion: *mut *mut c_char) -> c_int;
+    fn sd_session_get_uid(sesion: *const c_char, uid: *mut libc::uid_t) -> c_int;
+    fn sd_session_get_vt(sesion: *const c_char, vt: *mut libc::c_uint) -> c_int;
+    fn sd_session_get_seat(sesion: *const c_char, seat: *mut *mut c_char) -> c_int;
+}
+
+fn mismo_terminal(stream: &UnixStream, uid: u32, pid: libc::pid_t, vt: u32) -> bool {
+    // Comprobar la identidad del proceso original incluso si se reutiliza el PID.
+    let mut fd = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: el puntero apunta a un int escribible de longitud correcta.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut fd as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || fd < 0 {
+        return false;
+    }
+    // SAFETY: getsockopt ha entregado la propiedad del descriptor.
+    let proceso = unsafe { OwnedFd::from_raw_fd(fd) };
+    if len as usize != std::mem::size_of::<libc::c_int>() {
+        return false;
+    }
+    let mut sesion = std::ptr::null_mut();
+    let mut seat = std::ptr::null_mut();
+    let mut uid_real = 0;
+    let mut vt_real = 0;
+    let mut pfd = libc::pollfd {
+        fd: proceso.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: las cadenas sd_* se reservan con malloc, se leen solo al
+    // tener éxito y se liberan aquí. poll recibe un único pollfd válido.
+    unsafe {
+        let permitido = sd_pid_get_session(pid, &mut sesion) >= 0
+            && !sesion.is_null()
+            && sd_session_get_uid(sesion, &mut uid_real) >= 0
+            && uid_real == uid
+            && sd_session_get_vt(sesion, &mut vt_real) >= 0
+            && vt_real == vt
+            && sd_session_get_seat(sesion, &mut seat) >= 0
+            && !seat.is_null()
+            && CStr::from_ptr(seat) == c"seat0"
+            && libc::poll(&mut pfd, 1, 0) == 0;
+        libc::free(seat.cast());
+        libc::free(sesion.cast());
+        permitido
+    }
+}
+
+fn autorizado(op: Operacion, vt: u32, confiable: bool, mismo_vt: impl FnOnce() -> bool) -> bool {
+    if vt == 0 {
+        return op == Operacion::Release && confiable;
+    }
+    (1..=63).contains(&vt) && (confiable || (op != Operacion::Hold && mismo_vt()))
+}
+
 fn responder(stream: &std::os::unix::net::UnixStream, codigo: Codigo, cursor: Option<(f32, f32)>) {
     let _ = enviar_respuesta(stream, &Respuesta { codigo, cursor });
 }
@@ -239,7 +305,8 @@ fn run() -> io::Result<()> {
                 estado.soltar();
                 break;
             }
-        } else if terminar_tras_soltar || ahora.saturating_duration_since(inactivo_desde) >= cfg.inactivo
+        } else if terminar_tras_soltar
+            || ahora.saturating_duration_since(inactivo_desde) >= cfg.inactivo
         {
             break;
         }
@@ -275,77 +342,94 @@ fn run() -> io::Result<()> {
             continue;
         }
 
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                    let Ok((pet, fd_recibido)) = recibir_peticion(&stream) else {
-                        continue;
-                    };
-                    let ahora = Instant::now();
-                    match pet.operacion {
-                        Operacion::Hold => {
-                            let ok_uid = peer_uid(&stream).is_ok_and(|uid| {
-                                autorizado_hold(uid, greeter_uid, cfg.uid_extra)
-                            });
-                            if !ok_uid {
-                                responder(&stream, Codigo::Denegado, None);
-                                continue;
-                            }
-                            let Some(fd) = fd_recibido else {
-                                responder(&stream, Codigo::Invalido, None);
-                                continue;
-                            };
-                            if cfg.drm_check && !es_dispositivo_drm(fd.as_fd()) {
-                                responder(&stream, Codigo::Invalido, None);
-                                continue;
-                            }
-                            if pet.vt == 0 {
-                                responder(&stream, Codigo::Invalido, None);
-                                continue;
-                            }
-                            estado.desvincular_fbcon();
-                            estado.relevo = Some(RelevoActivo {
-                                _drm_fd: fd,
-                                vt: pet.vt,
-                                cursor: pet.cursor,
-                                expira: ahora + cfg.timeout,
-                            });
-                            terminar_tras_soltar = false;
-                            responder(&stream, Codigo::Ok, None);
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let limite_relevo = estado
+                    .relevo
+                    .as_ref()
+                    .map_or(inactivo_desde + cfg.inactivo, |r| r.expira);
+                let limite_cliente = limite_relevo.min(Instant::now() + Duration::from_millis(50));
+                if stream.set_nonblocking(false).is_err()
+                    || stream
+                        .set_write_timeout(Some(Duration::from_millis(20)))
+                        .is_err()
+                {
+                    continue;
+                }
+                let Ok((uid, pid)) = peer_credenciales(&stream) else {
+                    continue;
+                };
+                let Ok((pet, fd_recibido)) = recibir_peticion_antes(&stream, limite_cliente) else {
+                    continue;
+                };
+                let confiable = autorizado_hold(uid, greeter_uid, cfg.uid_extra);
+                if !autorizado(pet.operacion, pet.vt, confiable, || {
+                    mismo_terminal(&stream, uid, pid, pet.vt)
+                }) {
+                    responder(&stream, Codigo::Denegado, None);
+                    continue;
+                }
+                let ahora = Instant::now();
+                if ahora >= limite_relevo || SALIR.load(Ordering::SeqCst) {
+                    continue;
+                }
+                match pet.operacion {
+                    Operacion::Hold => {
+                        let Some(fd) = fd_recibido else {
+                            responder(&stream, Codigo::Invalido, None);
+                            continue;
+                        };
+                        if cfg.drm_check && !es_dispositivo_drm(fd.as_fd()) {
+                            responder(&stream, Codigo::Invalido, None);
+                            continue;
                         }
-                        Operacion::Query => {
-                            if let Some(ref relevo) = estado.relevo
-                                && ahora < relevo.expira
-                                && relevo.vt == pet.vt
-                            {
-                                responder(&stream, Codigo::Ok, relevo.cursor);
-                            } else {
-                                responder(&stream, Codigo::Inactivo, None);
-                            }
-                        }
-                        Operacion::Release => {
-                            if let Some(ref relevo) = estado.relevo {
-                                if pet.vt == 0 || relevo.vt == pet.vt {
-                                    estado.soltar();
-                                    terminar_tras_soltar = true;
-                                    responder(&stream, Codigo::Ok, None);
-                                    break;
-                                }
-                                responder(&stream, Codigo::Inactivo, None);
-                            } else {
-                                responder(&stream, Codigo::Inactivo, None);
-                            }
+                        estado.desvincular_fbcon();
+                        estado.relevo = Some(RelevoActivo {
+                            _drm_fd: fd,
+                            vt: pet.vt,
+                            cursor: pet.cursor,
+                            expira: ahora + cfg.timeout,
+                        });
+                        terminar_tras_soltar = false;
+                        responder(&stream, Codigo::Ok, None);
+                    }
+                    Operacion::Query => {
+                        if let Some(ref relevo) = estado.relevo
+                            && ahora < relevo.expira
+                            && relevo.vt == pet.vt
+                        {
+                            responder(&stream, Codigo::Ok, relevo.cursor);
+                        } else {
+                            responder(&stream, Codigo::Inactivo, None);
                         }
                     }
+                    Operacion::Release => {
+                        if let Some(ref relevo) = estado.relevo {
+                            if pet.vt == 0 || relevo.vt == pet.vt {
+                                estado.soltar();
+                                terminar_tras_soltar = true;
+                                responder(&stream, Codigo::Ok, None);
+                                continue;
+                            }
+                            responder(&stream, Codigo::Inactivo, None);
+                        } else {
+                            responder(&stream, Codigo::Inactivo, None);
+                        }
+                    }
+                }
+                if pet.operacion == Operacion::Hold {
                     inactivo_desde = Instant::now();
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
 
@@ -360,5 +444,23 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("bookos-relevo: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_autorizacion {
+    use super::*;
+
+    #[test]
+    fn relevo_distingue_concedente_consumidor_y_otros_terminales() {
+        assert!(autorizado(Operacion::Hold, 2, true, || false));
+        assert!(!autorizado(Operacion::Hold, 2, false, || true));
+        for op in [Operacion::Query, Operacion::Release] {
+            assert!(autorizado(op, 2, false, || true));
+            assert!(!autorizado(op, 2, false, || false));
+            assert!(!autorizado(op, 0, false, || true));
+            assert!(!autorizado(op, 64, true, || true));
+        }
+        assert!(autorizado(Operacion::Release, 0, true, || false));
     }
 }

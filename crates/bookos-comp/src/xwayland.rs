@@ -359,7 +359,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
                     && crate::multitarea::raiz(self, elemento) == *elemento))
         {
             let rect = if crate::ventanas::completa(elemento) {
-                self.pantalla()
+                self.pantalla_de_ventana(elemento)
             } else if let Some(zona) = crate::ventanas::zona_de(elemento) {
                 zona.rect(crate::decoracion::area_util(self, elemento))
             } else {
@@ -411,6 +411,17 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         let Some(elemento) = self.window_de_x11(&window) else {
             return;
         };
+        if window.is_override_redirect() {
+            if self.space.element_location(&elemento) != Some(geometry.loc) {
+                self.mapear_sin_elevar(&elemento, geometry.loc);
+                self.needs_redraw = true;
+            }
+            if !crate::ventanas::colocada(&elemento) {
+                self.colocar_si_es_nueva(&elemento);
+                self.needs_redraw = true;
+            }
+            return;
+        }
         if !crate::ventanas::colocada(&elemento) {
             self.colocar_si_es_nueva(&elemento);
             self.needs_redraw = true;

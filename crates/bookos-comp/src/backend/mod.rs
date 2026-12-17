@@ -3276,6 +3276,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
     use smithay::backend::renderer::{ExportMem, Offscreen};
 
     crate::portal::purgar_emisiones_muertas(state);
+    // Las peticiones pueden haberse concedido antes del bloqueo. Comprobar
+    // de nuevo al servir, antes de componer o exportar píxeles de la sesión.
+    if !state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()) {
+        for pendiente in state.capturas_pantalla.drain(..) {
+            pendiente.frame.failed();
+        }
+        return;
+    }
 
     // Solo las de esta salida; las de otra esperan a que le toque dibujar.
     let mias: Vec<usize> = state
@@ -3287,19 +3295,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
         .collect();
     let ahora = std::time::Instant::now();
     let es_principal = output.current_location() == (0, 0).into();
-    let bloqueado_emision = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
     let emisiones = state.emisiones.tocan(output, ahora);
-    let emisiones_ventanas = if bloqueado_emision {
-        Vec::new()
-    } else {
-        state.emisiones.tocan_ventanas(
-            output,
-            es_principal,
-            &state.space,
-            state.pointer_location,
-            ahora,
-        )
-    };
+    let emisiones_ventanas = state.emisiones.tocan_ventanas(
+        output,
+        es_principal,
+        &state.space,
+        state.pointer_location,
+        ahora,
+    );
     if mias.is_empty() && emisiones.is_empty() && emisiones_ventanas.is_empty() {
         return;
     }
@@ -3321,6 +3324,14 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
             escena(state, renderer, output)
         };
         state.ocultar_pill_grabacion = false;
+        // La escena es global, pero el buffer que se entrega solo representa
+        // esta salida. Aplicar el mismo traslado que la presentación en KMS.
+        use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+        let origen: Point<i32, smithay::utils::Physical> = output.current_location().to_f64()
+            .to_physical_precise_round(output.current_scale().fractional_scale());
+        let elementos: Vec<_> = elementos.into_iter().map(|el| {
+            RelocateRenderElement::from_element(el, (-origen.x, -origen.y), Relocate::Relative)
+        }).collect();
 
         // añadido en la 0.2.3 -- las copias por dmabuf se componen directamente en
         // el buffer del cliente: sin buffer intermedio y sin pasar por la CPU, que
@@ -3653,6 +3664,11 @@ pub(super) fn servir_captura_propia_con_escena(
         return;
     };
     state.captura_pedida = None;
+    if !state.shell.as_ref().is_some_and(|shell| !shell.esta_bloqueado()) {
+        state.captura_portal = None;
+        state.color_portal = None;
+        return;
+    }
 
     let escala = output.current_scale().fractional_scale();
     let tamano = crate::captura::tamano_de(output);
@@ -4486,6 +4502,7 @@ fn avance_fundido(state: &mut BookosComp) -> Option<f32> {
 /// para salir del paso si un driver importa mal. Los clientes vuelven a
 /// `wl_shm`, que es exactamente lo que había antes de esto.
 // 0.1.0
+#[cfg(feature = "udev")]
 pub fn anunciar_dmabuf(
     state: &mut BookosComp,
     display: &smithay::backend::egl::EGLDisplay,
@@ -4522,6 +4539,17 @@ pub fn anunciar_dmabuf(
         // Sin el global la sesión sigue, con los clientes por shm.
         Err(err) => tracing::error!("no se pudo construir el feedback de dmabuf: {err}"),
     }
+}
+
+// El build solo winit no tiene soporte para consultar el nodo DRM del EGLDevice.
+// En modo anidado sigue funcionando por memoria compartida.
+#[cfg(all(feature = "winit", not(feature = "udev")))]
+pub fn anunciar_dmabuf(
+    _state: &mut BookosComp,
+    _display: &smithay::backend::egl::EGLDisplay,
+    _formatos: smithay::backend::allocator::format::FormatSet,
+) {
+    tracing::debug!("compilación sin backend DRM: se usa wl_shm");
 }
 
 // 0.1.0

@@ -1678,7 +1678,13 @@ impl BookosComp {
 
     // 0.1.0
     pub fn work_area(&self) -> Rectangle<i32, Logical> {
-        let pantalla = self.pantalla();
+        self.work_area_en(self.pantalla())
+    }
+
+    pub(crate) fn work_area_en(
+        &self,
+        pantalla: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
         // Un panel que esquiva ventanas **no reserva sitio**: si lo reservara
         // no habría nada que esquivar, porque ninguna ventana llegaría hasta
         // él. Es lo que hace KDE con el mismo modo.
@@ -1715,7 +1721,7 @@ impl BookosComp {
         )
     }
 
-    fn mapear_sin_elevar(&mut self, window: &Window, loc: Point<i32, Logical>) {
+    pub(crate) fn mapear_sin_elevar(&mut self, window: &Window, loc: Point<i32, Logical>) {
         let pila: Vec<_> = self.space.elements().cloned().collect();
         self.space.map_element(window.clone(), loc, false);
         for w in pila {
@@ -1757,7 +1763,7 @@ impl BookosComp {
             return;
         }
         let area = if completa(window) {
-            self.pantalla()
+            self.pantalla_de_ventana(window)
         } else {
             crate::decoracion::area_util(self, window)
         };
@@ -1848,7 +1854,7 @@ impl BookosComp {
                 || (!es_dialogo
                     && self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada));
         if quiere_completa {
-            let pantalla = self.pantalla();
+            let pantalla = self.pantalla_de_ventana(window);
             if puede_maximizarse(window, pantalla.size) {
                 estado(window).completa.set(true);
                 if estado(window).restaurar.get().is_none() {
@@ -2637,14 +2643,27 @@ impl BookosComp {
     // 0.1.0
     // modified 0.1.1 -- separa del grupo al ponerla a pantalla completa
     pub fn pantalla_completa(&mut self, window: &Window, activar: bool) {
-        let era_inhibido = self.idle_inhibido();
-        if activar {
-            crate::multitarea::separar(self, window);
-        }
-        if completa(window) == activar {
+        self.pantalla_completa_en(window, activar, None);
+    }
+
+    pub(crate) fn pantalla_completa_en(
+        &mut self,
+        window: &Window,
+        activar: bool,
+        salida: Option<&Output>,
+    ) {
+        let solicitada = salida.and_then(|salida| self.space.output_geometry(salida));
+        let pantalla = solicitada.unwrap_or_else(|| self.pantalla_de_ventana(window));
+        let ya_completa = completa(window);
+        if ya_completa == activar
+            && (!activar || solicitada.is_none() || pantalla == self.pantalla_de_ventana(window))
+        {
             return;
         }
-        let pantalla = self.pantalla();
+        let era_inhibido = self.idle_inhibido();
+        if activar && !ya_completa {
+            crate::multitarea::separar(self, window);
+        }
         let actual = self
             .space
             .element_location(window)
@@ -2654,14 +2673,15 @@ impl BookosComp {
             // A dónde volver: solo se guarda si no había nada guardado ya, para
             // no perder el tamaño flotante de una ventana que estaba encajada
             // cuando el cliente pidió pantalla completa.
-            if let Some(actual) = actual
+            if !ya_completa
+                && let Some(actual) = actual
                 && estado(window).restaurar.get().is_none()
             {
                 guardar_restaurar(window, actual);
             }
             pantalla
         } else {
-            let area = crate::decoracion::area_util(self, window);
+            let area = crate::decoracion::area_util_en(self, window, pantalla);
             if let Some(zona) = zona_de(window) {
                 // Seguía encajada (la zona no se toca al entrar): vuelve a su
                 // zona y lo guardado se queda para cuando la desencajen. Antes
@@ -2673,6 +2693,11 @@ impl BookosComp {
                 // Sin nada guardado se vuelve al área útil: perder el sitio de
                 // antes es malo, pero dejar la ventana tapando el panel es peor.
                 let previa = tomar_restaurar(window).unwrap_or_else(|| Zona::Maxima.rect(area));
+                let area = self
+                    .pantalla_en_punto(previa.loc)
+                    .map_or(area, |original| {
+                        crate::decoracion::area_util_en(self, window, original)
+                    });
                 Rectangle::new(confinar(previa.loc, previa.size, area), previa.size)
             }
         };
@@ -2700,6 +2725,21 @@ impl BookosComp {
         crate::handlers::sincronizar_inhibicion(self, era_inhibido);
         self.needs_redraw = true;
         self.revisar_barras();
+    }
+
+    /// La pantalla de una ventana no debe cambiar al mover el puntero.
+    pub(crate) fn pantalla_de_ventana(&self, window: &Window) -> Rectangle<i32, Logical> {
+        self.space
+            .element_location(window)
+            .and_then(|loc| self.pantalla_en_punto(loc))
+            .unwrap_or_else(|| self.pantalla())
+    }
+
+    fn pantalla_en_punto(&self, loc: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+        self.space
+            .output_under(loc.to_f64())
+            .next()
+            .and_then(|salida| self.space.output_geometry(salida))
     }
 
     /// La pantalla entera, en lógicos: lo mismo que `work_area` pero sin
@@ -2843,12 +2883,7 @@ impl BookosComp {
             // Las que se están apartando ya se van: esperar a que salgan para
             // traer el dock sumaba el viaje entero (260 ms) a su propia
             // animación de entrada.
-            .filter(|w| {
-                w.alive()
-                    && colocada(w)
-                    && !self.escritorios.se_va(w)
-                    && crate::multitarea::visible(self, w)
-            })
+            .filter(|w| self.ventana_cuenta_para_barras(w) && colocada(w))
             .filter_map(|w| {
                 let cuerpo = Rectangle::new(self.space.element_location(w)?, w.geometry().size);
                 // La barra de título que dibujamos nosotros va **encima** de la
@@ -2873,6 +2908,18 @@ impl BookosComp {
         }
     }
 
+    fn ventana_cuenta_para_barras(&self, window: &Window) -> bool {
+        window.alive()
+            && !self.escritorios.se_va(window)
+            && encogido(window).is_none()
+            && crate::multitarea::visible(self, window)
+            // Tooltips, menús y otras superficies auxiliares de X11 no son
+            // la app activa, aunque el cliente las dibuje por encima de ella.
+            && !window
+                .x11_surface()
+                .is_some_and(|x11| x11.is_override_redirect())
+    }
+
     /// ¿Hay alguna ventana a pantalla completa activa arriba del todo en alguna salida?
     ///
     /// Lo pregunta la escena para no dibujar el shell encima e inhibir la
@@ -2887,7 +2934,7 @@ impl BookosComp {
             self.space
                 .elements()
                 .rev()
-                .find(|w| w.alive())
+                .find(|w| self.ventana_cuenta_para_barras(w))
                 .is_some_and(completa)
         }
     }
@@ -2905,7 +2952,7 @@ impl BookosComp {
         self.space
             .elements()
             .rev()
-            .filter(|w| w.alive() && !self.escritorios.se_va(w))
+            .filter(|w| self.ventana_cuenta_para_barras(w))
             .find(|window| {
                 self.space
                     .element_location(window)
