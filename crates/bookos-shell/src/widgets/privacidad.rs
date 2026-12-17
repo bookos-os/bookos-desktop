@@ -72,8 +72,15 @@ fn anillo(estado: Privacidad) -> String {
             })
             .collect(),
     };
+    let [r, g, b, _] = if tema::es_claro() {
+        tema::texto()
+    } else {
+        iced_core::Color::WHITE
+    }
+    .into_rgba8();
+    let punto = format!("#{r:02x}{g:02x}{b:02x}");
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{arcos}<circle cx="12" cy="12" r="2.4" fill="#ffffff"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{arcos}<circle cx="12" cy="12" r="2.4" fill="{punto}"/></svg>"##
     )
 }
 
@@ -128,6 +135,12 @@ impl Widget for Indicador {
 
     fn refrescar(&mut self) -> bool {
         false
+    }
+
+    fn aplicar_tema(&mut self) {
+        if self.estado.cuantos() > 0 {
+            self.icono = Some(icono::desde_svg(&anillo(self.estado)));
+        }
     }
 
     // modified 0.2.4 -- anillo que entra y sale con muelle

@@ -264,6 +264,7 @@ pub struct Portapapeles {
     sobre_cerrar: bool,
     sobre_vaciar: bool,
     agarre: Option<(f32, f32)>,
+    ultimo_puntero: Option<(f32, f32)>,
     ancho_vaciar: f32,
     iconos: IconosPortapapeles,
 }
@@ -290,6 +291,7 @@ impl Portapapeles {
             sobre_cerrar: false,
             sobre_vaciar: false,
             agarre: None,
+            ultimo_puntero: None,
             ancho_vaciar,
             iconos: IconosPortapapeles::cargar(),
         };
@@ -532,15 +534,7 @@ impl Portapapeles {
         None
     }
 
-    pub fn puntero(&mut self, punto: Option<(f32, f32)>) -> bool {
-        if let (Some((ax, ay)), Some((px, py)), Ancla::Punto { x, y }) =
-            (self.agarre, punto, &mut self.ancla)
-        {
-            let antes = (*x, *y);
-            *x += px - ax;
-            *y += py - ay;
-            return (*x, *y) != antes;
-        }
+    fn actualizar_hover(&mut self, punto: Option<(f32, f32)>) -> bool {
         let zona = punto.and_then(|(x, y)| self.zona_en(x, y));
         let (tarjeta, fijar, eliminar, tab, cerrar, vaciar) = match zona {
             Some(Zona::Tarjeta(i)) => (Some(i), None, None, None, false, false),
@@ -565,6 +559,19 @@ impl Portapapeles {
             cambio = true;
         }
         cambio
+    }
+
+    pub fn puntero(&mut self, punto: Option<(f32, f32)>) -> bool {
+        self.ultimo_puntero = punto;
+        if let (Some((ax, ay)), Some((px, py)), Ancla::Punto { x, y }) =
+            (self.agarre, punto, &mut self.ancla)
+        {
+            let antes = (*x, *y);
+            *x += px - ax;
+            *y += py - ay;
+            return (*x, *y) != antes;
+        }
+        self.actualizar_hover(punto)
     }
 
     pub fn pulsar(&mut self, x: f32, y: f32) -> Option<Accion> {
@@ -641,7 +648,7 @@ impl Portapapeles {
                 self.elegido = self.elegido.min(self.posiciones.len() - 1);
             }
         }
-        self.tarjeta_senalada.señalar(None);
+        self.actualizar_hover(self.ultimo_puntero);
         true
     }
 
@@ -1004,7 +1011,7 @@ impl Portapapeles {
             let desp = self.desplazamiento.valor();
             let primera_idx = self
                 .posiciones
-                .partition_point(|&(cy, ch)| cy + ch <= desp)
+                .partition_point(|&(cy, ch)| cy + ch + CARD_GAP <= desp)
                 .min(self.posiciones.len() - 1);
             let offset_inicial = (desp - self.posiciones[primera_idx].0).max(0.0);
 
@@ -1339,7 +1346,13 @@ fn normalizar_entrada(el: &ElementoPortapapeles) -> String {
     let mut out = String::new();
     match &el.contenido {
         ContenidoPortapapeles::Texto(tx) => {
-            normalizar_en(tx, &mut out);
+            let limite = tx
+                .char_indices()
+                .take_while(|&(i, _)| i < 4096)
+                .last()
+                .map_or(tx.len(), |(i, c)| i + c.len_utf8())
+                .min(tx.len());
+            normalizar_en(&tx[..limite], &mut out);
             if let Some(origen) = el.origen.as_deref()
                 && !origen.is_empty()
             {
@@ -1652,5 +1665,21 @@ mod tests {
         }
         assert_eq!(p.visibles.len(), 1);
         assert_eq!(p.elementos[p.visibles[0]].id, 30);
+    }
+
+    #[test]
+    fn desplazamiento_en_hueco_conserva_indice_anterior_y_recorte() {
+        let items: Vec<_> = (0..6)
+            .map(|i| item_texto(i as u64, &format!("linea {i}"), false))
+            .collect();
+        let mut p = Portapapeles::new(20.0, 20.0, items);
+        let (cy0, ch0) = p.posiciones[0];
+        let desp = cy0 + ch0 + CARD_GAP * 0.5;
+        assert!(p.desplazar_con_origen(desp, true));
+        let idx = p
+            .posiciones
+            .partition_point(|&(cy, ch)| cy + ch + CARD_GAP <= p.desplazamiento.valor())
+            .min(p.posiciones.len() - 1);
+        assert_eq!(idx, 0);
     }
 }

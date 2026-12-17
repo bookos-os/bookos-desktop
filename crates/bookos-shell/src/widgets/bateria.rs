@@ -371,8 +371,8 @@ pub struct Bateria {
     perfil: Option<String>,
     /// Cuándo se leyó por última vez cada una de las dos cosas caras. Ver
     /// [`CADA_PERFIL`] y [`CADA_MINUTOS`].
-    perfil_leido: Instant,
-    minutos_leidos: Instant,
+    perfil_leido: Option<Instant>,
+    minutos_leidos: Option<Instant>,
     /// Evita pedir `power-saver` en cada aviso de udev mientras siga baja.
     ahorro_automatico: bool,
     /// Cuándo cruzó el 15 %, para los dos latidos de la cifra.
@@ -423,10 +423,8 @@ impl Bateria {
             icono: None,
             icono_nombre: String::new(),
             perfil: None,
-            // Restados, para que el primer refresco —el del arranque— lea las
-            // dos: el panel tiene que salir con su color y su tiempo puestos.
-            perfil_leido: Instant::now() - CADA_PERFIL,
-            minutos_leidos: Instant::now() - CADA_MINUTOS,
+            perfil_leido: None,
+            minutos_leidos: None,
             ahorro_automatico: false,
             alerta_desde: None,
             rayo: icono::desde_svg(RAYO_PEQUEÑO),
@@ -616,11 +614,14 @@ impl Bateria {
     /// llegan en ráfaga con cada evento de `power_supply`.
     // 0.1.0
     fn perfil(&mut self) -> Option<String> {
-        if !PERFIL_SUCIO.swap(false, Ordering::Relaxed) && self.perfil_leido.elapsed() < CADA_PERFIL
+        if !PERFIL_SUCIO.swap(false, Ordering::Relaxed)
+            && self
+                .perfil_leido
+                .is_some_and(|t| t.elapsed() < CADA_PERFIL)
         {
             return self.perfil.clone();
         }
-        self.perfil_leido = Instant::now();
+        self.perfil_leido = Some(Instant::now());
         leer_perfil_efectivo()
     }
 
@@ -670,9 +671,11 @@ impl Widget for Bateria {
     fn refrescar(&mut self) -> bool {
         // El tiempo restante solo se estima de tanto en tanto: es la parte que
         // le cuesta medio milisegundo al controlador embebido.
-        let toca_minutos = self.minutos_leidos.elapsed() >= CADA_MINUTOS;
+        let toca_minutos = self
+            .minutos_leidos
+            .is_none_or(|t| t.elapsed() >= CADA_MINUTOS);
         if toca_minutos {
-            self.minutos_leidos = Instant::now();
+            self.minutos_leidos = Some(Instant::now());
         }
         let mut fresco = Battery::read(toca_minutos);
         if let Some(b) = fresco.as_mut() {
@@ -705,8 +708,10 @@ impl Widget for Bateria {
 
     // 0.1.0
     fn animando(&self) -> bool {
-        self.alerta_desde
-            .is_some_and(|t| t.elapsed() < D_ALERTA * LATIDOS)
+        !tema::efectos_reducidos()
+            && self
+                .alerta_desde
+                .is_some_and(|t| t.elapsed() < D_ALERTA * LATIDOS)
     }
 
     /// La píldora, el rayo si carga y el tiempo restante si lo hay.

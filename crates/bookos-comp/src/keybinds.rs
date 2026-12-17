@@ -805,19 +805,18 @@ pub fn ejecutar(state: &mut BookosComp, accion: Accion) {
                 return;
             }
             state.salida_armada = Some(std::time::Instant::now());
-            if let Some(shell) = state.shell.as_mut() {
-                shell.mostrar_osd(
-                    "salir",
-                    None,
-                    Some(
-                        bookos_shell::t(
-                            "Pulsa otra vez para cerrar la sesión",
-                            "Press again to end the session",
-                        )
-                        .into(),
-                    ),
-                );
-            }
+            crate::notificaciones::mostrar_osd(
+                state,
+                "salir",
+                None,
+                Some(
+                    bookos_shell::t(
+                        "Pulsa otra vez para cerrar la sesión",
+                        "Press again to end the session",
+                    )
+                    .into(),
+                ),
+            );
             state.needs_redraw = true;
         }
         Accion::Escritorio(n) => crate::escritorios::cambiar_aqui(state, n),
@@ -973,7 +972,7 @@ pub fn ejecutar(state: &mut BookosComp, accion: Accion) {
             // encima del intento anterior.
             if state.bloqueo.comprobando.is_none() {
                 state.bloqueo.fallo = false;
-                state.bloqueo.escrito.push(c);
+                state.bloqueo.push_secreto(c);
                 refrescar_bloqueo(state);
             }
         }
@@ -1199,9 +1198,7 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             }
             if let Err(err) = crate::pantallas::aplicar_modo_rapido(state, modo) {
                 tracing::warn!("no se pudo aplicar el modo de proyección: {err}");
-                if let Some(shell) = state.shell.as_mut() {
-                    shell.mostrar_osd("pantalla", None, Some(err));
-                }
+                crate::notificaciones::mostrar_osd(state, "pantalla", None, Some(err));
             }
             state.needs_redraw = true;
         }
@@ -2573,13 +2570,25 @@ fn recoger_comprobacion(state: &mut BookosComp) {
                         );
                         let generacion = state.bloqueo_generacion;
                         let resultado = state.loop_handle.insert_source(
-                            Timer::from_duration(std::time::Duration::from_secs(demora)),
+                            Timer::from_duration(std::time::Duration::from_secs(1)),
                             move |_, _, state| {
-                                if state.bloqueo_generacion == generacion {
-                                    state.bloqueo.reintentar_desde = None;
-                                    refrescar_bloqueo(state);
+                                if state.bloqueo_generacion != generacion {
+                                    return TimeoutAction::Drop;
                                 }
-                                TimeoutAction::Drop
+                                let ahora = std::time::Instant::now();
+                                if state
+                                    .bloqueo
+                                    .reintentar_desde
+                                    .is_some_and(|hasta| hasta > ahora)
+                                {
+                                    refrescar_bloqueo(state);
+                                    TimeoutAction::ToDuration(std::time::Duration::from_secs(1))
+                                } else {
+                                    state.bloqueo.reintentar_desde = None;
+                                    state.bloqueo.fallo = false;
+                                    refrescar_bloqueo(state);
+                                    TimeoutAction::Drop
+                                }
                             },
                         );
                         if let Err(err) = resultado {
@@ -2730,15 +2739,12 @@ fn alternar_lector(state: &mut BookosComp) {
         }
     }
     tracing::info!(encender, "lector de pantalla");
-    if let Some(shell) = state.shell.as_mut() {
-        let texto = if encender {
-            bookos_shell::t("Lector de pantalla activado", "Screen reader enabled")
-        } else {
-            bookos_shell::t("Lector de pantalla desactivado", "Screen reader disabled")
-        };
-        shell.mostrar_osd("ojo", None, Some(texto.into()));
-    }
-    state.needs_redraw = true;
+    let texto = if encender {
+        bookos_shell::t("Lector de pantalla activado", "Screen reader enabled")
+    } else {
+        bookos_shell::t("Lector de pantalla desactivado", "Screen reader disabled")
+    };
+    crate::notificaciones::mostrar_osd(state, "ojo", None, Some(texto.into()));
 }
 
 // 0.1.0
@@ -3120,6 +3126,13 @@ fn echar_bloqueo_con(state: &mut BookosComp, con_huella: bool) -> bool {
         shell.cerrar_captura();
         shell.cancelar_gestos();
     }
+    crate::teclado::retirar(state);
+    if let Some(kb) = state.seat.get_keyboard() {
+        kb.set_focus(state, None, SERIAL_COUNTER.next_serial());
+    }
+    if let Some(mini) = state.miniatura_captura.as_mut() {
+        mini.cancelar_apertura(std::time::Instant::now());
+    }
     crate::input::cursor_de_captura(state);
     state.soltar_arrastre();
     crate::input::soltar_escritorio(state);
@@ -3131,8 +3144,13 @@ fn echar_bloqueo_con(state: &mut BookosComp, con_huella: bool) -> bool {
     let pantalla = state.pantalla_logica();
     let hora = bookos_shell::Shell::hora_bloqueo();
     let fecha = bookos_shell::Shell::fecha_bloqueo();
+    let caps_lock = state
+        .seat
+        .get_keyboard()
+        .is_some_and(|k| k.modifier_state().caps_lock);
     if let Some(shell) = state.shell.as_mut() {
         shell.bloquear(hora, fecha, pantalla);
+        shell.bloqueo_caps_lock(caps_lock);
     }
     // Sin mover el ratón no hay `motion` que haga el `leave`, y la ventana
     // que estaba señalada conservaría su cursor sobre el bloqueo.
@@ -3175,10 +3193,11 @@ pub(crate) fn programar_medios_bloqueo(state: &mut BookosComp) {
         return;
     }
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    const CADA_MEDIOS: std::time::Duration = std::time::Duration::from_secs(1);
+    const CADA_MEDIOS_ACTIVO: std::time::Duration = std::time::Duration::from_secs(1);
+    const CADA_MEDIOS_REPOSO: std::time::Duration = std::time::Duration::from_secs(5);
     let generacion = state.bloqueo_generacion;
     match state.loop_handle.insert_source(
-        Timer::from_duration(CADA_MEDIOS),
+        Timer::from_duration(CADA_MEDIOS_ACTIVO),
         move |_, _, state: &mut BookosComp| {
             if state.bloqueo_generacion != generacion
                 || !state.dpms_encendido
@@ -3188,7 +3207,16 @@ pub(crate) fn programar_medios_bloqueo(state: &mut BookosComp) {
                 return TimeoutAction::Drop;
             }
             leer_medios_bloqueo(state);
-            TimeoutAction::ToDuration(CADA_MEDIOS)
+            let intervalo = if state
+                .shell
+                .as_ref()
+                .is_some_and(|s| s.bloqueo_medios_activos())
+            {
+                CADA_MEDIOS_ACTIVO
+            } else {
+                CADA_MEDIOS_REPOSO
+            };
+            TimeoutAction::ToDuration(intervalo)
         },
     ) {
         Ok(token) => state.tick_medios_bloqueo = Some(token),
@@ -3204,6 +3232,9 @@ pub(crate) fn preparar_para_dormir(
     state: &mut BookosComp,
 ) -> Option<crate::autenticar::VigilanciaHuella> {
     echar_bloqueo_con(state, false);
+    state.bloqueo_generacion = state.bloqueo_generacion.wrapping_add(1);
+    state.bloqueo.comprobando = None;
+    state.bloqueo.olvidar_escrito();
     crate::backend::cancelar_suspension_inactividad(state);
     cancelar_medios_bloqueo(state);
     crate::backend::apagar_dpms(state);

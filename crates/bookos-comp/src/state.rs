@@ -81,6 +81,20 @@ pub struct Bloqueo {
 }
 
 impl Bloqueo {
+    /// Añade un carácter sin dejar copias antiguas sin poner a cero en el montón
+    /// si hiciera falta ampliar la capacidad del buffer.
+    pub fn push_secreto(&mut self, c: char) {
+        let falta = c.len_utf8();
+        if self.escrito.len() + falta > self.escrito.capacity() {
+            let nueva_cap = (self.escrito.capacity().max(64) * 2).max(self.escrito.len() + falta);
+            let mut nuevo = String::with_capacity(nueva_cap);
+            nuevo.push_str(&self.escrito);
+            self.olvidar_escrito();
+            self.escrito = nuevo;
+        }
+        self.escrito.push(c);
+    }
+
     /// Quita el último carácter y pone a ceros el hueco que deja.
     ///
     /// `String::pop()` a secas solo mueve la longitud: el byte del carácter
@@ -118,6 +132,12 @@ impl Bloqueo {
     }
 }
 
+impl Drop for Bloqueo {
+    fn drop(&mut self) {
+        self.olvidar_escrito();
+    }
+}
+
 /// Pone a ceros la parte de la capacidad reservada que no cubre la longitud
 /// actual: donde se queda un carácter recién borrado con `pop()`, o el resto
 /// de una asignación más grande que la que hace falta ahora.
@@ -146,10 +166,8 @@ mod tests_bloqueo {
 
     #[test]
     fn olvidar_escrito_pone_los_bytes_a_cero_y_no_solo_la_longitud() {
-        let mut b = Bloqueo {
-            escrito: String::with_capacity(32),
-            ..Default::default()
-        };
+        let mut b = Bloqueo::default();
+        b.escrito = String::with_capacity(32);
         b.escrito.push_str("hunter2");
         assert!(
             !capacidad_a_ceros(&b.escrito),
@@ -167,10 +185,8 @@ mod tests_bloqueo {
 
     #[test]
     fn borrar_ultimo_no_deja_el_caracter_quitado_legible() {
-        let mut b = Bloqueo {
-            escrito: String::with_capacity(32),
-            ..Default::default()
-        };
+        let mut b = Bloqueo::default();
+        b.escrito = String::with_capacity(32);
         b.escrito.push_str("secreto");
 
         b.borrar_ultimo();
@@ -369,8 +385,8 @@ pub struct BookosComp {
     /// El contador de cambios del cristal. Sube en cada frame porque lo que
     /// desenfoca —el escritorio de debajo— puede haber cambiado.
     pub cristal_commit: smithay::backend::renderer::utils::CommitCounter,
-    /// Firma del estado del cristal para invalidar el damage solo al cambiar.
-    pub ultimo_cristal_firma: u64,
+    /// Firma del estado del cristal por salida para invalidar el damage solo al cambiar.
+    pub ultimo_cristal_firma: std::collections::HashMap<String, u64>,
     /// Posición del cursor en coordenadas lógicas del compositor.
     pub pointer_location: smithay::utils::Point<f64, smithay::utils::Logical>,
     /// El shell in-process. `None` hasta que el backend sabe el tamaño de la
@@ -1368,8 +1384,9 @@ impl BookosComp {
                     && generacion == state.bloqueo_generacion
                     && let Some(shell) = state.shell.as_mut()
                 {
-                    shell.bloqueo_medio(lectura);
-                    state.needs_redraw = true;
+                    if shell.bloqueo_medio(lectura) {
+                        state.needs_redraw = true;
+                    }
                 }
             })
             .map_err(|err| anyhow::anyhow!("insert_source(medios bloqueo): {err}"))?;
@@ -1521,7 +1538,7 @@ impl BookosComp {
             fondo: None,
             cristal: None,
             cristal_commit: Default::default(),
-            ultimo_cristal_firma: 0,
+            ultimo_cristal_firma: std::collections::HashMap::new(),
             pointer_location: (0.0, 0.0).into(),
             shell: None,
             gestos: crate::gestos::Gestos::default(),
@@ -1993,19 +2010,12 @@ impl BookosComp {
     /// final de la misma vuelta que procesó el commit o la destrucción.
     // 0.1.0
     fn actualizar_foreign_toplevels(&mut self) {
-        let vivas: Vec<_> = self
-            .space
-            .elements()
-            .filter(|window| window.alive())
-            .cloned()
-            .collect();
-
         let mut i = 0;
         while i < self.toplevels_publicados.len() {
-            if vivas
-                .iter()
-                .any(|window| *window == self.toplevels_publicados[i].window)
-            {
+            let sigue = self.space.elements().any(|window| {
+                window.alive() && *window == self.toplevels_publicados[i].window
+            });
+            if sigue {
                 i += 1;
             } else {
                 let publicado = self.toplevels_publicados.remove(i);
@@ -2014,13 +2024,14 @@ impl BookosComp {
             }
         }
 
-        for window in vivas {
-            let titulo = crate::handlers::titulo(&window).unwrap_or_default();
-            let app_id = crate::handlers::app_id(&window).unwrap_or_default();
+        let mut nuevas = Vec::new();
+        for window in self.space.elements().filter(|window| window.alive()) {
+            let titulo = crate::handlers::titulo(window).unwrap_or_default();
+            let app_id = crate::handlers::app_id(window).unwrap_or_default();
             if let Some(publicado) = self
                 .toplevels_publicados
                 .iter_mut()
-                .find(|publicado| publicado.window == window)
+                .find(|publicado| &publicado.window == window)
             {
                 let cambio = publicado.titulo != titulo || publicado.app_id != app_id;
                 if publicado.titulo != titulo {
@@ -2035,16 +2046,20 @@ impl BookosComp {
                     publicado.handle.send_done();
                 }
             } else {
-                let handle = self
-                    .foreign_toplevel_list_state
-                    .new_toplevel::<Self>(&titulo, &app_id);
-                self.toplevels_publicados.push(ToplevelPublicado {
-                    window,
-                    handle,
-                    titulo,
-                    app_id,
-                });
+                nuevas.push((window.clone(), titulo, app_id));
             }
+        }
+
+        for (window, titulo, app_id) in nuevas {
+            let handle = self
+                .foreign_toplevel_list_state
+                .new_toplevel::<Self>(&titulo, &app_id);
+            self.toplevels_publicados.push(ToplevelPublicado {
+                window,
+                handle,
+                titulo,
+                app_id,
+            });
         }
         self.foreign_toplevel_list_state.cleanup_closed_handles();
     }

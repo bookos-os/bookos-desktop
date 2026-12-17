@@ -188,9 +188,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     if anidado {
+        #[cfg(feature = "winit")]
         backend::winit::run(&mut event_loop, &mut state, client, fullscreen)?;
+        #[cfg(not(feature = "winit"))]
+        {
+            let _ = fullscreen;
+            anyhow::bail!("compilado sin soporte para el backend anidado (feature `winit`)");
+        }
     } else {
+        #[cfg(feature = "udev")]
         backend::udev::run(&mut event_loop, &mut state, client)?;
+        #[cfg(not(feature = "udev"))]
+        anyhow::bail!("compilado sin soporte para el backend DRM/KMS (feature `udev`)");
     }
     // El código del programa alojado es el del compositor: la unidad que
     // lanzó el kiosko tiene que saber si el asistente falló.

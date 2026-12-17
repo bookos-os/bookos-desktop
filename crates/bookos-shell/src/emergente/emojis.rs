@@ -18,18 +18,24 @@ use catalogo::CATALOGO;
 
 // Swash no dibuja la fuente COLRv1 de esta sesión. El atlas de Noto evita
 // que una fuente instalada decida si las 354 celdas están visibles o vacías.
-static GLIFOS: LazyLock<Vec<imagen::Handle>> = LazyLock::new(|| {
-    let atlas = image::load_from_memory(include_bytes!("../../assets/emojis/noto.png"))
-        .expect("el atlas integrado es un PNG válido");
-    CATALOGO
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            let celda = atlas.crop_imm((i as u32 % 18) * 64, (i as u32 / 18) * 64, 64, 64);
-            imagen::Handle::from_rgba(64, 64, celda.into_rgba8().into_raw())
-        })
-        .collect()
+static ATLAS: LazyLock<image::DynamicImage> = LazyLock::new(|| {
+    image::load_from_memory(include_bytes!("../../assets/emojis/noto.png"))
+        .expect("el atlas integrado es un PNG válido")
 });
+
+fn glifo_de(indice: usize) -> imagen::Handle {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Vec<Mutex<Option<imagen::Handle>>>> = OnceLock::new();
+    let lista = CACHE.get_or_init(|| (0..CATALOGO.len()).map(|_| Mutex::new(None)).collect());
+    let mut celda = lista[indice].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref h) = *celda {
+        return h.clone();
+    }
+    let recorte = ATLAS.crop_imm((indice as u32 % 18) * 64, (indice as u32 / 18) * 64, 64, 64);
+    let handle = imagen::Handle::from_rgba(64, 64, recorte.into_rgba8().into_raw());
+    *celda = Some(handle.clone());
+    handle
+}
 
 const MARGEN: f32 = 12.0;
 const COLUMNAS: usize = 8;
@@ -465,7 +471,7 @@ impl Emojis {
                     let hover = self.señalado.intensidad(i);
                     let elegido = i == self.elegido;
                     let fondo = if elegido { 0.10 } else { 0.07 * hover };
-                    container(imagen(GLIFOS[indice].clone()).width(36).height(36))
+                    container(imagen(glifo_de(indice)).width(36).height(36))
                         .center(CELDA)
                         .style(move |_| container::Style {
                             // Sin fondo si no se ve: un relleno translúcido al

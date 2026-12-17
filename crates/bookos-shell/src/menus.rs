@@ -809,19 +809,23 @@ pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<crate::emergente::dialogo
         .map(|x| x.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let decodificar = |bytes: &[u8]| {
-        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        Some((img.into_raw(), w, h))
+        let mut img = image::load_from_memory(bytes).ok()?;
+        if img.width() > 1200 || img.height() > 900 {
+            img = img.thumbnail(1200, 900);
+        }
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Some((rgba.into_raw(), w, h))
     };
     let imagen = match ext.as_str() {
         // Los mismos códecs que ya trae el crate `image` del shell.
-        "png" | "jpg" | "jpeg" | "webp" => {
+        "png" | "jpg" | "jpeg" | "webp" if peso <= 32 * 1024 * 1024 => {
             std::fs::read(&e.ruta).ok().and_then(|b| decodificar(&b))
         }
         // La primera página con `pdftoppm` (poppler), a 720 px de ancho: lo
         // que cabe en el diálogo a escala 2.
-        "pdf" => std::process::Command::new("pdftoppm")
-            .args(["-png", "-f", "1", "-l", "1", "-scale-to", "720"])
+        "pdf" if peso <= 64 * 1024 * 1024 => std::process::Command::new("pdftoppm")
+            .args(["-png", "-f", "1", "-l", "1", "-scale-to", "720", "--"])
             .arg(&e.ruta)
             .output()
             .ok()

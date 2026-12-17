@@ -227,7 +227,17 @@ pub struct Redondeada {
     dentro: Contenido,
     programa: GlesTexProgram,
     recorte: Rectangle<i32, Physical>,
+    origen_base: Point<i32, Physical>,
     radio: f32,
+}
+
+fn recorte_relocalizado(
+    recorte: Rectangle<i32, Physical>,
+    origen_base: Point<i32, Physical>,
+    destino: Point<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    let delta = destino - origen_base;
+    Rectangle::new(recorte.loc + delta, recorte.size)
 }
 
 impl Redondeada {
@@ -237,11 +247,14 @@ impl Redondeada {
         esquinas: &Esquinas,
         recorte: Rectangle<i32, Physical>,
         radio: f32,
+        scale: f64,
     ) -> Self {
+        let origen_base = dentro.location(Scale::from(scale));
         Self {
             dentro: Contenido::Ventana(dentro),
             programa: esquinas.programa.clone(),
             recorte,
+            origen_base,
             radio,
         }
     }
@@ -253,11 +266,14 @@ impl Redondeada {
         esquinas: &Esquinas,
         recorte: Rectangle<i32, Physical>,
         radio: f32,
+        scale: f64,
     ) -> Self {
+        let origen_base = dentro.location(Scale::from(scale));
         Self {
             dentro: Contenido::Barra(dentro),
             programa: esquinas.programa.clone(),
             recorte,
+            origen_base,
             radio,
         }
     }
@@ -320,7 +336,10 @@ impl RenderElement<GlesRenderer> for Redondeada {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        let recorte = en_fragcoord(frame.projection(), self.recorte);
+        let recorte = en_fragcoord(
+            frame.projection(),
+            recorte_relocalizado(self.recorte, self.origen_base, dst.loc),
+        );
         frame.override_default_tex_program(
             self.programa.clone(),
             vec![
@@ -389,5 +408,12 @@ mod tests {
         let invertida = [m[0], 0.0, 0.0, 0.0, -m[4], 0.0, -1.0, 1.0, 1.0];
         let reflejo = en_fragcoord(&invertida, r);
         assert!(cerca(reflejo, [100.0, 350.0, 300.0, 450.0]), "{reflejo:?}");
+    }
+
+    #[test]
+    fn el_recorte_acompania_al_elemento_relocalizado() {
+        let base = Rectangle::new((1920, 100).into(), (800, 600).into());
+        let shifted = recorte_relocalizado(base, (1920, 100).into(), (0, 100).into());
+        assert_eq!(shifted, Rectangle::new((0, 100).into(), (800, 600).into()));
     }
 }

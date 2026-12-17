@@ -63,29 +63,30 @@ pub fn recoger_medidas(metricas: &mut crate::metricas::Metricas) {
 // 0.1.0
 // modified 0.1.1 -- recoge el proceso del sonido sin dejar zombis
 fn reproducir_sonido_osd(icono: &str) {
+    use std::sync::{OnceLock, mpsc};
     let evento = match icono {
         "sin-red" => "dialog-error",
         nombre if nombre.starts_with("volumen") => return,
         nombre if nombre.starts_with("micro") => "audio-volume-change",
         _ => "keyboard-key",
     };
-    // modificado en la 0.2.0 -- el tiempo de arranque decide si merece la pena sustituir este proceso.
-    let desde = std::time::Instant::now();
-    let resultado = Command::new("canberra-gtk-play")
-        .args(["-i", evento])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    tracing::debug!(
-        evento,
-        arranque_ms = desde.elapsed().as_secs_f64() * 1000.0,
-        "arranque del sonido del OSD"
-    );
-    if let Ok(mut hijo) = resultado {
-        std::thread::spawn(move || {
-            let _ = hijo.wait();
-        });
-    }
+    static CANAL: OnceLock<mpsc::SyncSender<&'static str>> = OnceLock::new();
+    let tx = CANAL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<&'static str>(2);
+        let _ = std::thread::Builder::new()
+            .name("bookos-osd-sound".into())
+            .spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    let _ = Command::new("canberra-gtk-play")
+                        .args(["-i", ev])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(evento);
 }
 
 /// Cuál de las dos barras del escritorio.
@@ -282,7 +283,7 @@ pub struct ShellHost {
     dock: Surface,
     // añadido en la 0.2.0 -- los fotogramas de hover y bote solo desplazan texturas pequeñas.
     dock_iconos: Vec<Surface>,
-    dock_realces: Vec<Surface>,
+    dock_realce: Option<Surface>,
     dock_revision: u64,
     /// La superficie emergente abierta (menú, calendario, launchpad). Se crea
     /// al abrirla y se destruye al cerrarla: a diferencia del panel y del dock,
@@ -395,7 +396,8 @@ pub struct ShellHost {
     )>,
     /// El contenido termina con un pintado asentado; la entrada de las capas
     /// se resuelve en la GPU y no necesita ese pintado final.
-    bloqueo_contenido_animaba: bool,
+    bloqueo_acceso_animaba: bool,
+    bloqueo_energia_animaba: bool,
     // added 0.2.3
     bloqueo_barra_animaba: bool,
     /// Un pintado más al pararse el recuadro de Alt+Tab: el último fotograma
@@ -446,6 +448,9 @@ pub struct ShellHost {
     /// Cuando el shell hace panic se desactiva para siempre. Reintentar cada
     /// frame solo llenaría el log y repetiría el fallo.
     dead: bool,
+    /// Recuerda si el bloqueo estaba echado por si el shell entra en pánico:
+    /// el bloqueo debe fallar cerrado, nunca desbloquear la sesión.
+    bloqueo_persistente: bool,
     /// El tema y el acento de antes de pasar de claro a oscuro o al revés,
     /// hasta que la escena les haga la foto del fundido. Ver [`crate::fundido`].
     pub tema_anterior: Option<(bookos_shell::tema::Tema, bookos_shell::tema::Acento)>,
@@ -703,7 +708,7 @@ impl ShellHost {
             panel: Surface::new(shell.panel_buffer_size(), shell.panel_logical_size()),
             dock: Surface::new(shell.dock_buffer_size(), shell.dock_logical_size()),
             dock_iconos: Vec::new(),
-            dock_realces: Vec::new(),
+            dock_realce: None,
             dock_revision: u64::MAX,
             shell,
             emergente: None,
@@ -741,7 +746,8 @@ impl ShellHost {
             dock_barra: EstadoBarra::new(modo_dock),
             bloqueo: None,
             desbloqueo: None,
-            bloqueo_contenido_animaba: false,
+            bloqueo_acceso_animaba: false,
+            bloqueo_energia_animaba: false,
             bloqueo_barra_animaba: false,
             conmutador_animaba: false,
             captura: None,
@@ -762,6 +768,7 @@ impl ShellHost {
             escritorio: Vec::new(),
             banda: None,
             dead: false,
+            bloqueo_persistente: false,
             tema_anterior: None,
             repintar_tras_foto: false,
             foto_sin_emergente: false,
@@ -900,6 +907,9 @@ impl ShellHost {
         use bookos_shell::accesible::Foco;
         use smithay::backend::renderer::element::Id;
         use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        if self.esta_bloqueado() {
+            return Vec::new();
+        }
         let Some((foco, (x, y, w, h))) = (!self.dead).then(|| self.shell.anillo_foco()).flatten()
         else {
             return Vec::new();
@@ -1745,14 +1755,19 @@ impl ShellHost {
             .collect()
     }
 
-    /// Cuánto falta para que algún widget tenga algo nuevo que enseñar.
-    /// `None` = ninguno necesita despertarse solo.
-    // 0.1.0
-    pub fn next_tick(&self) -> Option<std::time::Duration> {
+    pub fn next_tick_para(&self, con_actividad: bool) -> Option<std::time::Duration> {
         if self.dead {
             return None;
         }
-        self.shell.next_tick()
+        self.shell
+            .next_tick_con(con_actividad && self.actividad_visible && !self.esta_bloqueado())
+    }
+
+    pub fn refresh_con(&mut self, con_actividad: bool) -> bool {
+        if self.dead {
+            return false;
+        }
+        self.shell.refresh_con(con_actividad && self.actividad_visible && !self.esta_bloqueado())
     }
 
     /// Subsistemas de udev que hay que vigilar, según lo que pidan los widgets.
@@ -2853,7 +2868,8 @@ impl ShellHost {
     /// ¿Cae el punto dentro de la emergente abierta?
     // 0.2.0
     pub fn emergente_contiene(&self, x: f64, y: f64) -> bool {
-        Self::dentro(self.emergente_rect(), x, y).is_some()
+        Self::dentro(self.emergente_rect(), x, y)
+            .is_some_and(|(lx, ly)| self.shell.emergente_contiene_local(lx as f32, ly as f32))
     }
 
     fn iniciar_cierre_emergente(&mut self) {
@@ -3758,12 +3774,14 @@ impl ShellHost {
             .guard("ventanas", |host| host.shell.dock_ventanas(app_ids))
             .unwrap_or(false);
         if repintar {
-            // Recolocar antes de pintar: el dock pudo cambiar de ancho al
-            // aparecer el icono de una aplicación abierta sin lanzador.
-            self.dock = Surface::new(
-                self.shell.dock_buffer_size(),
-                self.shell.dock_logical_size(),
-            );
+            let buffer_size = self.shell.dock_buffer_size();
+            let logical_size = self.shell.dock_logical_size();
+            let tam = (buffer_size.0 as f64, buffer_size.1 as f64).into();
+            if self.dock.src.size != tam
+                || self.dock.logical != (logical_size.0, logical_size.1).into()
+            {
+                self.dock = Surface::new(buffer_size, logical_size);
+            }
             self.place_dock();
             self.guard("pintar dock", |host| {
                 let buffer = &mut host.dock.buffer;
@@ -4225,7 +4243,8 @@ impl ShellHost {
     }
 
     /// Versión parametrizada por instante objetivo (vblank en KMS) de `animar_emergente`.
-    pub fn animar_emergente_en(&mut self, ahora: std::time::Instant) {
+    /// Devuelve `true` si pintó contenido nuevo (para reprogramar su próxima alarma).
+    pub fn animar_emergente_en(&mut self, ahora: std::time::Instant) -> bool {
         // modificado en la 0.2.0 -- avanzar no rasteriza: el gesto y la apertura usan la textura existente.
         if self.launchpad_gesto.is_none()
             && self.vista_gesto.is_none()
@@ -4243,13 +4262,14 @@ impl ShellHost {
         let arrastre = self.emergente_por_pintar
             && self.arrastre_pintado_en.elapsed() >= std::time::Duration::from_millis(6);
         if self.dead || !(arrastre || self.shell.emergente_needs_paint()) {
-            return;
+            return false;
         }
         if self.emergente_por_pintar {
             self.emergente_por_pintar = false;
             self.arrastre_pintado_en = std::time::Instant::now();
         }
         self.sincronizar_emergente();
+        true
     }
 
     // --- Actividades vivas -------------------------------------------------
@@ -4300,8 +4320,12 @@ impl ShellHost {
                 host.shell.dock_enfocada(app_id.as_deref())
             })
             .unwrap_or(false);
-        self.guard("app enfocada", |host| host.shell.poner_app_enfocada(app_id));
-        self.pintar_actividad();
+        let cambio_actividad = self
+            .guard("app enfocada", |host| host.shell.poner_app_enfocada(app_id))
+            .unwrap_or(false);
+        if cambio_actividad {
+            self.pintar_actividad();
+        }
         // modificado en la 0.2.4 -- la rayita del dock sigue al foco
         if dock {
             self.guard("pintar dock", |host| {
@@ -4585,7 +4609,7 @@ impl ShellHost {
     }
 
     // 0.1.0
-    pub fn animar_actividad(&mut self) {
+    pub fn animar_actividad(&mut self) -> bool {
         if !self.dead
             && self.guard("terminar salida de la isla", |host| {
                 host.shell.terminar_salida_actividad()
@@ -4593,7 +4617,7 @@ impl ShellHost {
         {
             self.pintar_actividad();
             self.reclamar_bajo_el_puntero();
-            return;
+            return true;
         }
         // El relevo terminado devuelve el lienzo a su tamaño: hay que repintar
         // aunque ya no se mueva nada.
@@ -4603,12 +4627,13 @@ impl ShellHost {
             }) == Some(true)
         {
             self.pintar_actividad();
-            return;
+            return true;
         }
         if self.dead || !self.actividad_visible || !self.shell.actividad_needs_paint() {
-            return;
+            return false;
         }
         self.pintar_actividad();
+        true
     }
 
     /// Si la isla está desplegada.
@@ -5148,21 +5173,22 @@ impl ShellHost {
         }
         self.guard("pintar capas del dock", |host| {
             let escala = host.shell.scale();
+            let capas = host.shell.dock_capas();
             host.dock_iconos.clear();
-            for (i, (_, _, w, h, _)) in host.shell.dock_capas().into_iter().enumerate() {
-                let w = bookos_shell::a_pixel_entero(w, escala);
-                let h = bookos_shell::a_pixel_entero(h, escala);
+            host.dock_iconos.reserve(capas.len());
+            for (i, &(_, _, w, h, _)) in capas.iter().enumerate() {
+                let wa = bookos_shell::a_pixel_entero(w, escala);
+                let ha = bookos_shell::a_pixel_entero(h, escala);
                 let mut superficie = Surface::new(
-                    ((w * escala) as u32, (h * escala) as u32),
-                    (w as i32, h as i32),
+                    ((wa * escala) as u32, (ha * escala) as u32),
+                    (wa as i32, ha as i32),
                 );
                 paint(&mut superficie.buffer, |buf| {
-                    host.shell.draw_dock_icono(i, buf)
+                    host.shell.draw_dock_icono_en(i, w, h, buf)
                 });
                 host.dock_iconos.push(superficie);
             }
-            host.dock_realces.clear();
-            for (_, _, lado, _, _) in host.shell.dock_capas() {
+            host.dock_realce = capas.first().map(|&(_, _, lado, _, _)| {
                 let lado = bookos_shell::a_pixel_entero(
                     lado + 2.0 * bookos_shell::DOCK_MARGEN_REALCE,
                     escala,
@@ -5174,8 +5200,8 @@ impl ShellHost {
                 paint(&mut superficie.buffer, |buf| {
                     host.shell.draw_dock_realce(buf, lado)
                 });
-                host.dock_realces.push(superficie);
-            }
+                superficie
+            });
             host.dock_revision = host.shell.dock_revision();
         });
     }
@@ -5867,10 +5893,13 @@ impl ShellHost {
     // 0.1.0
     // modified 0.1.1 -- cancela el arrastre del dock
     pub fn bloquear(&mut self, hora: String, fecha: String, pantalla: (f32, f32)) {
+        self.bloqueo_persistente = true;
         self.cancelar_arrastre_dock();
         self.guard("bloquear", |host| {
             host.shell.bloquear(hora, fecha, pantalla);
         });
+        // Descarta cualquier toast previo para que no asome sobre ni tras el bloqueo.
+        self.toasts.clear();
         // modificado en la 0.2.0 -- cada textura nace en su estado final; la entrada no toca sus píxeles.
         self.bloqueo = Some(Vec::new());
         self.repintar_bloqueo(&bookos_shell::bloqueo::Capa::TODAS);
@@ -6174,6 +6203,7 @@ impl ShellHost {
     }
 
     // modificado en la 0.2.0 -- el movimiento solo cambia alfa y posición; se pinta al cambiar contenido.
+    #[cfg(test)]
     pub fn animar_bloqueo(&mut self) -> bool {
         self.animar_bloqueo_en(std::time::Instant::now())
     }
@@ -6184,15 +6214,18 @@ impl ShellHost {
             return false;
         }
         let mut cambio = self.shell.bloqueo_avanzar_entrada(ahora);
-        let animando = self.shell.bloqueo_contenido_animando();
-        if animando || self.bloqueo_contenido_animaba {
-            self.repintar_bloqueo(&[
-                bookos_shell::bloqueo::Capa::Acceso,
-                bookos_shell::bloqueo::Capa::Energia,
-            ]);
+        let acceso = self.shell.bloqueo_acceso_animando();
+        if acceso || self.bloqueo_acceso_animaba {
+            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
             cambio = true;
         }
-        self.bloqueo_contenido_animaba = animando;
+        self.bloqueo_acceso_animaba = acceso;
+        let energia = self.shell.bloqueo_energia_animando();
+        if energia || self.bloqueo_energia_animaba {
+            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Energia]);
+            cambio = true;
+        }
+        self.bloqueo_energia_animaba = energia;
         // La tarjeta de la música va en su propia capa (la barra engorda, los
         // mandos se hunden). Un pintado más al pararse, como arriba: el
         // último valor del muelle es el destino.
@@ -6205,6 +6238,10 @@ impl ShellHost {
         cambio
             || self.shell.bloqueo_medios_avance() < 1.0
             || self.shell.bloqueo_avisos_animando()
+    }
+
+    pub fn bloqueo_en_boton_enviar(&self, x: f64, y: f64) -> bool {
+        !self.dead && self.shell.bloqueo_en_boton_enviar(x as f32, y as f32)
     }
 
     /// Un clic sobre el bloqueo, en coordenadas lógicas de la pantalla.
@@ -6223,7 +6260,7 @@ impl ShellHost {
 
     /// Arrastre de la barra de la música con el botón pulsado.
     // añadido en la 0.2.3
-    pub fn bloqueo_mover(&mut self, x: f64, y: f64) {
+    pub fn bloqueo_mover(&mut self, x: f64, y: f64) -> bool {
         if self
             .guard("arrastrar en el bloqueo", |host| {
                 host.shell.bloqueo_mover(x as f32, y as f32)
@@ -6231,7 +6268,9 @@ impl ShellHost {
             .unwrap_or(false)
         {
             self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
+            return true;
         }
+        false
     }
 
     // añadido en la 0.2.3
@@ -6297,9 +6336,9 @@ impl ShellHost {
     }
 
     // 0.1.0
-    pub fn bloqueo_caps_lock(&mut self, activo: bool) {
+    pub fn bloqueo_caps_lock(&mut self, activo: bool) -> bool {
         if self.dead {
-            return;
+            return false;
         }
         let cambio = self
             .guard("Bloq Mayús del bloqueo", |host| {
@@ -6309,15 +6348,20 @@ impl ShellHost {
         if cambio {
             self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
         }
+        cambio
     }
 
     /// Incorpora la lectura multimedia que llegó en segundo plano y repinta la
     /// capa del bloqueo. Si ya se desbloqueó, el shell la descarta.
     // 0.1.0
     // modificado en la 0.2.3 -- con aleatorio y repetición
-    pub fn bloqueo_medio(&mut self, (sonando, modos): MediosBloqueo) {
+    pub fn bloqueo_medios_activos(&self) -> bool {
+        self.shell.bloqueo_medios_activos()
+    }
+
+    pub fn bloqueo_medio(&mut self, (sonando, modos): MediosBloqueo) -> bool {
         if self.dead {
-            return;
+            return false;
         }
         let cambio = self
             .guard("medios del bloqueo", |host| {
@@ -6325,9 +6369,10 @@ impl ShellHost {
             })
             .unwrap_or(false);
         if !cambio {
-            return;
+            return false;
         }
         self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
+        true
     }
 
     // 0.1.0
@@ -6356,6 +6401,7 @@ impl ShellHost {
             })
             .filter(|(visibles, _)| !visibles.is_empty());
         self.shell.desbloquear();
+        self.bloqueo_persistente = false;
         // La seguridad no espera a la animación: el shell ya está desbloqueado
         // y las ventanas se dibujan desde este fotograma. Lo que se desvanece
         // encima es solo la última imagen del bloqueo.
@@ -6398,7 +6444,15 @@ impl ShellHost {
 
     // 0.1.0
     pub fn esta_bloqueado(&self) -> bool {
-        !self.dead && self.shell.esta_bloqueado()
+        if self.dead {
+            self.bloqueo_persistente
+        } else {
+            self.shell.esta_bloqueado()
+        }
+    }
+
+    pub fn esta_muerto(&self) -> bool {
+        self.dead
     }
 
     /// ¿Se está dibujando el dock ahora mismo?
@@ -6732,6 +6786,9 @@ impl ShellHost {
             }
             host.place_dock();
         });
+        if self.bloqueo.is_some() {
+            self.repintar_bloqueo(&bookos_shell::bloqueo::Capa::TODAS);
+        }
         self.escritorio_recolocar();
     }
 
@@ -6976,7 +7033,7 @@ impl ShellHost {
             || self.shell.teclado_animando()
             || self.shell.toasts_animando()
             || self.shell.bloqueo_animando()
-            || (self.actividad_visible && self.shell.actividad_animando())
+            || (self.actividad_visible && !self.esta_bloqueado() && self.shell.actividad_animando())
         {
             return true;
         }
@@ -7318,10 +7375,15 @@ impl ShellHost {
                     .map(|s| (s, Papel::Fijo))
                     .filter(|_| !bloqueado),
             )
-            .chain(desplazamientos_toast.iter().filter_map(|(id, dy)| {
-                let (_, s) = self.toasts.iter().find(|(t, _)| t == id)?;
-                Some((s, Papel::Toast(*id, *dy)))
-            }))
+            .chain(
+                desplazamientos_toast
+                    .iter()
+                    .filter(|_| !bloqueado)
+                    .filter_map(|(id, dy)| {
+                        let (_, s) = self.toasts.iter().find(|(t, _)| t == id)?;
+                        Some((s, Papel::Toast(*id, *dy)))
+                    }),
+            )
             .chain(
                 self.actividad
                     .iter()
@@ -7360,14 +7422,19 @@ impl ShellHost {
                 self.dock_iconos
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| (s, Papel::IconoDock(i, iconos_dock[i].4)))
+                    .filter_map(|(i, s)| {
+                        iconos_dock
+                            .get(i)
+                            .map(|capa_dock| (s, Papel::IconoDock(i, capa_dock.4)))
+                    })
                     .chain(
                         self.shell
                             .dock_realces()
                             .into_iter()
                             .filter_map(|(i, alfa)| {
-                                self.dock_realces
-                                    .get(i)
+                                (i < iconos_dock.len())
+                                    .then_some(self.dock_realce.as_ref())
+                                    .flatten()
                                     .map(|s| (s, Papel::RealceDock(i, alfa)))
                             }),
                     )
@@ -7415,14 +7482,19 @@ impl ShellHost {
                 self.dock_iconos
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| (s, Papel::IconoDock(i, iconos_dock[i].4)))
+                    .filter_map(|(i, s)| {
+                        iconos_dock
+                            .get(i)
+                            .map(|capa_dock| (s, Papel::IconoDock(i, capa_dock.4)))
+                    })
                     .chain(
                         self.shell
                             .dock_realces()
                             .into_iter()
                             .filter_map(|(i, alfa)| {
-                                self.dock_realces
-                                    .get(i)
+                                (i < iconos_dock.len())
+                                    .then_some(self.dock_realce.as_ref())
+                                    .flatten()
                                     .map(|s| (s, Papel::RealceDock(i, alfa)))
                             }),
                     )
@@ -7577,7 +7649,7 @@ impl ShellHost {
                     Papel::Agarrado => self.agarrado_posicion.to_physical(escala),
                     Papel::Realce => self.realce_location(surface.location),
                     Papel::IconoDock(i, salto) | Papel::RealceDock(i, salto) => {
-                        let (x, y, _, _, _) = iconos_dock[i];
+                        let (x, y, _, _, _) = iconos_dock.get(i).copied()?;
                         // La placa desborda el icono por los cuatro lados.
                         let (salto, margen) = if matches!(papel, Papel::IconoDock(_, _)) {
                             (salto, 0.0)
@@ -9477,5 +9549,19 @@ mod pruebas_cancelacion {
         assert!(host.arrastre_burbuja.is_none());
         assert!(host.isla_mantenida.is_none());
         assert!(!host.isla_mantener_pendiente);
+    }
+
+    #[test]
+    fn panic_del_shell_bloqueado_mantiene_bloqueo_activo() {
+        let mut host = ShellHost::new(1920, 1080, 1.0, None);
+        host.bloquear("10:00".into(), "Jueves".into(), (1920.0, 1080.0));
+        assert!(host.esta_bloqueado());
+        host.dead = true;
+        assert!(
+            host.esta_bloqueado(),
+            "un pánico del shell no puede desbloquear la sesión"
+        );
+        host.desbloquear();
+        assert!(!host.esta_bloqueado());
     }
 }

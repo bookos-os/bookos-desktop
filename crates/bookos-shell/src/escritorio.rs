@@ -201,10 +201,16 @@ pub struct Escritorio {
     /// Va aparte de sus celdas porque durante el arrastre no han cambiado de
     /// sitio todavía: solo se dibujan corridos.
     arrastre: Option<(f32, f32)>,
-    /// Si se enseñan los iconos. Apagado, la lista se queda vacía: no hay
+    /// Si se enseña los iconos. Apagado, la lista se queda vacía: no hay
     /// superficies que componer ni nada que pulsar, y el clic cae al fondo.
     visible: bool,
+    firma_dir: Option<FirmaEscritorio>,
 }
+
+type FirmaEscritorio = (
+    Option<std::time::SystemTime>,
+    Vec<(PathBuf, Option<std::time::SystemTime>, u64)>,
+);
 
 impl Escritorio {
     /// `alto_panel` y `pantalla` van en píxeles lógicos.
@@ -221,6 +227,7 @@ impl Escritorio {
             columnas: 1,
             arrastre: None,
             visible,
+            firma_dir: if visible { firma_actual() } else { None },
         };
         escritorio.recolocar(alto_panel, pantalla);
         escritorio
@@ -277,28 +284,27 @@ impl Escritorio {
     /// tamaño van de mayor a menor: lo reciente y lo grande es lo que se busca.
     // añadido en la 0.2.3
     pub fn ordenar(&mut self, orden: Orden) {
-        let clave_tipo = |e: &Elemento| {
-            e.ruta
-                .extension()
-                .map(|x| x.to_string_lossy().to_lowercase())
-                .unwrap_or_default()
-        };
-        let meta = |e: &Elemento| std::fs::metadata(&e.ruta).ok();
-        self.elementos.sort_by(|a, b| {
-            let carpetas = b.ruta.is_dir().cmp(&a.ruta.is_dir());
-            let nombre = || a.nombre.to_lowercase().cmp(&b.nombre.to_lowercase());
-            carpetas.then_with(|| match orden {
-                Orden::Nombre => nombre(),
-                Orden::Tipo => clave_tipo(a).cmp(&clave_tipo(b)).then_with(nombre),
-                Orden::Fecha => {
-                    let f = |e| meta(e).and_then(|m| m.modified().ok());
-                    f(b).cmp(&f(a)).then_with(nombre)
-                }
-                Orden::Tamano => {
-                    let t = |e| meta(e).map_or(0, |m| m.len());
-                    t(b).cmp(&t(a)).then_with(nombre)
-                }
-            })
+        self.elementos.sort_by_cached_key(|e| {
+            let meta = std::fs::metadata(&e.ruta).ok();
+            let es_archivo = !e.ruta.is_dir();
+            let nombre = e.nombre.to_lowercase();
+            let tipo = match orden {
+                Orden::Tipo => e
+                    .ruta
+                    .extension()
+                    .map(|x| x.to_string_lossy().to_lowercase())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let fecha = match orden {
+                Orden::Fecha => std::cmp::Reverse(meta.as_ref().and_then(|m| m.modified().ok())),
+                _ => std::cmp::Reverse(None),
+            };
+            let tamano = match orden {
+                Orden::Tamano => std::cmp::Reverse(meta.as_ref().map_or(0, |m| m.len())),
+                _ => std::cmp::Reverse(0),
+            };
+            (es_archivo, tipo, fecha, tamano, nombre)
         });
         let mut ocupadas = Vec::new();
         for elemento in &mut self.elementos {
@@ -421,12 +427,20 @@ impl Escritorio {
         if !self.visible {
             return false;
         }
+        let firma = firma_actual();
+        if firma.is_some() && firma == self.firma_dir {
+            return false;
+        }
         let nuevos = leer();
         let iguales = nuevos.len() == self.elementos.len()
-            && nuevos
-                .iter()
-                .zip(&self.elementos)
-                .all(|(a, b)| a.ruta == b.ruta);
+            && nuevos.iter().zip(&self.elementos).all(|(a, b)| {
+                a.ruta == b.ruta
+                    && a.color == b.color
+                    && a.nombre == b.nombre
+                    && a.orden == b.orden
+                    && a.acceso == b.acceso
+            });
+        self.firma_dir = firma;
         if iguales {
             return false;
         }
@@ -1088,6 +1102,26 @@ fn primer_hueco(ocupadas: &[(i32, i32)], columnas: i32, filas: i32) -> (i32, i32
 /// iconos.
 // 0.1.0
 // modified 0.1.1 -- lee los colores de carpeta del explorador
+fn firma_actual() -> Option<FirmaEscritorio> {
+    let carpeta = carpeta_escritorio()?;
+    let mtime_colores = ruta_colores()
+        .and_then(|r| std::fs::metadata(r).and_then(|m| m.modified()).ok());
+    let entradas = std::fs::read_dir(&carpeta).ok()?;
+    let mut firma: Vec<(PathBuf, Option<std::time::SystemTime>, u64)> = entradas
+        .filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| {
+            let p = e.path();
+            let meta = std::fs::symlink_metadata(&p).ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let tam = meta.as_ref().map_or(0, |m| m.len());
+            (p, mtime, tam)
+        })
+        .collect();
+    firma.sort_by(|a, b| a.0.cmp(&b.0));
+    Some((mtime_colores, firma))
+}
+
 fn leer() -> Vec<Elemento> {
     let Some(carpeta) = carpeta_escritorio() else {
         return Vec::new();
@@ -1530,6 +1564,7 @@ mod tests {
             columnas: 1,
             arrastre: None,
             visible: true,
+            firma_dir: None,
         };
         e.zona = (
             MARGEN_X,

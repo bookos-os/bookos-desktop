@@ -10,7 +10,7 @@ use iced_core::font::Weight;
 use iced_core::{Border, Color, Font, Length};
 use iced_widget::{Space, column, container, row, stack, text};
 
-use super::color_carpeta::{SOMBRA, sombra_dialogo};
+use super::color_carpeta::{SOMBRA, sombra_dialogo, sombra_vacia};
 use super::{Ancla, FilaAccesible, Tecla, t};
 use crate::icono::{self, Icono};
 use crate::tema;
@@ -137,7 +137,7 @@ impl Acceso {
             etiqueta_permitir: peticion.permitir,
             opciones: peticion.opciones,
             alto: 0.0,
-            sombra: sombra_dialogo(ANCHO, 200.0),
+            sombra: sombra_vacia(),
             señalado: None,
         };
         dialogo.alto = dialogo.y_botones() + BOTON + ABAJO;
@@ -339,25 +339,46 @@ impl Acceso {
         }
     }
 
+    fn piezas(&self) -> Vec<Pieza> {
+        (0..self.opciones.len())
+            .map(Pieza::Opcion)
+            .chain([Pieza::Denegar, Pieza::Permitir])
+            .collect()
+    }
+
     pub fn tecla(&mut self, tecla: TeclaPulsada) -> Tecla {
         match tecla {
             TeclaPulsada::Escape => Tecla::Hacer(self.denegar()),
-            TeclaPulsada::Intro => Tecla::Hacer(self.permitir()),
-            TeclaPulsada::Arriba | TeclaPulsada::Abajo | TeclaPulsada::Tabulador
-                if !self.opciones.is_empty() =>
-            {
-                let n = self.opciones.len();
-                let actual = match self.señalado {
-                    Some(Pieza::Opcion(i)) => Some(i),
-                    _ => None,
+            TeclaPulsada::Intro => match self.señalado {
+                Some(Pieza::Permitir) => Tecla::Hacer(self.permitir()),
+                Some(Pieza::Denegar) => Tecla::Hacer(self.denegar()),
+                Some(Pieza::Opcion(i)) => {
+                    self.alternar_opcion(i);
+                    Tecla::Consumida
+                }
+                None => {
+                    self.señalado = Some(Pieza::Denegar);
+                    Tecla::Consumida
+                }
+            },
+            TeclaPulsada::Arriba
+            | TeclaPulsada::Abajo
+            | TeclaPulsada::Izquierda
+            | TeclaPulsada::Derecha
+            | TeclaPulsada::Tabulador => {
+                let piezas = self.piezas();
+                let n = piezas.len();
+                let actual = self
+                    .señalado
+                    .and_then(|s| piezas.iter().position(|p| *p == s));
+                let atras = matches!(tecla, TeclaPulsada::Arriba | TeclaPulsada::Izquierda);
+                let siguiente = match (atras, actual) {
+                    (true, None) => n - 1,
+                    (true, Some(i)) => (i + n - 1) % n,
+                    (false, None) => 0,
+                    (false, Some(i)) => (i + 1) % n,
                 };
-                let siguiente = match (tecla, actual) {
-                    (TeclaPulsada::Arriba, None) => n - 1,
-                    (TeclaPulsada::Arriba, Some(i)) => (i + n - 1) % n,
-                    (_, None) => 0,
-                    (_, Some(i)) => (i + 1) % n,
-                };
-                self.señalado = Some(Pieza::Opcion(siguiente));
+                self.señalado = Some(piezas[siguiente]);
                 Tecla::Consumida
             }
             TeclaPulsada::Caracter(' ') => {
@@ -665,6 +686,18 @@ mod pruebas {
                 ..
             })
         ));
+        assert!(matches!(a.tecla(TeclaPulsada::Intro), Tecla::Consumida));
+        assert_eq!(a.señalado, Some(Pieza::Denegar));
+        assert!(matches!(
+            a.tecla(TeclaPulsada::Intro),
+            Tecla::Hacer(Accion::PortalAcceso {
+                id: 9,
+                permitido: false,
+                ..
+            })
+        ));
+        assert!(matches!(a.tecla(TeclaPulsada::Tabulador), Tecla::Consumida));
+        assert_eq!(a.señalado, Some(Pieza::Permitir));
         assert!(matches!(
             a.tecla(TeclaPulsada::Intro),
             Tecla::Hacer(Accion::PortalAcceso {

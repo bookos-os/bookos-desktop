@@ -90,6 +90,26 @@ impl ContextoFiltro {
         Self { estado: None }
     }
 
+    pub fn limpiar(&mut self, renderer: &mut GlesRenderer) {
+        let Some(estado) = self.estado.take() else {
+            return;
+        };
+        if renderer.context_id() != estado.contexto {
+            return;
+        }
+        let _ = renderer.with_context(|gl| unsafe {
+            if estado.programa != 0 {
+                gl.DeleteProgram(estado.programa);
+            }
+            if estado.fbo != 0 {
+                gl.DeleteFramebuffers(1, &estado.fbo);
+            }
+            if estado.vbo != 0 {
+                gl.DeleteBuffers(1, &estado.vbo);
+            }
+        });
+    }
+
     fn asegurar(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<EstadoGlFiltro> {
         let contexto = renderer.context_id();
         if let Some(estado) = self.estado.as_ref()
@@ -97,7 +117,7 @@ impl ContextoFiltro {
         {
             return Ok(estado.clone());
         }
-        self.estado = None;
+        self.limpiar(renderer);
         let estado = renderer
             .with_context(|gl| unsafe { crear_estado_gl(gl, contexto.clone()) })
             .map_err(|e| anyhow::anyhow!("contexto GLES para filtro: {e}"))??;
@@ -267,6 +287,11 @@ impl FiltroRegional {
             recursos: None,
             contexto_local: ContextoFiltro::nuevo(),
         }
+    }
+
+    pub fn limpiar(&mut self, renderer: &mut GlesRenderer) {
+        self.recursos = None;
+        self.contexto_local.limpiar(renderer);
     }
 
     /// `FuenteRegional` debe capturar el área visible ampliada por MARGEN_FILTRO.

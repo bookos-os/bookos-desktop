@@ -195,6 +195,9 @@ impl Conmutador {
         let n = self.entradas.len() as isize;
         self.elegida = (self.elegida as isize + pasos as isize).rem_euclid(n) as usize;
         self.marca.señalar(Some(self.elegida));
+        if self.rejilla.is_none() {
+            self.marca.terminar();
+        }
     }
 
     /// ¿Se está moviendo el recuadro? Mientras sí, hay que repintar.
@@ -330,6 +333,9 @@ impl Conmutador {
         if i < self.entradas.len() && i != self.elegida {
             self.elegida = i;
             self.marca.señalar(Some(i));
+            if self.rejilla.is_none() {
+                self.marca.terminar();
+            }
             true
         } else {
             false

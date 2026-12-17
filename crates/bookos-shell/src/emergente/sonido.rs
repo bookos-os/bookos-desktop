@@ -51,12 +51,14 @@ pub struct Sonido {
     entrada: Canal,
     /// Qué píldora está agarrada ahora mismo, si alguna.
     agarrada: Option<(Fila, u8, bool)>,
+    ultima_agarrada: Option<Fila>,
     /// Lo pulsable bajo el puntero: 0 y 1 los silencios de salida y
     /// entrada, 2 los ajustes.
     boton: tema::Realce,
     /// Cuánto engorda la barra agarrada, con muelle, como en Brillo.
     grosor: tema::Transicion,
     icono_ajustes: Option<crate::icono::Icono>,
+    scroll_acum: f32,
 }
 
 /// Un destino de PipeWire tal y como lo enseña el emergente.
@@ -200,9 +202,11 @@ impl Sonido {
             salida: Canal::nuevo("@DEFAULT_AUDIO_SINK@", false),
             entrada: Canal::nuevo("@DEFAULT_AUDIO_SOURCE@", true),
             agarrada: None,
+            ultima_agarrada: None,
             boton: tema::Realce::nuevo(),
             grosor: tema::Transicion::nueva(0.0, tema::M_RAPIDO),
             icono_ajustes: crate::icono::propio("preferencias"),
+            scroll_acum: 0.0,
         }
     }
 
@@ -367,6 +371,7 @@ impl Sonido {
             if self.disponible(fila) && self.zona_barra(fila).contains(punto) {
                 let canal = self.canal(fila);
                 self.agarrada = Some((fila, canal.nivel, canal.silenciado));
+                self.ultima_agarrada = Some(fila);
                 self.grosor.ir_a(1.0);
                 let nivel = self.nivel_en(fila, x);
                 self.canal(fila).poner(nivel, false);
@@ -392,12 +397,20 @@ impl Sonido {
 
     /// La rueda sobre una fila sube y baja su nivel, como en el plasmoide.
     // 0.1.0
-    pub fn desplazar(&mut self, _dx: f32, dy: f32) -> bool {
-        if dy == 0.0 || !self.salida.disponible {
+    pub fn desplazar(&mut self, dx: f32, dy: f32) -> bool {
+        self.desplazar_con_origen(dx, dy, false)
+    }
+
+    pub fn desplazar_con_origen(&mut self, _dx: f32, dy: f32, dedos: bool) -> bool {
+        if !self.salida.disponible {
+            self.scroll_acum = 0.0;
             return false;
         }
-        let paso = if dy > 0.0 { PASO_RUEDA } else { -PASO_RUEDA };
-        let nivel = (self.salida.nivel as i32 + paso).clamp(0, 100) as u8;
+        let ticks = super::pasos_rueda(&mut self.scroll_acum, dy, dedos);
+        if ticks == 0 {
+            return false;
+        }
+        let nivel = (self.salida.nivel as i32 + ticks * PASO_RUEDA).clamp(0, 100) as u8;
         if nivel == self.salida.nivel {
             return false;
         }
@@ -527,7 +540,9 @@ impl Sonido {
                 },
                 ..Default::default()
             });
-            let grueso = if self.agarrada.is_some_and(|(f, _, _)| f == fila) {
+            let grueso = if self.agarrada.is_some_and(|(f, _, _)| f == fila)
+                || (self.grosor.animando() && self.ultima_agarrada == Some(fila))
+            {
                 control::grueso_barra(self.grosor.valor())
             } else {
                 PISTA

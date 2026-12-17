@@ -637,13 +637,23 @@ impl Launchpad {
     // añadido en la 0.2.0
     fn punto_en(&self, x: f32, y: f32) -> Option<usize> {
         let paginas = self.paginas();
-        if paginas <= 1 || self.dentro.is_some() {
+        if paginas <= 1 {
             return None;
         }
-        let (ancho, alto) = self.size();
         let total = paginas as f32 * 28.0;
-        let x0 = (ancho - total) / 2.0;
-        if y < alto - PUNTOS || y > alto || x < x0 {
+        let (x0, y0, y1) = if self.dentro.is_some() {
+            let panel = self.rect_panel();
+            let y1 = panel.y + panel.height - PANEL_PAD;
+            (
+                panel.x + (panel.width - total) / 2.0,
+                y1 - PUNTOS,
+                y1,
+            )
+        } else {
+            let (ancho, alto) = self.size();
+            ((ancho - total) / 2.0, alto - PUNTOS, alto)
+        };
+        if y < y0 || y > y1 || x < x0 {
             return None;
         }
         let i = ((x - x0) / 28.0) as usize;
@@ -819,8 +829,8 @@ impl Launchpad {
         // tapa ni el dibujo ni la etiqueta.
         let px = self.icono_px();
         Some(iced_core::Rectangle {
-            x: celda.x + (celda.width - px) / 2.0 - CIERRE / 3.0,
-            y: celda.y + (celda.height - ETIQUETA - px) / 2.0 - CIERRE / 3.0,
+            x: celda.x + (celda.width - px) / 2.0,
+            y: celda.y + (celda.height - ETIQUETA - px) / 2.0,
             width: CIERRE,
             height: CIERRE,
         })
@@ -1735,15 +1745,37 @@ impl Launchpad {
         true
     }
 
+    fn nombre_carpeta_nueva(&self) -> String {
+        let base = t("Carpeta", "Folder");
+        let en_uso = |nombre: &str| {
+            self.carpetas
+                .iter()
+                .any(|c| c.nombre.eq_ignore_ascii_case(nombre))
+        };
+        if !en_uso(base) {
+            return base.into();
+        }
+        for n in 2.. {
+            let candidato = format!("{base} {n}");
+            if !en_uso(&candidato) {
+                return candidato;
+            }
+        }
+        base.into()
+    }
+
     /// Crea una carpeta con dos aplicaciones. La primera da el nombre inicial.
     // 0.1.0
     fn crear_carpeta(&mut self, primera: &str, segunda: &str) {
-        // «Carpeta» a secas, como macOS cuando no puede deducir una categoría:
-        // adivinarla de las categorías del `.desktop` acierta poco —media
-        // distribución declara `Utility`— y un nombre equivocado es peor que
-        // uno neutro que se cambia en dos segundos.
+        if primera == segunda {
+            return;
+        }
+        for c in &mut self.carpetas {
+            c.apps.retain(|a| a != primera && a != segunda);
+        }
+        let nombre = self.nombre_carpeta_nueva();
         self.carpetas.push(Carpeta {
-            nombre: t("Carpeta", "Folder").into(),
+            nombre,
             color: None,
             apps: vec![primera.to_string(), segunda.to_string()],
         });
@@ -1802,7 +1834,11 @@ impl Launchpad {
         });
         self.guardar();
         self.seleccion = None;
-        self.rehacer_visibles();
+        if self.consulta.is_empty() {
+            self.rehacer_visibles();
+        } else {
+            self.filtrar();
+        }
         self.pagina = self.pagina.min(self.paginas() - 1);
         self.preparar_pagina();
     }
@@ -1911,8 +1947,16 @@ impl Launchpad {
         // cierra nada, solo deja el nombre como estaba.
         if let Some(nombre) = self.renombrando.as_mut() {
             return match tecla {
-                T::Caracter(c) => {
+                T::Caracter(c) if !c.is_control() => {
                     nombre.push(c);
+                    Tecla::Consumida
+                }
+                T::Pegar(s) => {
+                    for c in s.chars() {
+                        if !c.is_control() {
+                            nombre.push(c);
+                        }
+                    }
                     Tecla::Consumida
                 }
                 T::Retroceso => {
@@ -1952,15 +1996,17 @@ impl Launchpad {
             }
             T::Escape if self.salir_de_carpeta() => Tecla::Consumida,
             T::Escape => Tecla::Cerrar,
-            T::Caracter(c) => {
+            T::Caracter(c) if !c.is_control() => {
                 // Escribir busca en todas las aplicaciones, también estando
                 // dentro de una carpeta: quien escribe «kate» quiere Kate, no
                 // que le recuerden en qué carpeta lo guardó.
                 self.dentro = None;
+                self.paleta_abierta = false;
                 self.consulta.push(c);
                 self.filtrar();
                 Tecla::Consumida
             }
+            T::Caracter(_) => Tecla::Consumida,
             T::Retroceso => {
                 self.consulta.pop();
                 self.filtrar();
@@ -1999,6 +2045,7 @@ impl Launchpad {
             T::SeleccionarTodo | T::Suprimir => Tecla::Ignorada,
             T::Pegar(texto) => {
                 self.dentro = None;
+                self.paleta_abierta = false;
                 for c in texto.chars() {
                     if matches!(c, '\r' | '\n' | '\t') {
                         self.consulta.push(' ');

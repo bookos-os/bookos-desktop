@@ -130,7 +130,6 @@ impl Apariencia {
         marca_color.señalar(indice(acento));
         marca_color.terminar();
         let claro = tema::es_claro();
-        refrescar_catalogo(claro);
         let (fondos, elegido, vista_personalizada) = Self::fondos_para(claro, acento, actual);
         let mut marca_fondo = Realce::nuevo();
         marca_fondo.señalar(elegido);
@@ -993,13 +992,6 @@ fn leer_catalogo(es_claro: bool) -> Vec<EntradaCatalogo> {
             (f, t)
         })
         .collect()
-}
-
-// added 0.2.3
-fn refrescar_catalogo(es_claro: bool) {
-    let entradas = leer_catalogo(es_claro);
-    let cache = CATALOGO.get_or_init(Default::default);
-    cache.lock().unwrap_or_else(|e| e.into_inner())[es_claro as usize] = Some(entradas);
 }
 
 // added 0.2.3

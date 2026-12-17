@@ -95,35 +95,32 @@ impl Proyeccion {
         false
     }
     // 0.1.0
-    pub fn puntero(&mut self, punto: Option<(f32, f32)>) -> bool {
-        let Some((x, y)) = punto.map(|(x, y)| (x - MARGEN_SOMBRA, y - MARGEN_SOMBRA)) else {
-            return false;
-        };
+    fn celda_en(&self, x: f32, y: f32) -> Option<usize> {
+        let (x, y) = (x - MARGEN_SOMBRA, y - MARGEN_SOMBRA);
         if self.conectadas < 2 || y < 54.0 || y >= 54.0 + CELDA_H {
-            return false;
+            return None;
         }
         let paso = CELDA_W + HUECO;
         let i = ((x - MARGEN) / paso).floor() as isize;
         if !(0..5).contains(&i) || (x - MARGEN) % paso > CELDA_W {
-            return false;
+            return None;
         }
-        let i = i as usize;
+        Some(i as usize)
+    }
+    // 0.1.0
+    pub fn puntero(&mut self, punto: Option<(f32, f32)>) -> bool {
+        let Some(i) = punto.and_then(|(x, y)| self.celda_en(x, y)) else {
+            return false;
+        };
         let cambio = i != self.elegida;
         self.elegida = i;
         cambio
     }
     // 0.1.0
     pub fn pulsar(&mut self, x: f32, y: f32) -> Option<Accion> {
-        let (w, h) = self.contenido_size();
-        if x < MARGEN_SOMBRA
-            || y < MARGEN_SOMBRA
-            || x >= MARGEN_SOMBRA + w
-            || y >= MARGEN_SOMBRA + h
-        {
-            return None;
-        }
-        self.puntero(Some((x, y)));
-        (self.conectadas >= 2).then(|| Accion::Proyeccion(Modo::TODOS[self.elegida]))
+        let i = self.celda_en(x, y)?;
+        self.elegida = i;
+        Some(Accion::Proyeccion(Modo::TODOS[i]))
     }
     // 0.1.0
     pub fn tecla(&mut self, tecla: TeclaPulsada) -> Tecla {
@@ -190,7 +187,8 @@ impl Proyeccion {
                 )
                 .width(CELDA_W)
                 .height(CELDA_H)
-                .center(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(iced_core::alignment::Vertical::Center)
                 .style(move |_| iced_widget::container::Style {
                     background: Some(
                         tema::alfa(
@@ -264,5 +262,12 @@ mod pruebas {
             p.tecla(TeclaPulsada::Intro),
             Tecla::Hacer(Accion::Proyeccion(Modo::SinCambios))
         ));
+    }
+
+    #[test]
+    fn pulsar_fuera_de_las_celdas_no_activa_nada() {
+        let mut p = Proyeccion::new(2);
+        assert!(p.pulsar(MARGEN_SOMBRA + 10.0, MARGEN_SOMBRA + 10.0).is_none());
+        assert!(p.pulsar(MARGEN_SOMBRA + 10.0, MARGEN_SOMBRA + 60.0).is_none());
     }
 }

@@ -34,6 +34,7 @@ use bookos_shell::tema;
 pub struct Fundido {
     foto: GlesTexture,
     id: Id,
+    origen: Point<f64, Physical>,
     /// El tamaño lógico de la salida, que es a lo que se estira la foto.
     tamano: Size<i32, Logical>,
     /// La foto entera, que es lo que se muestrea. Hace falta decirlo: sin
@@ -55,7 +56,11 @@ impl Fundido {
     ) -> Option<Self> {
         let modo = output.current_mode()?;
         let escala = output.current_scale().fractional_scale();
-        let fisico: Size<i32, Physical> = (modo.size.w, modo.size.h).into();
+        let fisico = output.current_transform().transform_size(modo.size);
+        let origen_fisico: Point<i32, Physical> = output
+            .current_location()
+            .to_f64()
+            .to_physical_precise_round(escala);
         let mut foto = renderer
             .create_buffer(Fourcc::Abgr8888, (fisico.w, fisico.h).into())
             .inspect_err(|err| tracing::warn!("no se pudo crear la foto del tema: {err}"))
@@ -69,8 +74,10 @@ impl Fundido {
                 .ok()?;
             // De delante hacia atrás en la lista: se dibujan al revés.
             for elemento in elementos.iter().rev() {
-                let dst = elemento.geometry(Scale::from(escala));
-                if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &[completo], &[]) {
+                let mut dst = elemento.geometry(Scale::from(escala));
+                dst.loc -= origen_fisico;
+                let dano = [Rectangle::from_size(dst.size)];
+                if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &dano, &[]) {
                     tracing::debug!("algo no entró en la foto del tema: {err}");
                 }
             }
@@ -83,6 +90,7 @@ impl Fundido {
         Some(Self {
             foto,
             id: Id::new(),
+            origen: origen_fisico.to_f64(),
             tamano: fisico.to_f64().to_logical(escala).to_i32_round(),
             recorte: Rectangle::from_size((fisico.w as f64, fisico.h as f64).into()),
             inicio: Instant::now(),
@@ -101,7 +109,7 @@ impl Fundido {
         TextureRenderElement::from_static_texture(
             self.id.clone(),
             contexto.clone(),
-            Point::<f64, Physical>::from((0.0, 0.0)),
+            self.origen,
             self.foto.clone(),
             1,
             Transform::Normal,

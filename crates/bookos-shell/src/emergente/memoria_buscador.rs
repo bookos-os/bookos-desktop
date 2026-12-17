@@ -170,9 +170,18 @@ impl Memoria {
             }
         }
         if self.asociaciones.len() > TOPE {
-            // Las de una sola vez son las que menos dicen; si aun así no
-            // basta, el resto queda como está hasta la próxima.
             self.asociaciones.retain(|_, veces| *veces > 1);
+        }
+        if self.asociaciones.len() > TOPE {
+            let mut pares: Vec<(u32, (String, String))> = self
+                .asociaciones
+                .iter()
+                .map(|(k, v)| (*v, k.clone()))
+                .collect();
+            pares.sort();
+            for (_, clave) in pares.into_iter().take(self.asociaciones.len() - TOPE) {
+                self.asociaciones.remove(&clave);
+            }
         }
     }
 
@@ -305,5 +314,14 @@ mod tests {
         }
         assert!(m.usos.len() <= TOPE);
         assert!(m.asociaciones.len() <= TOPE);
+
+        let mut m_frec = Memoria::en(DIA, 12);
+        for i in 0..TOPE + 20 {
+            let clave = format!("app{i}");
+            let consulta = format!("q{i}");
+            m_frec.apuntar(&clave, &consulta);
+            m_frec.apuntar(&clave, &consulta);
+        }
+        assert!(m_frec.asociaciones.len() <= TOPE);
     }
 }

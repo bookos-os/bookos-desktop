@@ -258,7 +258,14 @@ fn dominio_de(url: &str) -> String {
         .split(&['/', '?', '#'][..])
         .next()
         .unwrap_or(sin_esquema);
-    host.strip_prefix("www.").unwrap_or(host).to_string()
+    if host
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+    {
+        host[4..].to_string()
+    } else {
+        host.to_string()
+    }
 }
 
 fn url_explicita(texto: &str) -> Option<Intencion> {
@@ -267,15 +274,17 @@ fn url_explicita(texto: &str) -> Option<Intencion> {
         let limpia = limpia.trim_end_matches(['.', ',', ';', ')', ']', '!', '?', '"', '\'', '»']);
         let bajo = limpia.to_ascii_lowercase();
         if bajo.starts_with("http://") || bajo.starts_with("https://") {
-            let resto = bajo.split_once("://")?.1;
+            let sep = bajo.find("://")?;
+            let resto = &bajo[sep + 3..];
             let host = resto.split(&['/', '?', '#'][..]).next().unwrap_or("");
             if !host.is_empty()
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
                 && !limpia.chars().any(char::is_control)
             {
+                let url = format!("{}{}", &bajo[..sep], &limpia[sep..]);
                 return Some(Intencion::AbrirUrl {
-                    titulo: dominio_de(limpia),
-                    url: limpia.to_string(),
+                    titulo: dominio_de(&url),
+                    url,
                 });
             }
         }

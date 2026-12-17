@@ -239,6 +239,12 @@ impl Osd {
         self.desde.elapsed() < ENTRADA || self.barra.animando()
     }
 
+    /// Solo la barra animada necesita re-rasterizar el buffer CPU; la entrada
+    /// de `ENTRADA` (180 ms) es una transición de escala/alfa en GPU.
+    pub fn necesita_repintar(&self) -> bool {
+        self.barra.animando()
+    }
+
     // 0.1.0
     pub fn size(&self) -> (f32, f32) {
         (
@@ -278,9 +284,13 @@ impl Osd {
     /// recorte en escalas fraccionarias.
     // 0.1.0
     fn ancho(&self) -> f32 {
-        if let Some(t) = self.texto_visible() {
-            let texto = crate::widget::ancho_de(&t, tema::T_CUERPO).ceil();
-            (MARGEN_IZQ + self.ancho_icono() + texto + MARGEN_IZQ)
+        self.ancho_con_texto(self.texto_visible().as_deref())
+    }
+
+    fn ancho_con_texto(&self, texto: Option<&str>) -> f32 {
+        if let Some(t) = texto {
+            let w = crate::widget::ancho_de(t, tema::T_CUERPO).ceil();
+            (MARGEN_IZQ + self.ancho_icono() + w + MARGEN_IZQ)
                 .ceil()
                 .clamp(ANCHO_MIN_TEXTO, ANCHO_MAX_TEXTO)
         } else {
@@ -314,11 +324,13 @@ impl Osd {
             ]
             .align_y(Vertical::Center);
             container(contenido)
-                .width(Length::Fixed(self.ancho()))
+                .width(Length::Fixed(ANCHO))
                 .height(Length::Fixed(ALTO))
                 .align_y(Vertical::Center)
         } else {
-            let contenido: PanelElement<'_> = match (self.icono.is_some(), self.texto_visible()) {
+            let visible = self.texto_visible();
+            let ancho = self.ancho_con_texto(visible.as_deref());
+            let contenido: PanelElement<'_> = match (self.icono.is_some(), visible) {
                 (true, Some(t)) => row![
                     dibujo,
                     Space::new().width(Length::Fixed(HUECO_ICONO)),
@@ -338,7 +350,7 @@ impl Osd {
                 (false, None) => Space::new().into(),
             };
             container(contenido)
-                .width(Length::Fixed(self.ancho()))
+                .width(Length::Fixed(ancho))
                 .height(Length::Fixed(ALTO))
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
@@ -635,5 +647,14 @@ mod pruebas_ancho_texto {
         assert!(o.actualizar("volumen", Some(80), None));
         assert!(!o.barra.animando());
         assert!((o.barra.valor() - 0.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn osd_solo_texto_no_pide_repintado_durante_entrada() {
+        let o = Osd::new("escritorio-1", None, Some("Escritorio 1".into()));
+        assert!(
+            !o.necesita_repintar(),
+            "el OSD de solo texto no debe re-rasterizar CPU en cada fotograma de entrada"
+        );
     }
 }

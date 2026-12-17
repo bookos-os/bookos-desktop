@@ -68,7 +68,38 @@ struct PamConv {
 
 struct Secretos {
     usuario: CString,
-    contrasena: CString,
+    contrasena: CStringGuard,
+}
+
+/// Protege un `CString` de contraseña para ponerlo a cero en `Drop`, incluso
+/// ante retornos tempranos de error.
+struct CStringGuard(Option<CString>);
+
+impl CStringGuard {
+    fn new(c: CString) -> Self {
+        Self(Some(c))
+    }
+
+    fn as_ptr(&self) -> *const c_char {
+        self.as_c_str().as_ptr()
+    }
+
+    fn as_c_str(&self) -> &CStr {
+        self.0.as_deref().unwrap_or(c"")
+    }
+
+    fn take_zero(&mut self) {
+        if let Some(c) = self.0.take() {
+            let mut bytes = c.into_bytes_with_nul();
+            borrar(&mut bytes);
+        }
+    }
+}
+
+impl Drop for CStringGuard {
+    fn drop(&mut self) {
+        self.take_zero();
+    }
 }
 
 /// Sobrescribe a ceros y se asegura de que el compilador no lo tire.
@@ -718,9 +749,10 @@ fn pin_correcto(usuario: &str, intento: &[u8]) -> bool {
 
 // 0.1.1
 fn pin_casa(guardado: &str, intento: &[u8]) -> bool {
-    let (Ok(hash), Ok(frase)) = (CString::new(guardado), CString::new(intento)) else {
+    let (Ok(hash), Ok(frase_raw)) = (CString::new(guardado), CString::new(intento)) else {
         return false;
     };
+    let frase = CStringGuard::new(frase_raw);
     // libxcrypt: `.so.2` en Fedora, `.so.1` (compat) en Arch y Debian.
     // `crypt_ra` y no `crypt` porque este hilo puede coincidir con el de la
     // huella y `crypt` devuelve un búfer estático compartido.
@@ -750,7 +782,6 @@ fn pin_casa(guardado: &str, intento: &[u8]) -> bool {
         // coincide con un hash `$6$`.
         let vale = !r.is_null() && CStr::from_ptr(r) == hash.as_c_str();
         libc::free(datos);
-        borrar(&mut frase.into_bytes());
         vale
     }
 }
@@ -763,9 +794,10 @@ fn autenticar_servicio(nombre: &str, usuario: &str, contrasena: &[u8]) -> Veredi
     let Ok(usuario) = CString::new(usuario) else {
         return Veredicto::Rechazado;
     };
-    let Ok(contrasena) = CString::new(contrasena) else {
+    let Ok(contrasena_raw) = CString::new(contrasena) else {
         return Veredicto::Rechazado;
     };
+    let contrasena = CStringGuard::new(contrasena_raw);
     let Ok(servicio) = CString::new(nombre) else {
         return Veredicto::Rechazado;
     };
@@ -886,11 +918,7 @@ fn autenticar_servicio(nombre: &str, usuario: &str, contrasena: &[u8]) -> Veredi
             );
         }
         let _ = end(handle, resultado);
-        // Ya no queda nadie que la mire: ni PAM ni `conversar`. La copia que
-        // `conversar` le entregó a PAM la libera PAM por su cuenta y no está en
-        // nuestra mano; esta sí.
-        let mut bytes = secretos.contrasena.into_bytes_with_nul();
-        borrar(&mut bytes);
+        secretos.contrasena.take_zero();
         match resultado {
             PAM_SUCCESS => Veredicto::Correcto,
             // El único que no es un «no»: significa que no había con qué

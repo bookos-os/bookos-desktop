@@ -420,7 +420,11 @@ impl Usuario {
             // `~` a mano: el fichero de configuración se escribe con la tilde y
             // nadie espera tener que poner la ruta entera.
             avatar
-                .map(|r| r.replacen('~', &casa, 1))
+                .map(|r| {
+                    r.strip_prefix('~')
+                        .map(|resto| format!("{casa}{resto}"))
+                        .unwrap_or_else(|| r.to_string())
+                })
                 .unwrap_or_default(),
             format!("{casa}/.face"),
             format!("{casa}/.face.icon"),
@@ -872,7 +876,7 @@ impl Bloqueo {
                 (w - ANCHO_MENU - 2.0 * MARGEN_ENERGIA).max(0.0),
                 0.0,
                 (ANCHO_MENU + 2.0 * MARGEN_ENERGIA).min(w),
-                320.0_f32.min(h),
+                360.0_f32.min(h),
             ),
             Capa::Energia => return None,
             Capa::AvisosResumen
@@ -1806,6 +1810,29 @@ impl Bloqueo {
         aviso(texto_estado, senal, alfa)
     }
 
+    pub fn en_boton_enviar(&self, x: f32, y: f32, pantalla: (f32, f32)) -> bool {
+        if self.escritos == 0 || self.estado == Estado::Comprobando || self.confirmacion.is_some()
+        {
+            return false;
+        }
+        let avatar = self.avatar_tamano(pantalla.1);
+        let altura_acceso = self.alto_acceso(pantalla.1);
+        let base_y = (self.acceso_y(pantalla.1) + self.config.avatar_dy * pantalla.1)
+            .clamp(0.0, (pantalla.1 - altura_acceso).max(0.0));
+        let ancho_acceso = CAMPO.max(avatar).min(pantalla.0);
+        let izquierda = ((pantalla.0 - ancho_acceso) * self.config.avatar_x).max(0.0);
+        let nombre_h = if self.config.nombre {
+            8.0 + ALTO_NOMBRE
+        } else {
+            0.0
+        };
+        let campo_y = base_y + avatar + nombre_h + 16.0;
+        let campo_x = izquierda + (ancho_acceso - CAMPO.min(ancho_acceso)) / 2.0;
+        let btn_x = campo_x + CAMPO - 4.0 - BOTON;
+        let btn_y = campo_y + (ALTO_CAMPO - BOTON) / 2.0;
+        x >= btn_x && x <= btn_x + BOTON && y >= btn_y && y <= btn_y + BOTON
+    }
+
     /// Dónde cae el botón de apagado, en lógicos y para la pantalla dada.
     ///
     /// Se calcula aquí y no se guarda: el tamaño de la pantalla lo trae quien
@@ -2268,8 +2295,7 @@ impl Bloqueo {
             || (!self.medios.is_empty() && self.medio_avance() < 1.0)
     }
 
-    // añadido en la 0.2.0 -- las animaciones de contenido necesitan píxeles nuevos; la entrada no.
-    pub fn contenido_animando(&self) -> bool {
+    pub fn acceso_animando(&self) -> bool {
         if tema::efectos_reducidos() {
             return false;
         }
@@ -2288,11 +2314,25 @@ impl Bloqueo {
         let huella = self.config.animaciones
             && self.huella != Huella::Callada
             && self.huella_desde.elapsed() < duracion_huella;
-        estado
-            || huella
-            || self
+        estado || huella
+    }
+
+    pub fn energia_animando(&self) -> bool {
+        !tema::efectos_reducidos()
+            && self
                 .menu_desde
                 .is_some_and(|(t, _)| t.elapsed() < tema::D_POPOVER)
+    }
+
+    pub fn medios_activos(&self) -> bool {
+        self.config.medios
+            && self.avisos.is_empty()
+            && self.medios.first().is_some_and(|m| m.reproduciendo)
+    }
+
+    // añadido en la 0.2.0 -- las animaciones de contenido necesitan píxeles nuevos; la entrada no.
+    pub fn contenido_animando(&self) -> bool {
+        self.acceso_animando() || self.energia_animando()
     }
 
     /// Cuánto lleva abierto el menú, de 0 (recogido) a 1 (del todo).
@@ -2303,6 +2343,9 @@ impl Bloqueo {
     /// se ha ido.
     // 0.1.0
     fn menu_avance(&self) -> f32 {
+        if tema::efectos_reducidos() {
+            return if self.menu { 1.0 } else { 0.0 };
+        }
         match self.menu_desde {
             None => {
                 if self.menu {
@@ -2823,9 +2866,9 @@ impl Bloqueo {
         ]
         .width(Length::Fixed(info_ancho));
         let hundir = |mando: Mando, base: f32| base * (1.0 - 0.08 * self.hundimiento(mando));
-        let boton = |svg: &str, mando: Mando| {
-            let icono = crate::icono::desde_svg(svg);
-            container(crate::icono::ver_teñido_propio(&icono, hundir(mando, 18.0), texto))
+        let boton = |svg: &'static str, mando: Mando| {
+            let icono = svg_cacheado(svg);
+            container(crate::icono::ver_teñido_propio(icono, hundir(mando, 18.0), texto))
                 .width(Length::Fixed(ISLA_BOTON))
                 .height(Length::Fixed(ISLA_BOTON))
                 .center_x(Length::Fixed(ISLA_BOTON))
@@ -3196,10 +3239,10 @@ impl Bloqueo {
             let h = self.hundimiento(cual);
             (lado * (1.0 - 0.08 * h), tema::mezclar(color, texto2, h))
         };
-        let mando = |svg: &str, lado: f32, cual: Mando| -> PanelElement<'a> {
+        let mando = |svg: &'static str, lado: f32, cual: Mando| -> PanelElement<'a> {
             let (lado, color) = hundir(cual, lado, texto);
             container(crate::icono::ver_teñido_propio(
-                &crate::icono::desde_svg(svg),
+                svg_cacheado(svg),
                 lado,
                 color,
             ))
@@ -3295,15 +3338,14 @@ impl Bloqueo {
             use crate::medios::Repetir;
             row![
                 lateral(
-                    crate::icono::desde_svg(ALEATORIO_PLAYER),
+                    svg_cacheado(ALEATORIO_PLAYER).clone(),
                     self.aleatorio,
                     false,
                     Lateral::Aleatorio
                 ),
                 centrales,
                 lateral(
-                    crate::icono::propio_solido("repetir")
-                        .expect("repetir va incluido en el binario"),
+                    icono_repetir().clone(),
                     self.repetir.map(|r| r != Repetir::No),
                     self.repetir == Some(Repetir::Cancion),
                     Lateral::Repetir
@@ -3351,6 +3393,25 @@ impl Bloqueo {
 /// Player, parecía otro botón.
 // añadido en la 0.2.3
 const ALEATORIO_PLAYER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>"##;
+
+fn svg_cacheado(svg: &'static str) -> &'static crate::icono::Icono {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static crate::icono::Icono>>> =
+        OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(svg)
+        .or_insert_with(|| Box::leak(Box::new(crate::icono::desde_svg(svg))))
+}
+
+fn icono_repetir() -> &'static crate::icono::Icono {
+    static CACHE: std::sync::OnceLock<crate::icono::Icono> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::icono::propio_solido("repetir").expect("repetir va incluido en el binario")
+    })
+}
 
 /// Un mando de la tarjeta de música: los tres del centro o los de los lados.
 // added 0.2.3
@@ -4132,5 +4193,20 @@ mod tests {
         assert!(!b.isla_abierta);
         assert_eq!(capas, vec![Capa::Medios]);
         assert!(b.avisos_animando());
+    }
+
+    #[test]
+    fn menu_avance_salta_al_objetivo_con_efectos_reducidos() {
+        let config = crate::config::Bloqueo {
+            animaciones: true,
+            ..Default::default()
+        };
+        let mut b = Bloqueo::new("12:30".into(), "lunes".into(), None, config);
+        b.menu = true;
+        b.menu_desde = Some((Instant::now(), true));
+        tema::aplicar_efectos_reducidos(true);
+        let avance = b.menu_avance();
+        tema::aplicar_efectos_reducidos(false);
+        assert_eq!(avance, 1.0);
     }
 }

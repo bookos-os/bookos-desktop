@@ -596,7 +596,7 @@ impl Actividad {
         let cola = &mut self.estado.cola;
         self.miniaturas
             .retain(|id, _| cola.iter().any(|i| &i.id == id));
-        for (i, item) in cola.iter_mut().enumerate() {
+        for item in cola.iter_mut() {
             // Se sueltan los píxeles originales: ya están en la miniatura y
             // guardarlos multiplicaría la memoria por pista. Solo se preparan
             // las filas que se pintan; reducir veinte portadas en el hilo del
@@ -605,7 +605,6 @@ impl Actividad {
             // Ni las que ya tienen miniatura: el estado guardado las hereda de
             // una publicación a otra y llegan aquí en cada latido.
             if let Some(p) = item.portada.take()
-                && i < COLA_MAX
                 && !self.miniaturas.contains_key(&item.id)
                 && let Some(h) = preparar_portada(Some(&p), MINIATURA_PX)
             {
@@ -1127,7 +1126,26 @@ impl Actividad {
             || self
                 .sacudida
                 .is_some_and(|t| t.elapsed() < tema::D_ISLA + D_SACUDIDA)
-            || (self.vista == Vista::Compacta && self.sonando() && self.con_ondas())
+            || self.ondas_pendientes()
+    }
+
+    /// Cuánto falta hasta el siguiente paso de la onda compacta, para despertar
+    /// con un temporizador único en lugar de girar entre fotogramas.
+    pub fn proxima_onda(&self) -> Option<Duration> {
+        if tema::efectos_reducidos()
+            || !self.animaciones
+            || self.vista != Vista::Compacta
+            || !self.sonando()
+            || !self.con_ondas()
+        {
+            return None;
+        }
+        let intervalo = if matches!(self.estado.clase, Clase::Asistente(_)) {
+            FRAME_ASISTENTE
+        } else {
+            FRAME_ONDAS
+        };
+        Some(intervalo.saturating_sub(self.ultimo_frame_ondas.elapsed()))
     }
 
     /// La voz que oye Zenith, siguiendo al último nivel publicado sin saltos.
@@ -1184,10 +1202,14 @@ impl Actividad {
     // 0.1.0
     // modificado en la 0.2.0 -- desplazamiento horizontal para la sacudida del error
     pub fn entrada(&self) -> (f32, f32, f32, f32) {
-        // Los efectos reducidos van por el mismo camino que apagar las
-        // animaciones de la isla: sin zoom, sin sacudida y sin respirar con la voz.
-        if !self.animaciones || tema::efectos_reducidos() {
+        if !self.animaciones {
             return (1.0, 1.0, 0.0, 0.0);
+        }
+        if tema::efectos_reducidos() {
+            let alfa = self.saliendo.map_or(1.0, |t| {
+                1.0 - tema::C_SUAVE.eval(tema::fraccion(t.elapsed(), tema::D_POPOVER))
+            });
+            return (alfa, 1.0, 0.0, 0.0);
         }
         let p = tema::C_MUELLE_ISLA.eval(tema::fraccion(self.desde.elapsed(), tema::D_ISLA));
         let a = tema::C_ENTRADA.eval(tema::fraccion(self.desde.elapsed(), tema::D_TARJETA));
@@ -2937,11 +2959,23 @@ impl Actividad {
                             None => caratula_vacia(42.0, tema::card()),
                         },
                         column![
-                            text(item.titulo.clone())
-                                .size(14)
-                                .font(negrita())
-                                .color(if actual { color } else { tema::texto() }),
-                            text(item.artista.clone()).size(12).color(tema::TEXTO2),
+                            text(crate::emergente::recortar_texto(
+                                &item.titulo,
+                                ABIERTO_W - PAD * 2.0 - 125.0,
+                                14.0
+                            ))
+                            .size(14)
+                            .font(negrita())
+                            .wrapping(iced_core::text::Wrapping::None)
+                            .color(if actual { color } else { tema::texto() }),
+                            text(crate::emergente::recortar_texto(
+                                &item.artista,
+                                ABIERTO_W - PAD * 2.0 - 125.0,
+                                12.0
+                            ))
+                            .size(12)
+                            .wrapping(iced_core::text::Wrapping::None)
+                            .color(tema::TEXTO2),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
@@ -3510,11 +3544,11 @@ fn nombre_app(estado: &Estado) -> String {
         })
 }
 
-const CAMPANA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M5.25 9a6.75 6.75 0 0 1 13.5 0v.75c0 2.123.8 4.057 2.118 5.52a.75.75 0 0 1-.297 1.206c-1.544.57-3.16.99-4.831 1.243a3.75 3.75 0 1 1-7.48 0 24.585 24.585 0 0 1-4.831-1.244.75.75 0 0 1-.298-1.205A8.217 8.217 0 0 0 5.25 9.75V9Zm4.502 8.9a2.25 2.25 0 1 0 4.496 0 25.057 25.057 0 0 1-4.496 0Z"/></svg>"##;
-const MAS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M4.5 12a1.5 1.5 0 1 1 3 0 1.5 1.5 0 0 1-3 0Zm6 0a1.5 1.5 0 1 1 3 0 1.5 1.5 0 0 1-3 0Zm6 0a1.5 1.5 0 1 1 3 0 1.5 1.5 0 0 1-3 0Z"/></svg>"##;
-const ABRIR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M15.75 2.25H21a.75.75 0 0 1 .75.75v5.25a.75.75 0 0 1-1.5 0V4.81L8.03 17.03a.75.75 0 0 1-1.06-1.06L19.19 3.75h-3.440a.75.75 0 0 1 0-1.5Zm-10.5 4.5a1.5 1.5 0 0 0-1.5 1.5v10.5a1.5 1.5 0 0 0 1.5 1.5h10.5a1.5 1.5 0 0 0 1.5-1.5V10.5a.75.75 0 0 1 1.5 0v8.25a3 3 0 0 1-3 3H5.25a3 3 0 0 1-3-3V8.25a3 3 0 0 1 3-3h8.25a.75.75 0 0 1 0 1.5H5.25Z"/></svg>"##;
-const FIJAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M6.32 2.577a49.255 49.255 0 0 1 11.36 0c1.497.174 2.57 1.46 2.57 2.93V21a.75.75 0 0 1-1.085.67L12 18.089l-7.165 3.583A.75.75 0 0 1 3.75 21V5.507c0-1.47 1.073-2.756 2.57-2.930Z"/></svg>"##;
-const OCULTAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path d="M3.53 2.47a.75.75 0 0 0-1.06 1.06l18 18a.75.75 0 1 0 1.06-1.06l-18-18ZM22.676 12.553a11.249 11.249 0 0 1-2.631 4.31l-3.099-3.099a5.25 5.25 0 0 0-6.71-6.71L7.759 4.577a11.217 11.217 0 0 1 4.242-.827c4.97 0 9.185 3.223 10.675 7.69.12.362.12.752 0 1.113Z"/><path d="M15.75 12c0 .18-.013.357-.037.53l-4.244-4.243A3.75 3.75 0 0 1 15.75 12ZM12.53 15.713l-4.243-4.244a3.75 3.75 0 0 0 4.244 4.243Z"/><path d="M6.75 12c0-.619.107-1.213.304-1.764l-3.1-3.1a11.25 11.25 0 0 0-2.63 4.31c-.12.362-.12.752 0 1.114 1.489 4.467 5.704 7.69 10.675 7.69 1.5 0 2.933-.294 4.242-.827l-2.477-2.477A5.25 5.25 0 0 1 6.75 12Z"/></svg>"##;
+const CAMPANA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2.5a6.3 6.3 0 0 0-6.3 6.3v4.4l-1.6 2.6c-.4.7.1 1.6.9 1.6h14c.8 0 1.3-.9.9-1.6l-1.6-2.6V8.8A6.3 6.3 0 0 0 12 2.5z" fill="#ffffff"/><path d="M9.4 19.2a2.7 2.7 0 0 0 5.2 0z" fill="#ffffff"/></svg>"##;
+const MAS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><circle cx="5" cy="12" r="2" fill="#ffffff"/><circle cx="12" cy="12" r="2" fill="#ffffff"/><circle cx="19" cy="12" r="2" fill="#ffffff"/></g></svg>"##;
+const ABRIR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M13.500 4H20v6.500M20 4l-8.500 8.500" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.500 14v3.500A2.500 2.500 0 0 1 15 20H6.500A2.500 2.500 0 0 1 4 17.500V9a2.500 2.500 0 0 1 2.500-2.500H10" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g></svg>"##;
+const FIJAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M7.500 3.500h9A1.500 1.500 0 0 1 18 5v14.800a.8.8 0 0 1-1.300.6L12 16.600l-4.700 3.800a.8.8 0 0 1-1.300-.6V5a1.500 1.500 0 0 1 1.500-1.500z" fill="#ffffff"/></g></svg>"##;
+const OCULTAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="k41" maskUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="28"><rect x="-2" y="-2" width="28" height="28" fill="#fff"/><path d="M3 3l18 18" fill="none" stroke="#000" stroke-width="5.199999999999999" stroke-linecap="round" stroke-linejoin="round"/></mask><g mask="url(#k41)"><g fill="#ffffff"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"></path>  <path fill-rule="evenodd" d="M1.323 11.447C2.811 6.976 7.028 3.75 12.001 3.75c4.97 0 9.185 3.223 10.675 7.69.12.362.12.752 0 1.113-1.487 4.471-5.705 7.697-10.677 7.697-4.97 0-9.186-3.223-10.675-7.69a1.762 1.762 0 0 1 0-1.113ZM17.25 12a5.25 5.25 0 1 1-10.5 0 5.25 5.25 0 0 1 10.5 0Z" clip-rule="evenodd"></path></g></g><path d="M3 3l18 18" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 /// Los modos del control de ruido en el orden del segmentado: de menos a más
 /// aislamiento, como la maqueta.
@@ -3758,15 +3792,15 @@ fn icono_teñido(ic: Option<icono::Icono>, px: f32, color: Color) -> PanelElemen
 // Pictogramas que no están en la biblioteca del panel. Trazos sólidos y no
 // `stroke`: el teñido de iced sustituye el color de relleno, y un icono
 // perfilado saldría hueco.
-const COLA_LISTA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M3 4.75a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM6.25 3a.75.75 0 0 0 0 1.5h7a.75.75 0 0 0 0-1.5h-7ZM6.25 7.25a.75.75 0 0 0 0 1.5h7a.75.75 0 0 0 0-1.5h-7ZM6.25 11.5a.75.75 0 0 0 0 1.5h7a.75.75 0 0 0 0-1.5h-7ZM4 12.25a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM3 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg>"##;
-const CORAZON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M8 14.1 2.9 9.2A3.4 3.4 0 0 1 8 4.7a3.4 3.4 0 0 1 5.1 4.5zm0-1.9 3.8-3.7a2 2 0 0 0-3-2.6L8 6.9 7.2 5.9a2 2 0 0 0-3 2.6z"/></svg>"##;
-const CORAZON_LLENO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M2 6.342a3.375 3.375 0 0 1 6-2.088 3.375 3.375 0 0 1 5.997 2.26c-.063 2.134-1.618 3.76-2.955 4.784a14.437 14.437 0 0 1-2.676 1.61c-.02.01-.038.017-.05.022l-.014.006-.004.002h-.002a.75.75 0 0 1-.592.001h-.002l-.004-.003-.015-.006a5.528 5.528 0 0 1-.232-.107 14.395 14.395 0 0 1-2.535-1.557C3.564 10.22 1.999 8.558 1.999 6.38L2 6.342Z"/></svg>"##;
+const COLA_LISTA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M4.500 6.500h15M4.500 11.500h15M4.500 16.500h7" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.800 14.800v5.400l4.200-2.700z" fill="#ffffff" stroke="#ffffff" stroke-width="1.600" stroke-linejoin="round"/></g></svg>"##;
+const CORAZON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-0.960 -0.960) scale(1.08)"><path d="M12 20.2c-.3 0-.6-.1-.8-.3C7 16.6 3.5 13.6 3.5 9.7c0-2.4 1.8-4.2 4.1-4.2 1.8 0 3.4 1 4.4 2.6 1-1.6 2.6-2.6 4.4-2.6 2.3 0 4.1 1.8 4.1 4.2 0 3.9-3.5 6.9-7.7 10.2-.2.2-.5.3-.8.3z" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g></svg>"##;
+const CORAZON_LLENO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M12 20.2c-.3 0-.6-.1-.8-.3C7 16.6 3.5 13.6 3.5 9.7c0-2.4 1.8-4.2 4.1-4.2 1.8 0 3.4 1 4.4 2.6 1-1.6 2.6-2.6 4.4-2.6 2.3 0 4.1 1.8 4.1 4.2 0 3.9-3.5 6.9-7.7 10.2-.2.2-.5.3-.8.3z" fill="#ffffff"/></g></svg>"##;
 /// Esfera con agujas, para la píldora y la burbuja del temporizador.
-const RELOJ: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path fill-rule="evenodd" d="M1 8a7 7 0 1 1 14 0A7 7 0 0 1 1 8Zm7.75-4.25a.75.75 0 0 0-1.5 0V8c0 .414.336.75.75.75h3.25a.75.75 0 0 0 0-1.5h-2.5v-3.5Z" clip-rule="evenodd"/></svg>"##;
+const RELOJ: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="c-reloj-409" maskUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="28"><rect x="-2" y="-2" width="28" height="28" fill="#fff"></rect><path d="M12 6.6v5.8l3.7 2.2" fill="none" stroke="#000" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"></path></mask><g mask="url(#c-reloj-409)"><circle cx="12" cy="12" r="10.2" fill="#ffffff"></circle></g></svg>"##;
 /// Heroicons 2.1.5 `16/solid/document` (BookOS-HIG), sin dibujo propio.
-const DOCUMENTO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M2.5 3.5A1.5 1.5 0 0 1 4 2h4.879a1.5 1.5 0 0 1 1.06.44l3.122 3.12a1.5 1.5 0 0 1 .439 1.061V12.5A1.5 1.5 0 0 1 12 14H4a1.5 1.5 0 0 1-1.5-1.5v-9Z"/></svg>"##;
+const DOCUMENTO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M7.500 1.800H13.500L20.200 8.500V17.700A4.500 4.500 0 0 1 15.700 22.200H7.500A4.500 4.500 0 0 1 3.800 17.700V6.300A4.500 4.500 0 0 1 7.500 1.800z" fill="#ffffff"/></svg>"##;
 /// Heroicons 2.1.5 `16/solid/calendar` (BookOS-HIG), sin dibujo propio.
-const CALENDARIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path fill-rule="evenodd" d="M4 1.75a.75.75 0 0 1 1.5 0V3h5V1.75a.75.75 0 0 1 1.5 0V3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2V1.75ZM4.5 6a1 1 0 0 0-1 1v4.5a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-7Z" clip-rule="evenodd"/></svg>"##;
+const CALENDARIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="c-calendar-377" maskUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="28"><rect x="-2" y="-2" width="28" height="28" fill="#fff"></rect><path d="M0 9.6h24" stroke="#000" stroke-width="1.8"></path></mask><g mask="url(#c-calendar-377)"><rect x="2" y="3" width="20" height="19" rx="5" fill="#ffffff"></rect></g></svg>"##;
 /// Heroicons 2.1.5 `16/solid/cpu-chip` (BookOS-HIG), sin dibujo propio.
 /// Las fotos de los Buds3 Pro que enseña Ajustes en la página de los
 /// auriculares (BookOS-Settings/src/assets), recortadas y reducidas a 84 px
@@ -3796,20 +3830,20 @@ pub(crate) const PNG_BUDS: [&[u8]; 5] = [
 ];
 const FOTO_FILA: f32 = 28.0;
 /// Heroicons 2.1.5 `16/solid/speaker-wave` (BookOS-HIG).
-const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M7.557 2.066A.75.75 0 0 1 8 2.75v10.5a.75.75 0 0 1-1.248.56L3.59 11H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h1.59l3.162-2.81a.75.75 0 0 1 .805-.124ZM12.95 3.05a.75.75 0 1 0-1.06 1.06 5.5 5.5 0 0 1 0 7.78.75.75 0 1 0 1.06 1.06 7 7 0 0 0 0-9.9Z"/><path d="M10.828 5.172a.75.75 0 1 0-1.06 1.06 2.5 2.5 0 0 1 0 3.536.75.75 0 1 0 1.06 1.06 4 4 0 0 0 0-5.656Z"/></svg>"##;
+const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 9.2c0-.7.5-1.2 1.2-1.2H7l4.4-3.9c.6-.5 1.6-.1 1.6.7v14.4c0 .8-1 1.2-1.6.7L7 16H4.2c-.7 0-1.2-.5-1.2-1.2z" fill="#ffffff"/><path d="M15.6 9.6a3.4 3.4 0 0 1 0 4.8" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M18.1 7.2a6.8 6.8 0 0 1 0 9.6" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M20.6 4.8a10.2 10.2 0 0 1 0 14.4" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/></svg>"##;
 /// Heroicons 2.1.5 `16/solid` play, pause, backward y forward: los controles
 /// del reproductor rellenos, como el resto de botones redondos de la isla.
-pub(crate) const PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M3 3.732a1.5 1.5 0 0 1 2.305-1.265l6.706 4.267a1.5 1.5 0 0 1 0 2.531l-6.706 4.268A1.5 1.5 0 0 1 3 12.267V3.732Z"/></svg>"##;
-pub(crate) const PAUSA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M4.5 2a.5.5 0 0 0-.5.5v11a.5.5 0 0 0 .5.5h1a.5.5 0 0 0 .5-.5v-11a.5.5 0 0 0-.5-.5h-1ZM10.5 2a.5.5 0 0 0-.5.5v11a.5.5 0 0 0 .5.5h1a.5.5 0 0 0 .5-.5v-11a.5.5 0 0 0-.5-.5h-1Z"/></svg>"##;
-pub(crate) const ANTERIOR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M8.5 4.75a.75.75 0 0 0-1.107-.66l-6 3.25a.75.75 0 0 0 0 1.32l6 3.25a.75.75 0 0 0 1.107-.66V8.988l5.393 2.921A.75.75 0 0 0 15 11.25v-6.5a.75.75 0 0 0-1.107-.66L8.5 7.013V4.75Z"/></svg>"##;
-pub(crate) const SIGUIENTE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M2.53 3.956A1 1 0 0 0 1 4.804v6.392a1 1 0 0 0 1.53.848l5.113-3.196c.16-.1.279-.233.357-.383v2.73a1 1 0 0 0 1.53.849l5.113-3.196a1 1 0 0 0 0-1.696L9.53 3.956A1 1 0 0 0 8 4.804v2.731a.992.992 0 0 0-.357-.383L2.53 3.956Z"/></svg>"##;
-const CHIP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M6 6v4h4V6H6Z"/><path fill-rule="evenodd" d="M5.75 1a.75.75 0 0 0-.75.75V3a2 2 0 0 0-2 2H1.75a.75.75 0 0 0 0 1.5H3v.75H1.75a.75.75 0 0 0 0 1.5H3v.75H1.75a.75.75 0 0 0 0 1.5H3a2 2 0 0 0 2 2v1.25a.75.75 0 0 0 1.5 0V13h.75v1.25a.75.75 0 0 0 1.5 0V13h.75v1.25a.75.75 0 0 0 1.5 0V13a2 2 0 0 0 2-2h1.25a.75.75 0 0 0 0-1.5H13v-.75h1.25a.75.75 0 0 0 0-1.5H13V6.5h1.25a.75.75 0 0 0 0-1.5H13a2 2 0 0 0-2-2V1.75a.75.75 0 0 0-1.5 0V3h-.75V1.75a.75.75 0 0 0-1.5 0V3H6.5V1.75A.75.75 0 0 0 5.75 1ZM11 4.5a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-.5.5H5a.5.5 0 0 1-.5-.5V5a.5.5 0 0 1 .5-.5h6Z" clip-rule="evenodd"/></svg>"##;
+pub(crate) const PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M7.500 5v14c0 .900 1 1.500 1.800 1l10.600-7c.700-.500.700-1.500 0-2L9.300 4C8.500 3.500 7.500 4.100 7.500 5z" fill="#ffffff"/></g></svg>"##;
+pub(crate) const PAUSA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><rect x="6" y="4" width="4.4" height="16" rx="1.6" fill="#ffffff"/><rect x="13.6" y="4" width="4.4" height="16" rx="1.6" fill="#ffffff"/></g></svg>"##;
+pub(crate) const ANTERIOR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><g transform="translate(24 0) scale(-1 1)"><path d="M4 6v12c0 .800.900 1.300 1.600.900l9-6c.600-.400.600-1.400 0-1.800l-9-6C4.900 4.700 4 5.200 4 6z" fill="#ffffff"/><rect x="17.2" y="5" width="2.6" height="14" rx="1.3" fill="#ffffff"/></g></g></svg>"##;
+pub(crate) const SIGUIENTE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M4 6v12c0 .800.900 1.300 1.600.900l9-6c.600-.400.600-1.400 0-1.800l-9-6C4.900 4.700 4 5.200 4 6z" fill="#ffffff"/><rect x="17.2" y="5" width="2.6" height="14" rx="1.3" fill="#ffffff"/></g></svg>"##;
+const CHIP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 1.5v2.5M8 20v2.5M1.5 8h2.5M20 8h2.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><path d="M16 1.5v2.5M16 20v2.5M1.5 16h2.5M20 16h2.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><rect x="5" y="5" width="14" height="14" rx="3.5" fill="#ffffff"/></svg>"##;
 // Heroicons x-mark y check, al trazo de 1,5 del resto en 16 px.
-const CRUZ: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>"##;
-const VISTO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 4.5"/></svg>"##;
-const AVISO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.5v5.2M8 12h0"/></svg>"##;
-const STOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><rect width="10" height="10" x="3" y="3" rx="1.5"/></svg>"##;
-const ALEATORIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><path d="M10.6 2.5a.8.8 0 0 1 1.1 0l1.8 1.8a.8.8 0 0 1 0 1.1l-1.8 1.8a.8.8 0 1 1-1.1-1.1l.4-.4h-.7c-.6 0-1 .2-1.4.7L8 7.2 7.1 6l.3-.4c.7-.9 1.6-1.4 2.7-1.4h.7l-.4-.5a.8.8 0 0 1 0-1.1zM2.3 4.2h1.9c1.1 0 2 .5 2.7 1.4l3 3.9c.4.5.8.7 1.4.7h.7l-.4-.4a.8.8 0 1 1 1.1-1.1l1.8 1.8a.8.8 0 0 1 0 1.1l-1.8 1.8a.8.8 0 1 1-1.1-1.1l.4-.4h-.7c-1.1 0-2-.5-2.7-1.4l-3-3.9c-.4-.5-.8-.7-1.4-.7H2.3a.8.8 0 0 1 0-1.6zm0 6.1h1.9c.5 0 1-.2 1.3-.6l.9 1.2c-.6.7-1.4 1-2.2 1H2.3a.8.8 0 1 1 0-1.6z"/></svg>"##;
+const CRUZ: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g></svg>"##;
+const VISTO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M4.500 12.500l5 5L19.500 6.500" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g></svg>"##;
+const AVISO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-0.960 -0.960) scale(1.08)"><mask id="k50" maskUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="28"><rect x="-2" y="-2" width="28" height="28" fill="#fff"/><path d="M12 7v5.600" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="16.4" r="1.5" fill="#000"/></mask><g mask="url(#k50)"><circle cx="12" cy="12" r="10" fill="#ffffff"/></g></g></svg>"##;
+const STOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><rect x="5" y="5" width="14" height="14" rx="3.2" fill="#ffffff"/></g></svg>"##;
+const ALEATORIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.224 -1.224) scale(1.102)"><path d="M3.500 7.500h3.200c1.900 0 3.100.9 4.200 2.500l2.200 4c1.100 1.600 2.300 2.500 4.200 2.500h3.200M3.500 16.500h3.200c1.900 0 3.100-.9 4.200-2.500M13.100 10c1.100-1.600 2.300-2.500 4.200-2.500h3.200" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.500 4.500l3 3-3 3M17.500 13.500l3 3-3 3" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g></svg>"##;
 
 // ── Portada ──────────────────────────────────────────────────────────────
 
@@ -3898,12 +3932,15 @@ pub(crate) fn color_dominante(p: &Portada) -> Color {
     for y in (0..h).step_by(paso_y as usize) {
         for x in (0..w).step_by(paso_x as usize) {
             let i = ((y * w + x) * 4) as usize;
-            if p.rgba[i + 3] < 128 {
+            let Some(px) = p.rgba.get(i..i + 4) else {
+                continue;
+            };
+            if px[3] < 128 {
                 continue;
             }
-            r += p.rgba[i] as u64;
-            g += p.rgba[i + 1] as u64;
-            b += p.rgba[i + 2] as u64;
+            r += px[0] as u64;
+            g += px[1] as u64;
+            b += px[2] as u64;
             n += 1;
         }
     }
@@ -4867,5 +4904,27 @@ mod tests {
         assert!(!a.ondas_pendientes());
         assert!(a.salir());
         assert!(a.animando(), "una salida iniciada sigue completándose");
+    }
+
+    #[test]
+    fn animando_devuelve_false_mientras_espera_proxima_onda() {
+        struct GuardiaReducidos(bool);
+        impl Drop for GuardiaReducidos {
+            fn drop(&mut self) {
+                tema::aplicar_efectos_reducidos(self.0);
+            }
+        }
+        let _g = GuardiaReducidos(tema::efectos_reducidos());
+        tema::aplicar_efectos_reducidos(false);
+
+        let e = estado(Clase::Player);
+        let mut a = Actividad::nueva(e, true);
+        a.desde = Instant::now() - tema::D_ISLA - Duration::from_millis(10);
+        a.marcar_ondas_pintadas();
+        assert!(
+            !a.animando(),
+            "recién pintadas las ondas no debe pedir frame hasta el próximo intervalo"
+        );
+        assert!(a.proxima_onda().is_some());
     }
 }

@@ -398,8 +398,45 @@ pub fn existe_programa(programa: &str) -> bool {
     if programa.starts_with('/') {
         return std::path::Path::new(programa).is_file();
     }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(programa).is_file()))
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    type ClavePath = (
+        std::ffi::OsString,
+        Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    );
+    static CACHE: std::sync::Mutex<Option<(ClavePath, std::collections::HashSet<String>)>> =
+        std::sync::Mutex::new(None);
+    let dirs_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)> = std::env::split_paths(&path)
+        .map(|d| {
+            let mtime = std::fs::metadata(&d).and_then(|m| m.modified()).ok();
+            (d, mtime)
+        })
+        .collect();
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(((ref prev_path, ref prev_dirs), ref set)) = *cache
+            && prev_path == &path
+            && prev_dirs == &dirs_mtimes
+        {
+            return set.contains(programa);
+        }
+    }
+    let mut set = std::collections::HashSet::new();
+    for (dir, _) in &dirs_mtimes {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && entry.path().is_file()
+                {
+                    set.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let encontrado = set.contains(programa);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(((path, dirs_mtimes), set));
+    encontrado
 }
 
 /// Quita los códigos de campo de la especificación.
@@ -815,40 +852,65 @@ fn recientes_filtrados(suyo: Option<&str>, max: usize) -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
-    let Ok(texto) = std::fs::read_to_string(ruta) else {
-        return Vec::new();
+    let mtime = std::fs::metadata(&ruta).and_then(|m| m.modified()).ok();
+    type EntradaReciente = (String, PathBuf, Vec<String>);
+    static CACHE: std::sync::Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Vec<EntradaReciente>)>> =
+        std::sync::Mutex::new(None);
+    let entradas = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref r, m, ref lista)) = *cache
+            && r == &ruta
+            && m == mtime
+        {
+            lista.clone()
+        } else {
+            let Ok(texto) = std::fs::read_to_string(&ruta) else {
+                return Vec::new();
+            };
+            let mut parsed: Vec<EntradaReciente> = texto
+                .split("<bookmark ")
+                .skip(1)
+                .filter_map(|bloque| {
+                    let atributo = |nombre: &str, en: &str| {
+                        let resto = en.split_once(&format!("{nombre}=\""))?.1;
+                        Some(resto.split_once('"')?.0.to_string())
+                    };
+                    let href = atributo("href", bloque)?;
+                    let fecha = atributo("modified", bloque).unwrap_or_default();
+                    let apps = bloque
+                        .split("<bookmark:application ")
+                        .skip(1)
+                        .filter_map(|app| atributo("exec", app).and_then(|e| programa_de(&e)))
+                        .collect();
+                    let path = PathBuf::from(desescapar_uri(href.strip_prefix("file://")?));
+                    Some((fecha, path, apps))
+                })
+                .collect();
+            // La fecha va en ISO 8601: ordenar el texto es ordenar el tiempo.
+            parsed.sort_by(|a, b| b.0.cmp(&a.0));
+            *cache = Some((ruta, mtime, parsed.clone()));
+            parsed
+        }
     };
-    let mut hallados: Vec<(String, PathBuf)> = texto
-        .split("<bookmark ")
-        .skip(1)
-        .filter_map(|bloque| {
-            let atributo = |nombre: &str, en: &str| {
-                let resto = en.split_once(&format!("{nombre}=\""))?.1;
-                Some(resto.split_once('"')?.0.to_string())
-            };
-            let href = atributo("href", bloque)?;
-            let fecha = atributo("modified", bloque).unwrap_or_default();
-            let es_suyo = match suyo {
-                Some(suyo) => bloque.split("<bookmark:application ").skip(1).any(|app| {
-                    atributo("exec", app)
-                        .and_then(|e| programa_de(&e))
-                        .as_deref()
-                        == Some(suyo)
-                }),
-                None => true,
-            };
-            let ruta = PathBuf::from(desescapar_uri(href.strip_prefix("file://")?));
-            (es_suyo && ruta.exists()).then_some((fecha, ruta))
-        })
-        .collect();
-    // La fecha va en ISO 8601: ordenar el texto es ordenar el tiempo.
-    hallados.sort_by(|a, b| b.0.cmp(&a.0));
-    hallados.into_iter().map(|(_, r)| r).take(max).collect()
+    let mut salida = Vec::with_capacity(max);
+    for (_, path, apps) in entradas {
+        if salida.len() >= max {
+            break;
+        }
+        let es_suyo = match suyo {
+            Some(suyo) => apps.iter().any(|p| p == suyo),
+            None => true,
+        };
+        if es_suyo && path.exists() {
+            salida.push(path);
+        }
+    }
+    salida
 }
 
 /// `%20` y compañía de vuelta a bytes. Lo que no sea un escape válido se deja.
 // añadido en la 0.2.3
-fn desescapar_uri(uri: &str) -> String {
+pub(crate) fn desescapar_uri(uri: &str) -> String {
     let bytes = uri.as_bytes();
     let mut salida = Vec::with_capacity(bytes.len());
     let mut i = 0;

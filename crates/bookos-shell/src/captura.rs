@@ -814,7 +814,9 @@ impl Captura {
         if self.en_la_barra(x, y) {
             return None;
         }
-        self.popover_abierto = false;
+        if std::mem::replace(&mut self.popover_abierto, false) {
+            return None;
+        }
         if self.modo == Modo::Ventana {
             return self.ejecutar_accion();
         }
@@ -1482,6 +1484,10 @@ impl GrabacionPill {
         }
     }
 
+    pub fn arrastrando(&self) -> bool {
+        self.arrastre.is_some()
+    }
+
     pub fn puntero(&mut self, x: f32, y: f32) -> bool {
         if let Some((desde_puntero, desde_origen)) = self.arrastre {
             let nx = (desde_origen.0 + x - desde_puntero.0)
@@ -1702,7 +1708,9 @@ pub fn guardar_bytes_png(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "captura.png".into());
-    let temporal = ruta.with_file_name(format!(".{nombre}.{}.part", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporal = ruta.with_file_name(format!(".{nombre}.{}.{seq}.part", std::process::id()));
     let escrito = (|| -> std::io::Result<()> {
         let mut fichero = std::fs::File::create(&temporal)?;
         fichero.write_all(png)?;

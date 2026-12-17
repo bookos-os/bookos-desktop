@@ -150,6 +150,7 @@ impl Widget for Red {
             && destinos(fresco, senal, radio) == destinos(self.dato, self.senal, self.radio)
         {
             self.senal = senal;
+            self.radio = radio;
             return caducado;
         }
         let estaba = self.dato.is_some_and(|red| red.up);

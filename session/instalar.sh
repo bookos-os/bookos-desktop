@@ -138,6 +138,11 @@ if [ -f "$aqui/../data/system-sleep/bookos-rapl-tau" ]; then
     install -Dm755 "$aqui/../data/system-sleep/bookos-rapl-tau" /usr/lib/systemd/system-sleep/bookos-rapl-tau
 fi
 
+# Bloqueo hardware de cámara por Fn+F11 (Samsung Galaxy Book / V4L2 / IPU7).
+install -Dm755 "$aqui/bookos-camara.py" /usr/local/libexec/bookos-camara.py
+install -Dm644 "$aqui/org.bookos.Camara.conf" /etc/dbus-1/system.d/org.bookos.Camara.conf
+install -Dm644 "$aqui/bookos-camara.service" /etc/systemd/system/bookos-camara.service
+
 # Control térmico y de silencio adaptativo (Samsung Galaxy Book / Lunar Lake).
 install -Dm755 "$aqui/bookos-termico.py" /usr/local/libexec/bookos-termico.py
 install -Dm644 "$aqui/org.bookos.Termico.conf" /etc/dbus-1/system.d/org.bookos.Termico.conf
@@ -147,6 +152,8 @@ systemctl daemon-reload || true
 systemctl disable bookos-termico.service 2>/dev/null || true
 systemctl enable bookos-termico.service || true
 systemctl restart bookos-termico.service || true
+systemctl enable bookos-camara.service || true
+systemctl restart bookos-camara.service || true
 
 echo "Instalado. En la pantalla de login ya sale 'BookOS' en la lista de sesiones."
 echo "El registro de cada arranque queda en ~/.local/state/bookos/sesion.log (enlazado desde \$XDG_RUNTIME_DIR/bookos-session.log); el de la sesión anterior, en sesion-anterior.log"

@@ -11,7 +11,7 @@ use iced_core::font::Weight;
 use iced_core::{Border, Color, Font, Length, Padding};
 use iced_widget::{Space, column, container, row, stack, text};
 
-use super::color_carpeta::{SOMBRA, sombra_dialogo};
+use super::color_carpeta::{SOMBRA, sombra_dialogo, sombra_vacia};
 use super::{Ancla, FilaAccesible, Tecla, t};
 use crate::icono::{self, Icono};
 use crate::tema;
@@ -142,7 +142,7 @@ impl Polkit {
             comprobando: false,
             caps_lock: false,
             alto: 0.0,
-            sombra: sombra_dialogo(ANCHO, 200.0),
+            sombra: sombra_vacia(),
             señalado: None,
         };
         dialog.alto = dialog.y_botones() + BOTON + ABAJO;
@@ -209,9 +209,7 @@ impl Polkit {
         let cambio = self.prompt != prompt || self.oculto != oculto;
         self.prompt = prompt;
         self.oculto = oculto;
-        if !oculto {
-            self.mostrar_clave = true;
-        }
+        self.mostrar_clave = !oculto;
         cambio
     }
 
@@ -750,7 +748,8 @@ impl Polkit {
             container(ic_el)
                 .width(OJO_W)
                 .height(CAMPO)
-                .center(CAMPO)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
                 .into()
         } else {
             Space::new().width(12.0).into()
@@ -1045,5 +1044,15 @@ mod pruebas {
         assert!(!p.comprobando);
         assert!(p.clave.is_empty());
         assert_eq!(p.size(), tam);
+    }
+
+    #[test]
+    fn poner_prompt_vuelve_a_ocultar_tras_paso_visible() {
+        let mut p = Polkit::new(peticion_ejemplo(false));
+        assert!(!p.mostrar_clave);
+        p.poner_prompt(Some("Usuario:".into()), false);
+        assert!(p.mostrar_clave);
+        p.poner_prompt(Some("PIN:".into()), true);
+        assert!(!p.mostrar_clave);
     }
 }

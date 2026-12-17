@@ -324,6 +324,18 @@ pub fn recortar(texto: &str, ancho: f32, tamaño: f32) -> String {
         + "…"
 }
 
+pub fn recortar_cola(texto: &str, ancho: f32, tamaño: f32) -> String {
+    let por_letra = crate::widget::ancho_texto(1) * tamaño / crate::tema::T_CUERPO;
+    let caben = (ancho / por_letra).floor() as usize;
+    let n = texto.chars().count();
+    if n <= caben {
+        return texto.to_string();
+    }
+    let mantener = caben.saturating_sub(1);
+    let cola: String = texto.chars().skip(n - mantener).collect();
+    format!("…{cola}")
+}
+
 /// Una fila de la lista. `señalada` va de 0 a 1: el hover entrando.
 // 0.1.0
 // modified 0.2.1 -- el lenguaje del centro de control: disco con el glifo y fila sin baldosa

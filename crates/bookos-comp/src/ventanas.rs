@@ -1555,23 +1555,22 @@ impl BookosComp {
             .and_then(bookos_shell::nombre_de_app)
             .or_else(|| crate::handlers::titulo(&raiz))
             .unwrap_or_else(|| bookos_shell::t("La ventana", "Window").into());
-        if let Some(shell) = self.shell.as_mut() {
-            shell.mostrar_osd(
-                "fijar",
-                None,
-                Some(if encima {
-                    format!(
-                        "{nombre} {}",
-                        bookos_shell::t("siempre encima", "always on top")
-                    )
-                } else {
-                    format!(
-                        "{nombre} {}",
-                        bookos_shell::t("ya no está encima", "no longer on top")
-                    )
-                }),
-            );
-        }
+        crate::notificaciones::mostrar_osd(
+            self,
+            "fijar",
+            None,
+            Some(if encima {
+                format!(
+                    "{nombre} {}",
+                    bookos_shell::t("siempre encima", "always on top")
+                )
+            } else {
+                format!(
+                    "{nombre} {}",
+                    bookos_shell::t("ya no está encima", "no longer on top")
+                )
+            }),
+        );
     }
 
     /// Indica si está activo «Efecto escala» en vez de «Efecto genio» o «Sin animación».

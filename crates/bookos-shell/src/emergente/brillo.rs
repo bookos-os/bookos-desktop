@@ -101,6 +101,7 @@ enum Agarre {
 pub struct Brillo {
     nivel: u8,
     agarrada: Agarre,
+    ultima_agarrada: Agarre,
     icono: Option<Icono>,
     /// Qué dispositivo de retroiluminación se maneja: `intel_backlight`,
     /// `amdgpu_bl0`… El nombre hace falta para la llamada a logind.
@@ -132,6 +133,7 @@ pub struct Brillo {
     /// Si la luz nocturna está tiñendo, y su horario si lo tiene.
     nocturna: bool,
     horario: Option<(tema::HoraDelDia, tema::HoraDelDia)>,
+    scroll_acum: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -156,6 +158,7 @@ impl Brillo {
         Self {
             nivel,
             agarrada: Agarre::Nada,
+            ultima_agarrada: Agarre::Nada,
             icono: crate::icono::propio("brillo"),
             dispositivo,
             maximo,
@@ -176,6 +179,7 @@ impl Brillo {
             grosor: tema::Transicion::nueva(0.0, tema::M_RAPIDO),
             nocturna,
             horario: horario_nocturna(),
+            scroll_acum: 0.0,
         }
     }
 
@@ -594,6 +598,7 @@ impl Brillo {
             };
             if zona.contains(punto) {
                 self.agarrada = agarre;
+                self.ultima_agarrada = agarre;
                 self.grosor.ir_a(1.0);
                 let nivel = control::nivel_barra(x, r.x, r.width);
                 match agarre {
@@ -613,12 +618,16 @@ impl Brillo {
     }
 
     // 0.1.0
-    pub fn desplazar(&mut self, _dx: f32, dy: f32) -> bool {
-        if dy == 0.0 {
+    pub fn desplazar(&mut self, dx: f32, dy: f32) -> bool {
+        self.desplazar_con_origen(dx, dy, false)
+    }
+
+    pub fn desplazar_con_origen(&mut self, _dx: f32, dy: f32, dedos: bool) -> bool {
+        let ticks = super::pasos_rueda(&mut self.scroll_acum, dy, dedos);
+        if ticks == 0 {
             return false;
         }
-        let paso = if dy > 0.0 { PASO } else { -PASO };
-        let nivel = (self.nivel as i32 + paso).clamp(0, 100) as u8;
+        let nivel = (self.nivel as i32 + ticks * PASO).clamp(0, 100) as u8;
         self.poner(nivel)
     }
 
@@ -721,8 +730,15 @@ impl Brillo {
         ];
         let alto = Self::alto_tarjeta(ayuda.is_some());
         if let Some(ayuda) = ayuda {
+            let max_w = ANCHO_TARJETA
+                - PAD_H * 2.0
+                - if restablecer { RESTABLECER + 8.0 } else { 0.0 };
+            let ayuda = super::recortar_texto(&ayuda, max_w, 12.0);
             let mut linea = row![
-                text(ayuda).size(12.0).color(tema::texto2()),
+                text(ayuda)
+                    .size(12.0)
+                    .color(tema::texto2())
+                    .wrapping(iced_widget::text::Wrapping::None),
                 Space::new().width(Length::Fill)
             ]
             .align_y(Vertical::Center);
@@ -769,7 +785,9 @@ impl Brillo {
     // modified 0.2.1 -- tarjetas con título, «Auto» como interruptor y la luz nocturna como fila
     pub fn view(&self) -> PanelElement<'_> {
         let grueso = |agarre: Agarre| {
-            if self.agarrada == agarre {
+            if self.agarrada == agarre
+                || (self.grosor.animando() && self.ultima_agarrada == agarre)
+            {
                 control::grueso_barra(self.grosor.valor())
             } else {
                 PISTA

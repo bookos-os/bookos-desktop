@@ -16,7 +16,7 @@ use iced_core::font::Weight;
 use iced_core::{Border, Color, Font, Length};
 use iced_widget::{Space, column, container, row, stack, text};
 
-use super::color_carpeta::{SOMBRA, sombra_dialogo};
+use super::color_carpeta::{SOMBRA, sombra_dialogo, sombra_vacia};
 use super::{Ancla, FilaAccesible, Tecla, t};
 use crate::icono::{self, Icono};
 use crate::tema;
@@ -145,7 +145,7 @@ impl Dialogo {
             titulo,
             contenido,
             alto: 0.0,
-            sombra: sombra_dialogo(ancho, 100.0),
+            sombra: sombra_vacia(),
             señalado: None,
             aceptar,
             cancelar,
@@ -300,16 +300,19 @@ impl Dialogo {
         let interior = ANCHO_AMPLIO - LATERAL * 2.0;
         // La imagen ocupa el ancho y como mucho 360 de alto: más alta, el
         // diálogo se saldría de una pantalla de portátil.
-        let imagen = imagen.map(|(mut rgba, w, alto)| {
+        let imagen = imagen.and_then(|(mut rgba, w, alto)| {
+            if w == 0 || alto == 0 {
+                return None;
+            }
             let escala = (interior / w as f32).min(360.0 / alto as f32).min(1.0);
             // Esquinas de miniatura (radio 14 del HIG) quemadas en los píxeles:
             // iced sobre tiny-skia no recorta una imagen con radio.
             redondear(&mut rgba, w, alto, tema::R_CONTROL / escala);
-            (
+            Some((
                 iced_core::image::Handle::from_rgba(w, alto, rgba),
                 w as f32 * escala,
                 alto as f32 * escala,
-            )
+            ))
         });
         let texto = texto
             .map(|t| renglones(t, interior - 24.0, 12.0, 16))
@@ -1117,16 +1120,20 @@ impl Dialogo {
 /// píxeles, con un píxel de suavizado. Los colores van sin premultiplicar,
 /// como los da el crate `image`.
 fn redondear(rgba: &mut [u8], w: u32, h: u32, r: f32) {
-    let (w, h) = (w as f32, h as f32);
+    if w == 0 || h == 0 || r <= 0.0 {
+        return;
+    }
+    let w_usize = w as usize;
+    let (wf, hf, rf) = (f64::from(w), f64::from(h), f64::from(r));
     for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = ((i as f32 % w) + 0.5, (i as f32 / w).floor() + 0.5);
-        let dx = (r - x).max(x - (w - r)).max(0.0);
-        let dy = (r - y).max(y - (h - r)).max(0.0);
+        let (x, y) = ((i % w_usize) as f64 + 0.5, (i / w_usize) as f64 + 0.5);
+        let dx = (rf - x).max(x - (wf - rf)).max(0.0);
+        let dy = (rf - y).max(y - (hf - rf)).max(0.0);
         if dx == 0.0 || dy == 0.0 {
             continue;
         }
-        let fuera = (dx.hypot(dy) - r + 0.5).clamp(0.0, 1.0);
-        p[3] = (p[3] as f32 * (1.0 - fuera)).round() as u8;
+        let fuera = (dx.hypot(dy) - rf + 0.5).clamp(0.0, 1.0);
+        p[3] = (f64::from(p[3]) * (1.0 - fuera)).round() as u8;
     }
 }
 

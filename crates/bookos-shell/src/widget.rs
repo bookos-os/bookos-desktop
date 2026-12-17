@@ -450,7 +450,7 @@ impl AvisoDesconexion {
         color.a *= self.visible.valor().clamp(0.0, 1.0);
         iced_widget::row![
             icono,
-            iced_widget::container(
+            crate::recorte::Recorte::new(
                 iced_widget::row![
                     iced_widget::Space::new().width(Length::Fixed(5.0)),
                     iced_widget::text(crate::emergente::t(TEXTO_DESCONECTADO, "Disconnected"))
@@ -459,9 +459,10 @@ impl AvisoDesconexion {
                         .wrapping(iced_core::text::Wrapping::None),
                 ]
                 .align_y(iced_core::alignment::Vertical::Center),
+                ancho,
+                crate::PANEL_HEIGHT as f32,
+                0.0,
             )
-            .width(Length::Fixed(ancho))
-            .clip(true)
         ]
         .align_y(iced_core::alignment::Vertical::Center)
         .into()
@@ -515,8 +516,40 @@ fn ancho_con_shaping(
     fuente: iced_core::Font,
     shaping: iced_core::text::Shaping,
 ) -> f32 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use iced_core::text::{Paragraph as _, Wrapping};
     use iced_core::{Pixels, Size, alignment};
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct ClaveAncho {
+        texto: String,
+        tamano: u32,
+        fuente: iced_core::Font,
+        shaping: u8,
+    }
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<ClaveAncho, f32>> = RefCell::new(HashMap::with_capacity(64));
+    }
+
+    let shaping_id = match shaping {
+        iced_core::text::Shaping::Basic => 0,
+        iced_core::text::Shaping::Advanced => 1,
+        iced_core::text::Shaping::Auto => 2,
+    };
+    if let Some(ancho) = CACHE.with(|c| {
+        c.borrow()
+            .get(&ClaveAncho {
+                texto: texto.to_owned(),
+                tamano: tamaño.to_bits(),
+                fuente,
+                shaping: shaping_id,
+            })
+            .copied()
+    }) {
+        return ancho;
+    }
 
     let parrafo = iced_graphics::text::Paragraph::with_text(iced_core::Text {
         content: texto,
@@ -530,7 +563,25 @@ fn ancho_con_shaping(
         shaping,
         wrapping: Wrapping::None,
     });
-    parrafo.min_bounds().width
+    let ancho = parrafo.min_bounds().width;
+    if texto.len() <= 256 {
+        CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 256 {
+                map.clear();
+            }
+            map.insert(
+                ClaveAncho {
+                    texto: texto.to_owned(),
+                    tamano: tamaño.to_bits(),
+                    fuente,
+                    shaping: shaping_id,
+                },
+                ancho,
+            );
+        });
+    }
+    ancho
 }
 
 /// Qué widget tiene que reventar, si `BOOKOS_SHELL_PANIC_TEST` lo pide.
@@ -686,9 +737,17 @@ impl Panel {
     // añadido en la 0.2.0
     fn indice(&self, nombre: Option<&'static str>) -> Option<usize> {
         let nombre = nombre?;
-        self.derecha
+        if let Some(i) = self
+            .derecha
             .iter()
             .position(|r| r.widget.nombre() == nombre)
+        {
+            return Some(i);
+        }
+        self.centro
+            .as_ref()
+            .filter(|r| !r.muerto && r.widget.nombre() == nombre)
+            .map(|_| self.derecha.len())
     }
 
     /// El widget que hay bajo el puntero, o `None` si no hay ninguno. `true`
@@ -846,7 +905,9 @@ impl Panel {
 
     // 0.1.0
     pub fn centro(&self) -> Option<PanelElement<'_>> {
-        self.centro.as_ref().and_then(|r| ver(r, 0.0))
+        self.centro
+            .as_ref()
+            .and_then(|r| self.pill(self.derecha.len(), r, 0.0))
     }
 
     pub(crate) fn zona_centro(
@@ -873,62 +934,64 @@ impl Panel {
     /// izquierda: con red y bluetooth apagados, pulsar en el hueco vacío a la
     /// derecha del porcentaje abría la tarjeta de la batería.
     // 0.1.0
+    fn pill<'a>(&self, indice: usize, r: &'a Ranura, margen: f32) -> Option<PanelElement<'a>> {
+        // El acento de la abierta tapa el velo del ratón según entra:
+        // los dos a la vez se sumaban en un tono que no es ninguno.
+        let abierto = self.abierto.intensidad(indice);
+        let cristal = tema::cristal();
+        let hover = if cristal {
+            tema::cristal_hover()
+        } else {
+            tema::hover()
+        };
+        let acento = tema::acento();
+        let senalado = self.señalado.intensidad(indice);
+        let a_hover = hover.a * senalado * (1.0 - abierto);
+        let a_acento = (if cristal { 0.20 } else { 0.14 }) * abierto;
+        let a = a_hover + a_acento;
+        let resalte = if a <= 0.0 {
+            iced_core::Color::TRANSPARENT
+        } else {
+            let mezcla = |h: f32, c: f32| (h * a_hover + c * a_acento) / a;
+            iced_core::Color {
+                r: mezcla(hover.r, acento.r),
+                g: mezcla(hover.g, acento.g),
+                b: mezcla(hover.b, acento.b),
+                a,
+            }
+        };
+        let borde_pill = if cristal && a > 0.01 {
+            let b = tema::cristal_borde();
+            let intensidad_borde = senalado.max(abierto);
+            iced_core::Border {
+                radius: RADIO_RESALTE.into(),
+                width: 1.0,
+                color: tema::alfa(b, b.a * intensidad_borde),
+            }
+        } else {
+            iced_core::Border {
+                radius: RADIO_RESALTE.into(),
+                ..Default::default()
+            }
+        };
+        ver(r, margen).map(|elemento| {
+            iced_widget::container(elemento)
+                .center_y(Length::Fixed(ALTO_RESALTE))
+                .style(move |_| iced_widget::container::Style {
+                    background: Some(resalte.into()),
+                    border: borde_pill,
+                    ..Default::default()
+                })
+                .into()
+        })
+    }
+
     pub fn derecha(&self) -> Vec<PanelElement<'_>> {
         self.derecha
             .iter()
             .enumerate()
             .filter(|(_, r)| r.widget.ancho() > 0.0)
-            .filter_map(|(i, r)| {
-                // El acento de la abierta tapa el velo del ratón según entra:
-                // los dos a la vez se sumaban en un tono que no es ninguno.
-                let abierto = self.abierto.intensidad(i);
-                let cristal = tema::cristal();
-                let hover = if cristal {
-                    tema::cristal_hover()
-                } else {
-                    tema::hover()
-                };
-                let acento = tema::acento();
-                let senalado = self.señalado.intensidad(i);
-                let a_hover = hover.a * senalado * (1.0 - abierto);
-                let a_acento = (if cristal { 0.20 } else { 0.14 }) * abierto;
-                let a = a_hover + a_acento;
-                let resalte = if a <= 0.0 {
-                    iced_core::Color::TRANSPARENT
-                } else {
-                    let mezcla = |h: f32, c: f32| (h * a_hover + c * a_acento) / a;
-                    iced_core::Color {
-                        r: mezcla(hover.r, acento.r),
-                        g: mezcla(hover.g, acento.g),
-                        b: mezcla(hover.b, acento.b),
-                        a,
-                    }
-                };
-                let borde_pill = if cristal && a > 0.01 {
-                    let b = tema::cristal_borde();
-                    let intensidad_borde = senalado.max(abierto);
-                    iced_core::Border {
-                        radius: RADIO_RESALTE.into(),
-                        width: 1.0,
-                        color: tema::alfa(b, b.a * intensidad_borde),
-                    }
-                } else {
-                    iced_core::Border {
-                        radius: RADIO_RESALTE.into(),
-                        ..Default::default()
-                    }
-                };
-                ver(r, crate::view::HUECO / 2.0).map(|elemento| {
-                    iced_widget::container(elemento)
-                        .center_y(Length::Fixed(ALTO_RESALTE))
-                        .style(move |_| iced_widget::container::Style {
-                            background: Some(resalte.into()),
-                            border: borde_pill,
-                            ..Default::default()
-                        })
-                        .into()
-                })
-            })
+            .filter_map(|(i, r)| self.pill(i, r, crate::view::HUECO / 2.0))
             .collect()
     }
 

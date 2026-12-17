@@ -696,9 +696,7 @@ fn avisar_osd(state: &mut BookosComp, salida: &str, n: usize) {
         nombre_escritorio
     };
     let icono = format!("escritorio-{}", n + 1);
-    if let Some(shell) = state.shell.as_mut() {
-        shell.mostrar_osd(&icono, None, Some(texto));
-    }
+    crate::notificaciones::mostrar_osd(state, &icono, None, Some(texto));
 }
 
 // añadido en la 0.2.0 -- sin escritorio vecino, la tira cede como máximo el 15 % del ancho.
@@ -746,11 +744,9 @@ pub fn seguir_dedos(state: &mut BookosComp, progreso: f32) {
             state.escritorios.gesto = Some((salida.name(), crate::gestos::Agarre::nuevo(0.0, 0.0)));
         }
     }
-    let (nombre, agarre) = state
-        .escritorios
-        .gesto
-        .as_mut()
-        .expect("el gesto acaba de capturar su salida");
+    let Some((nombre, agarre)) = state.escritorios.gesto.as_mut() else {
+        return;
+    };
     let progreso = agarre.seguir(progreso, -1.0, 1.0);
     let nombre = nombre.clone();
     let direccion = if progreso < 0.0 { -1.0 } else { 1.0 };
@@ -776,12 +772,10 @@ pub fn seguir_dedos(state: &mut BookosComp, progreso: f32) {
         } else {
             terminar_despeje(state);
             crate::teclado::retirar(state);
-            let ancho = state
-                .space
-                .output_geometry(&salida)
-                .expect("salida mapeada en Space")
-                .size
-                .w as f64;
+            let Some(geo) = state.space.output_geometry(&salida) else {
+                return;
+            };
+            let ancho = geo.size.w as f64;
             let salientes = ventanas_de(state, &nombre);
             state.escritorios.deslizando.insert(
                 nombre.clone(),
@@ -1966,14 +1960,24 @@ pub fn ventanas_en_vista(state: &BookosComp) -> Vec<(usize, Window, Rectangle<i3
         .map(|s| s.escritorios_miniaturas())
         .unwrap_or_default();
     let salida = salida_para_vista(state);
-    let (ancho, alto) = state.pantalla_logica();
+    let pantalla = state
+        .space
+        .outputs()
+        .find(|o| o.name() == salida)
+        .and_then(|o| state.space.output_geometry(o));
+    let (origen, ancho, alto) = match pantalla {
+        Some(geo) => (geo.loc, f64::from(geo.size.w.max(1)), f64::from(geo.size.h.max(1))),
+        None => {
+            let (w, h) = state.pantalla_logica();
+            ((0, 0).into(), f64::from(w.max(1.0)), f64::from(h.max(1.0)))
+        }
+    };
     ventanas_para_vista(state, &salida)
         .into_iter()
         .zip(huecos)
         .enumerate()
         .flat_map(|(i, (ventanas, hueco))| {
-            let factor = (hueco.size.w as f64 / ancho.max(1.0) as f64)
-                .min(hueco.size.h as f64 / alto.max(1.0) as f64);
+            let factor = (hueco.size.w as f64 / ancho).min(hueco.size.h as f64 / alto);
             ventanas
                 .into_iter()
                 .filter(|(window, _)| crate::multitarea::visible(state, window))
@@ -1981,8 +1985,8 @@ pub fn ventanas_en_vista(state: &BookosComp) -> Vec<(usize, Window, Rectangle<i3
                     let geo = window.geometry();
                     let rect = Rectangle::new(
                         (
-                            hueco.loc.x + (posicion.x as f64 * factor).round() as i32,
-                            hueco.loc.y + (posicion.y as f64 * factor).round() as i32,
+                            hueco.loc.x + ((posicion.x - origen.x) as f64 * factor).round() as i32,
+                            hueco.loc.y + ((posicion.y - origen.y) as f64 * factor).round() as i32,
                         )
                             .into(),
                         (

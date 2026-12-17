@@ -536,6 +536,7 @@ pub struct AgitarCursor {
     contra_y: f64,
     inversiones: Vec<(std::time::Instant, f64, bool, bool)>,
     hasta: Option<std::time::Instant>,
+    despertar_armado: Option<std::time::Instant>,
     escala: bookos_shell::tema::Muelle,
 }
 
@@ -560,6 +561,7 @@ impl AgitarCursor {
             contra_y: 0.0,
             inversiones: Vec::new(),
             hasta: None,
+            despertar_armado: None,
             escala: bookos_shell::tema::Muelle::nuevo(1.0, bookos_shell::tema::M_RAPIDO),
         }
     }
@@ -619,6 +621,7 @@ impl AgitarCursor {
     pub fn avanzar(&mut self, ahora: std::time::Instant) {
         if !self.habilitado {
             self.hasta = None;
+            self.despertar_armado = None;
             self.inversiones.clear();
             self.ultima_pos = None;
             self.escala.fijar(1.0);
@@ -628,6 +631,7 @@ impl AgitarCursor {
             && ahora >= hasta
         {
             self.hasta = None;
+            self.despertar_armado = None;
             // Vuelta suave y progresiva al tamaño normal.
             self.escala.poner_parametros(bookos_shell::tema::M_SUAVE);
             self.escala.ir_a(1.0);
@@ -638,6 +642,26 @@ impl AgitarCursor {
         }
     }
 
+    pub fn activo(&self) -> bool {
+        self.hasta.is_some() || !self.escala.quieto()
+    }
+
+    pub fn tomar_despertar_pendiente(
+        &mut self,
+        ahora: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let hasta = self.hasta?;
+        if !self.escala.quieto() || self.despertar_armado == Some(hasta) {
+            return None;
+        }
+        self.despertar_armado = Some(hasta);
+        Some(
+            hasta
+                .saturating_duration_since(ahora)
+                .saturating_add(std::time::Duration::from_millis(2)),
+        )
+    }
+
     // añadido en la 0.2.4
     pub fn escala(&self) -> f64 {
         f64::from(self.escala.valor()).clamp(1.0, 3.0)
@@ -645,7 +669,7 @@ impl AgitarCursor {
 
     // añadido en la 0.2.4
     pub fn animando(&self) -> bool {
-        self.hasta.is_some() || !self.escala.quieto()
+        !self.escala.quieto()
     }
 }
 

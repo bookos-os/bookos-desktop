@@ -1076,7 +1076,6 @@ pub fn dibujar(
         v.pantalla
     };
     let escala = salida.current_scale().fractional_scale();
-    let local = |r: Rect| Rectangle::new(r.loc - v.pantalla.loc, r.size);
     let entrada = v.entrada.valor().clamp(0.0, 1.0);
     let salida_escritorio = v.escritorio.valor().clamp(0.0, 1.0);
     let alfa = 1.0 - salida_escritorio;
@@ -1085,7 +1084,7 @@ pub fn dibujar(
     if let Some(shell) = shell {
         if mandos > 0.0 && v.colocar.is_none() {
             for i in 0..PIE {
-                let r = local(v.boton(i)).to_i32_round();
+                let r = v.boton(i).to_i32_round();
                 shell.etiqueta_tactil(
                     renderer,
                     elementos,
@@ -1107,7 +1106,7 @@ pub fn dibujar(
                 continue;
             }
             if mandos > 0.0 {
-                let r = local(v.rotulo(i, tarjeta)).to_i32_round();
+                let r = v.rotulo(i, tarjeta).to_i32_round();
                 let foco = v.teclado
                     && v.foco_pie.is_none()
                     && v.colocar.is_none()
@@ -1138,7 +1137,7 @@ pub fn dibujar(
             };
             if opacidad > 0.0 {
                 let zoom = tarjeta.size.w / t.origen.size.w;
-                let contorno = local(tarjeta).to_i32_round();
+                let contorno = tarjeta.to_i32_round();
                 for (w, origen) in &t.ventanas {
                     let r = Rectangle::new(
                         tarjeta.loc + (origen.loc - t.origen.loc).upscale(zoom),
@@ -1156,7 +1155,7 @@ pub fn dibujar(
                         renderer,
                         state.esquinas.as_ref(),
                         w,
-                        local(r).to_i32_round(),
+                        r.to_i32_round(),
                         contorno,
                         opacidad,
                         escala,
@@ -1176,10 +1175,9 @@ pub fn dibujar(
                         &mut v.flotante,
                     ),
                 };
-                let r = local(destino);
                 let w = f64::from(etiqueta.ancho());
                 let caja = Rectangle::new(
-                    (r.loc.x + (r.size.w - w) / 2.0, r.loc.y + 16.0).into(),
+                    (destino.loc.x + (destino.size.w - w) / 2.0, destino.loc.y + 16.0).into(),
                     (w, f64::from(TOQUE)).into(),
                 );
                 shell.etiqueta_tactil(
@@ -1191,19 +1189,27 @@ pub fn dibujar(
                     1.0,
                     true,
                 );
-                crate::backend::emitir_previa_zona(elementos, r.to_i32_round(), escala);
+                crate::backend::emitir_previa_zona(elementos, destino.to_i32_round(), escala);
             }
         }
     }
-    let pantalla_fisica = local(v.pantalla).to_physical_precise_round(escala);
+    let origen_fisico: smithay::utils::Point<i32, smithay::utils::Physical> = salida
+        .current_location()
+        .to_f64()
+        .to_physical_precise_round(escala);
+    let pantalla_tam_fisico = salida
+        .current_mode()
+        .map(|m| salida.current_transform().transform_size(m.size))
+        .unwrap_or_else(|| v.pantalla.size.to_physical_precise_round(escala));
+    let pantalla_fisica = Rectangle::new(origen_fisico, pantalla_tam_fisico);
     let velo_id = v.velo.clone();
     let indicador_id = v.indicador.clone();
     let cristal_id = v.cristal.clone();
     let ancho_indicador = (v.pantalla.size.w * 0.22).clamp(44.0, 128.0);
     let rect_indicador = Rectangle::new(
         (
-            (v.pantalla.size.w - ancho_indicador) / 2.0,
-            v.pantalla.size.h - 10.0,
+            v.pantalla.loc.x + (v.pantalla.size.w - ancho_indicador) / 2.0,
+            v.pantalla.loc.y + v.pantalla.size.h - 10.0,
         )
             .into(),
         (ancho_indicador, 4.0).into(),
@@ -1248,17 +1254,14 @@ pub fn dibujar(
         )));
     }
     if cristal_modo && let Some(cristal) = state.cristal.as_ref() {
-        let pantalla_tam = salida
-            .current_mode()
-            .map_or((pantalla_fisica.size.w, pantalla_fisica.size.h), |m| {
-                (m.size.w, m.size.h)
-            });
+        let pantalla_tam = (pantalla_tam_fisico.w, pantalla_tam_fisico.h);
         crate::backend::emitir_desenfoque(
             elementos,
             cristal_id,
             state.cristal_commit,
             cristal,
             state.fondo.as_ref(),
+            origen_fisico,
             pantalla_tam,
             pantalla_fisica,
             0.0,

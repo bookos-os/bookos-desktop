@@ -2044,7 +2044,7 @@ impl Transicion {
 pub struct Realce {
     actual: Option<usize>,
     previa: Option<usize>,
-    desde: std::time::Instant,
+    desde: Option<std::time::Instant>,
 }
 
 impl Default for Realce {
@@ -2060,7 +2060,7 @@ impl Realce {
         Self {
             actual: None,
             previa: None,
-            desde: std::time::Instant::now() - D_HOVER,
+            desde: None,
         }
     }
 
@@ -2075,14 +2075,16 @@ impl Realce {
         // dejarla encendida hasta que se acabe su curva.
         self.previa = self.actual;
         self.actual = i;
-        self.desde = std::time::Instant::now();
+        self.desde = Some(std::time::Instant::now());
         true
     }
 
     /// Cuánto realce le toca a la fila `i`, entre 0 y 1.
     // 0.1.0
     pub fn intensidad(&self, i: usize) -> f32 {
-        let t = C_SUAVE.eval(avance(self.desde.elapsed(), D_HOVER));
+        let t = self
+            .desde
+            .map_or(1.0, |d| C_SUAVE.eval(avance(d.elapsed(), D_HOVER)));
         if self.actual == Some(i) {
             t
         } else if self.previa == Some(i) {
@@ -2099,7 +2101,7 @@ impl Realce {
     // 0.1.0
     pub fn terminar(&mut self) {
         self.previa = self.actual;
-        self.desde = std::time::Instant::now() - D_HOVER;
+        self.desde = None;
     }
 
     /// Qué fila está señalada ahora. Para el hit-test, que no anima.
@@ -2110,7 +2112,9 @@ impl Realce {
 
     // 0.1.0
     pub fn animando(&self) -> bool {
-        !efectos_reducidos() && self.actual != self.previa && self.desde.elapsed() < D_HOVER
+        !efectos_reducidos()
+            && self.actual != self.previa
+            && self.desde.is_some_and(|d| d.elapsed() < D_HOVER)
     }
 }
 

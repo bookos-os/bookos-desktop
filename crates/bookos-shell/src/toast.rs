@@ -324,6 +324,9 @@ impl Toast {
     /// Cuánto queda para que desaparezca del todo. `None` si ya se fue.
     // 0.1.0
     pub fn queda(&self) -> Option<Duration> {
+        if self.respondiendo() {
+            return Some(MAXIMO + SALIDA);
+        }
         (self.quieto + SALIDA).checked_sub(self.desde.elapsed())
     }
 
@@ -339,16 +342,18 @@ impl Toast {
             self.escala() / self.encogido(),
             self.desplazamiento_horizontal(),
         ));
-        // Se le deja la salida por delante en vez de quitarlo de golpe, para
-        // que se vaya con la misma animación que si hubiera caducado.
-        self.desde = Instant::now() - self.quieto;
+        // Se pone `quieto = ZERO` desde ahora en lugar de restar `self.quieto` a
+        // `Instant::now()`: con menos de ~15 s desde el arranque esa resta
+        // provocaría underflow/panic en `Instant`.
+        self.quieto = Duration::ZERO;
+        self.desde = Instant::now();
     }
 
     // 0.1.0
     // modified 0.1.1 -- la salida parte del alfa que tenía
     pub fn alfa(&self) -> f32 {
         let t = self.desde.elapsed();
-        if t < self.quieto {
+        if t < self.quieto || self.respondiendo() {
             return tema::C_ENTRADA.eval(tema::fraccion(t, ENTRADA)) * self.palidez_arrastre();
         }
         self.partida.map_or(1.0, |p| p.0) * (1.0 - self.avance_salida())
@@ -419,7 +424,7 @@ impl Toast {
     /// ¿Ha empezado ya a irse?
     // 0.1.0
     pub fn saliendo(&self) -> bool {
-        self.desde.elapsed() >= self.quieto
+        !self.respondiendo() && self.desde.elapsed() >= self.quieto
     }
 
     /// Pone el sitio en la pila. `true` si con eso hay que volver a pintarlo.
@@ -490,8 +495,13 @@ impl Toast {
         let realce = !encima && self.realce.señalar(None);
         let cierre = self.cierre.ir_a(if encima { 1.0 } else { 0.0 });
         if encima {
-            // Solo programa la espera si aún no se ha desplegado.
-            if self.desplegado.destino() < 1.0 && self.desplegar_a.is_none() {
+            // Solo programa la espera si tiene botones desplegables, hay
+            // animaciones y aún no se ha desplegado.
+            if !self.botones().is_empty()
+                && !tema::efectos_reducidos()
+                && self.desplegado.destino() < 1.0
+                && self.desplegar_a.is_none()
+            {
                 self.desplegar_a = Some(Instant::now() + RETRASO_BOTONES);
             }
             return cierre || realce;
@@ -604,6 +614,10 @@ impl Toast {
     // añadido en la 0.2.2
     pub fn tecla(&mut self, tecla: crate::TeclaPulsada) -> Option<TeclaAviso> {
         use crate::TeclaPulsada as T;
+        if !self.respondiendo() {
+            return None;
+        }
+        self.quieto = self.desde.elapsed() + MAXIMO;
         let texto = self.respuesta.as_mut()?;
         match tecla {
             // Esc borra lo escrito antes de cerrar el campo: un mensaje se
@@ -635,11 +649,17 @@ impl Toast {
     /// Despliega los botones cuando se cumple la espera. Lo llama el bucle en
     /// cada vuelta, con `&mut`, porque la vista solo tiene `&self`.
     // añadido en la 0.2.2
-    pub fn avanzar(&mut self) {
+    pub fn avanzar(&mut self) -> bool {
         if self.desplegar_a.is_some_and(|t| Instant::now() >= t) {
             self.desplegar_a = None;
-            self.desplegado.ir_a(1.0);
+            return self.desplegado.ir_a(1.0);
         }
+        false
+    }
+
+    pub fn proxima_alarma(&self) -> Option<Duration> {
+        self.desplegar_a
+            .map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     /// Desplegado del todo sin animar, para los tests de geometría.
@@ -654,7 +674,6 @@ impl Toast {
     pub fn redibujando(&self) -> bool {
         self.desplegado.animando()
             || self.cierre.animando()
-            || self.desplegar_a.is_some()
             || self.realce.animando()
             || self.en_desconexion().is_some()
             || self
@@ -737,7 +756,9 @@ impl Toast {
     // modified 0.1.1 -- cuenta también la salida
     pub fn animando(&self) -> bool {
         let t = self.desde.elapsed();
-        t < ENTRADA || (t >= self.quieto && t < self.quieto + SALIDA) || self.redibujando()
+        (t < self.quieto && t < ENTRADA)
+            || (t >= self.quieto && t < self.quieto + SALIDA)
+            || self.redibujando()
     }
 
     /// Las acciones que van en botón. `default` no es un botón: según la
@@ -1086,7 +1107,7 @@ impl Toast {
                     .color(tema::aviso_texto2())
                     .into()
             } else {
-                text(crate::emergente::recortar_texto(
+                text(crate::emergente::recortar_cola(
                     &format!("{texto}▏"),
                     ancho_texto - ALTO_CAMPO - HUECO_BOTONES - 28.0,
                     13.0,
@@ -1425,7 +1446,24 @@ fn baldosa(dentro: PanelElement<'_>, fondo: Color) -> PanelElement<'_> {
 
 // añadido en la 0.2.2
 fn svg(fuente: &str, lado: f32) -> PanelElement<'static> {
-    match crate::icono::desde_svg(fuente) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, crate::icono::Icono>> = RefCell::new(HashMap::new());
+    }
+    let icono = CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(ic) = map.get(fuente) {
+            return ic.clone();
+        }
+        let ic = crate::icono::desde_svg(fuente);
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(fuente.to_owned(), ic.clone());
+        ic
+    });
+    match icono {
         crate::icono::Icono::Svg(handle) => iced_widget::svg(handle)
             .width(Length::Fixed(lado))
             .height(Length::Fixed(lado))
@@ -1934,16 +1972,26 @@ mod tests {
     /// pasar el puntero de camino a otra cosa no haga saltar la tarjeta.
     #[test]
     fn los_botones_esperan_antes_de_desplegarse() {
-        let mut t = Toast::new(notif(false), -1);
+        let mut sin_botones = Toast::new(notif(false), -1);
+        sin_botones.señalar(true);
+        assert!(sin_botones.desplegar_a.is_none());
+        assert!(sin_botones.proxima_alarma().is_none());
+
+        let mut n = notif(false);
+        n.acciones = vec![boton_accion("ver", "Ver")];
+        let mut t = Toast::new(n.clone(), -1);
+        t.desde = Instant::now() - ENTRADA;
         t.señalar(true);
+        t.cierre.fijar(1.0);
         t.avanzar();
         assert_eq!(t.desplegado.destino(), 0.0, "antes de los 150 ms");
-        assert!(t.animando(), "pide fotogramas mientras espera");
+        assert!(t.proxima_alarma().is_some(), "programa alarma única mientras espera");
+        assert!(!t.animando(), "no gira a 120 Hz mientras espera el retardo");
         t.desplegar_a = Some(Instant::now() - Duration::from_millis(1));
-        t.avanzar();
+        assert!(t.avanzar());
         assert_eq!(t.desplegado.destino(), 1.0);
         // Salir antes de tiempo cancela la espera.
-        let mut u = Toast::new(notif(false), -1);
+        let mut u = Toast::new(n, -1);
         u.señalar(true);
         u.señalar(false);
         assert!(u.desplegar_a.is_none());
@@ -2048,5 +2096,16 @@ mod tests {
             t.tecla(T::Intro),
             Some(TeclaAviso::Enviar("hola mundo".into()))
         );
+    }
+
+    #[test]
+    fn descartar_toast_termina_animacion_al_acabar_salida() {
+        let mut t = Toast::new(notif(false), 60_000);
+        t.descartar();
+        assert!(t.saliendo());
+        assert!(t.animando());
+        t.desde = Instant::now() - SALIDA - Duration::from_millis(10);
+        assert!(!t.animando(), "tras pasar SALIDA debe dejar de animar");
+        assert!(t.queda().is_none());
     }
 }

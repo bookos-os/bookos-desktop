@@ -12,7 +12,6 @@
 pub mod udev;
 #[cfg(feature = "winit")]
 pub mod winit;
-#[cfg(feature = "winit")]
 mod contextual;
 
 use smithay::backend::renderer::element::AsRenderElements;
@@ -104,7 +103,7 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
                 if state.shell.as_mut().is_some_and(|s| s.refresh_emergente()) {
                     state.needs_redraw = true;
                 }
-                TimeoutAction::ToDuration(std::time::Duration::from_millis(500))
+                TimeoutAction::ToDuration(std::time::Duration::from_millis(2000))
             },
         );
         if result.is_err() {
@@ -121,6 +120,7 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
     // compositor y nadie más la suelta. Sin esto el OSD se quedaba en pantalla
     // para siempre —el alfa llegaba a cero, pero el buffer seguía puesto y
     // volvía a verse en cuanto algo cambiaba la escena.
+    let mut reprogramar_panel = false;
     if let Some(shell) = state.shell.as_mut() {
         let visible = shell.actividad_app_id().is_some_and(|actividad| {
             shell.actividad_clase() != Some(bookos_shell::actividad::Clase::Player)
@@ -143,11 +143,11 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
             state.needs_redraw = true;
         }
         shell.animar_toast();
-        shell.animar_emergente_en(ahora);
+        reprogramar_panel |= shell.animar_emergente_en(ahora);
         shell.animar_panel();
         shell.animar_conmutador();
         shell.animar_osd();
-        shell.animar_actividad();
+        reprogramar_panel |= shell.animar_actividad();
         if shell.animar_bloqueo_en(ahora) {
             state.needs_redraw = true;
         }
@@ -155,9 +155,21 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
             state.needs_redraw = true;
         }
     }
+    if reprogramar_panel {
+        schedule_panel_tick(state);
+    }
     // añadido en la 0.2.4 -- muelle del cursor agitado y miniatura de captura.
-    if state.agitar_cursor.animando() {
+    if state.agitar_cursor.activo() {
         state.agitar_cursor.avanzar(ahora);
+    }
+    if let Some(espera) = state.agitar_cursor.tomar_despertar_pendiente(ahora) {
+        let _ = state.loop_handle.insert_source(
+            Timer::from_duration(espera),
+            |_, _, state| {
+                state.needs_redraw = true;
+                TimeoutAction::Drop
+            },
+        );
     }
     if let Some(mini) = state.miniatura_captura.as_mut()
         && mini.avanzar(ahora)
@@ -331,7 +343,7 @@ pub(crate) fn emitir_miniatura(
             let recorte = recorte_logico.to_f64().to_physical_precise_round(scale);
             elementos.extend(ajustadas.into_iter().map(|e| {
                 OverlayElement::Redondeada(crate::esquinas::Redondeada::new(
-                    e, esquinas, recorte, radio,
+                    e, esquinas, recorte, radio, scale,
                 ))
             }));
         }
@@ -400,7 +412,10 @@ pub fn escena(
     // instante los atómicos para fotografiarlas tal como están (sin repintar el
     // shell cuatro veces) y pintar después una sola vez el tema nuevo.
     // modified 0.2.3 -- foto directa sobre los buffers previos, sin ping-pong de 4 repintados
-    if let Some((tema, acento)) = state.shell.as_mut().and_then(|s| s.tema_anterior.take()) {
+    let es_principal_escena = output.current_location() == (0, 0).into();
+    if es_principal_escena
+        && let Some((tema, acento)) = state.shell.as_mut().and_then(|s| s.tema_anterior.take())
+    {
         let nuevo = (
             bookos_shell::tema::actual(),
             bookos_shell::tema::acento_actual(),
@@ -426,7 +441,8 @@ pub fn escena(
     if state.fundido.as_ref().is_some_and(|f| f.terminado()) {
         state.fundido = None;
     }
-    let con_fundido = state.fundido.is_some() && state.contexto_gl.is_some();
+    let con_fundido =
+        es_principal_escena && state.fundido.is_some() && state.contexto_gl.is_some();
     if con_fundido && let Some(shell) = state.shell.as_mut() {
         shell.foto_sin_emergente = true;
     }
@@ -496,11 +512,16 @@ fn componer(
         state.cristal_commit.increment();
     }
     let scale = output.current_scale().fractional_scale();
-    let (ancho_pantalla, alto_pantalla) = output
+    let es_principal = output.current_location() == (0, 0).into();
+    let origen_fisico: Point<i32, smithay::utils::Physical> = output
+        .current_location()
+        .to_f64()
+        .to_physical_precise_round(scale);
+    let pantalla_tam_fisico = output
         .current_mode()
-        .map(|m| (m.size.w, m.size.h))
-        .unwrap_or((1, 1));
-    let pantalla_tam = (ancho_pantalla, alto_pantalla);
+        .map(|m| output.current_transform().transform_size(m.size))
+        .unwrap_or_else(|| (1, 1).into());
+    let pantalla_tam = (pantalla_tam_fisico.w, pantalla_tam_fisico.h);
     let cursor_en = (
         state.pointer_location.x * scale,
         state.pointer_location.y * scale,
@@ -525,10 +546,11 @@ fn componer(
     };
     // añadido en la 0.2.4 -- miniatura flotante de la última captura en la
     // esquina inferior derecha de la salida principal, justo debajo del cursor.
-    if state
-        .space
-        .output_geometry(output)
-        .is_some_and(|g| g.loc == (0, 0).into())
+    if !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
+        && state
+            .space
+            .output_geometry(output)
+            .is_some_and(|g| g.loc == (0, 0).into())
         && let Some(mini) = state.miniatura_captura.as_ref()
     {
         let pantalla = state.pantalla();
@@ -562,7 +584,10 @@ fn componer(
     // foto saliente van justo detrás del cursor: así el puntero nunca queda
     // oculto por la tarjeta ni la tarjeta se compone dos veces detrás de la foto.
     // modified 0.2.3 -- detrás del cursor y sin copia duplicada detrás del fundido
-    if let (Some(fundido), Some(contexto)) = (state.fundido.as_ref(), state.contexto_gl.as_ref()) {
+    if es_principal
+        && let (Some(fundido), Some(contexto)) =
+            (state.fundido.as_ref(), state.contexto_gl.as_ref())
+    {
         if let Some(shell) = state.shell.as_ref() {
             let delante = shell.elements(
                 renderer,
@@ -635,7 +660,7 @@ fn componer(
         .map_or(0.0, |m| m.valor().clamp(0.0, 1.0) as f64);
     let alfa_mini = (1.0 - salida_esc as f32).clamp(0.0, 1.0);
     let alfa_tarjeta = (((entrada as f32 - 0.15) / 0.70).clamp(0.0, 1.0)) * alfa_mini;
-    let zonas_cristal = if !bookos_shell::tema::efectos_reducidos() {
+    let zonas_cristal = if es_principal && !bookos_shell::tema::efectos_reducidos() {
         state
             .shell
             .as_ref()
@@ -677,8 +702,9 @@ fn componer(
             ((z.alfa * 1000.0).round() as u32).hash(&mut h);
         }
         let firma = h.finish();
-        if firma != state.ultimo_cristal_firma {
-            state.ultimo_cristal_firma = firma;
+        let nombre_salida = output.name();
+        if state.ultimo_cristal_firma.get(&nombre_salida).copied() != Some(firma) {
+            state.ultimo_cristal_firma.insert(nombre_salida, firma);
             state.cristal_commit.increment();
         }
     }
@@ -814,6 +840,7 @@ fn componer(
                 state.cristal_commit,
                 cristal,
                 state.fondo.as_ref(),
+                origen_fisico,
                 pantalla_tam,
                 rect,
                 radio,
@@ -1046,6 +1073,7 @@ fn componer(
                                 esquinas,
                                 recorte,
                                 radio_expuesta,
+                                scale,
                             ),
                         ));
                     }
@@ -1069,7 +1097,8 @@ fn componer(
     // añadido en la 0.2.0 -- el brillo de Zenith.
     // modificado en la 0.2.0 -- entre la isla y el panel: detrás, la barra opaca se comía todo el
     // borde de arriba; delante de la isla, el halo le lavaba el negro y tapaba el texto.
-    let brillo = if completa {
+    let brillo = if completa || bloqueado {
+        state.brillo.clear();
         Vec::new()
     } else {
         crate::brillo::elementos(state, renderer, output)
@@ -1084,38 +1113,35 @@ fn componer(
             crate::shell::CapaShell::SinIsla,
         ]
     };
-    for (i, &capa) in capas.iter().enumerate() {
-        if i + 1 == capas.len() {
-            elementos.extend(brillo.iter().cloned().map(OverlayElement::Velo));
+    if es_principal {
+        for (i, &capa) in capas.iter().enumerate() {
+            if i + 1 == capas.len() {
+                elementos.extend(brillo.iter().cloned().map(OverlayElement::Velo));
+            }
+            if let Some(shell) = state.shell.as_ref() {
+                emitir_texturas_shell(
+                    &mut elementos,
+                    shell.elements(renderer, ocultar_barras && !vista_escritorios, capa, scale),
+                    state,
+                    pantalla_tam,
+                );
+            }
         }
-        if let Some(shell) = state.shell.as_ref() {
-            emitir_texturas_shell(
-                &mut elementos,
-                shell.elements(renderer, ocultar_barras && !vista_escritorios, capa, scale),
-                state,
-                pantalla_tam,
-            );
-        }
+    } else {
+        elementos.extend(brillo.iter().cloned().map(OverlayElement::Velo));
     }
 
     // El bloqueo interactivo vive en la salida principal. Las demás deben
     // quedar cubiertas también: nunca se deja una ventana visible porque el
     // monitor se conectó después de bloquear. Al desbloquear desaparece en el
     // mismo frame que la superficie principal.
-    if bloqueado && output.current_location() != (0, 0).into() {
+    if bloqueado
+        && (!es_principal || state.shell.as_ref().is_some_and(|s| s.esta_muerto()))
+    {
         static BLOQUEO_SECUNDARIO: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
-        let escala = output.current_scale().fractional_scale();
-        let origen = output
-            .current_location()
-            .to_f64()
-            .to_physical_precise_round(escala);
-        let tamano = output
-            .current_mode()
-            .map(|m| m.size)
-            .unwrap_or((1, 1).into());
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
             BLOQUEO_SECUNDARIO.get_or_init(Id::new).clone(),
-            Rectangle::new(origen, tamano),
+            Rectangle::new(origen_fisico, pantalla_tam_fisico),
             0,
             [0.015, 0.02, 0.03, 1.0],
             Kind::Unspecified,
@@ -1126,10 +1152,6 @@ fn componer(
     // legibles— y delante de las ventanas del escritorio.
     if mostrando_ventanas {
         static VELO_CONMUTADOR: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
-        let (w, h) = output
-            .current_mode()
-            .map(|m| (m.size.w, m.size.h))
-            .unwrap_or((1, 1));
         let base_velo = if cristal_activo {
             if bookos_shell::tema::es_claro() {
                 0.14
@@ -1142,7 +1164,7 @@ fn componer(
         let velo_alfa = base_velo * (entrada as f32) * alfa_mini;
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
             VELO_CONMUTADOR.get_or_init(Id::new).clone(),
-            Rectangle::new((0, 0).into(), (w, h).into()),
+            Rectangle::new(origen_fisico, pantalla_tam_fisico),
             0,
             // Lo justo para que las ventanas se despeguen del fondo: con 0,56
             // el fondo casi desaparecía y no se sabía dónde estaba uno.
@@ -1170,13 +1192,15 @@ fn componer(
     // El velo de la emergente va detrás del shell y delante de las ventanas: es
     // lo que hace que el escritorio se vea apagado por debajo sin que el shell
     // tenga que rasterizar la pantalla entera en CPU.
-    elementos.extend(
-        state
-            .shell
-            .as_ref()
-            .and_then(|shell| shell.velo())
-            .map(OverlayElement::Color),
-    );
+    if es_principal {
+        elementos.extend(
+            state
+                .shell
+                .as_ref()
+                .and_then(|shell| shell.velo())
+                .map(OverlayElement::Color),
+        );
+    }
 
     // El cristal va detrás del panel, del dock y del velo, y delante de las
     // ventanas. Detrás del velo y no delante porque el launchpad desenfoca la
@@ -1196,6 +1220,7 @@ fn componer(
                 state.cristal_commit,
                 cristal,
                 state.fondo.as_ref(),
+                origen_fisico,
                 pantalla_tam,
                 z.rect,
                 z.radio,
@@ -1224,8 +1249,9 @@ fn componer(
                 state.cristal_commit,
                 cristal,
                 state.fondo.as_ref(),
+                origen_fisico,
                 pantalla_tam,
-                Rectangle::new((0, 0).into(), (ancho_pantalla, alto_pantalla).into()),
+                Rectangle::new(origen_fisico, pantalla_tam_fisico),
                 0.0,
                 3.0,
                 alfa_exp,
@@ -1609,7 +1635,7 @@ fn componer(
     //
     // La banda elástica va delante de ellos: al barrer se ve el filo cruzando
     // por encima de los nombres, no por debajo.
-    if !bloqueado && (!completa || vista_tactil) {
+    if es_principal && !bloqueado && (!completa || vista_tactil) {
         if let Some(shell) = state.shell.as_ref() {
             match (state.banda.as_mut(), shell.banda()) {
                 (Some(banda), Some((rect, escala))) => {
@@ -1653,16 +1679,12 @@ fn componer(
     } else {
         0.0
     };
-    if peso_bloqueo > 0.002 && output.current_location() == (0, 0).into() {
+    if peso_bloqueo > 0.002 && es_principal {
         static VELO_BLOQUEO: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
-        let (w, h) = output
-            .current_mode()
-            .map(|m| (m.size.w, m.size.h))
-            .unwrap_or((1, 1));
         let alfa_velo = 0.22 * peso_bloqueo;
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
             VELO_BLOQUEO.get_or_init(Id::new).clone(),
-            Rectangle::new((0, 0).into(), (w, h).into()),
+            Rectangle::new(origen_fisico, pantalla_tam_fisico),
             0,
             [0.0, 0.0, 0.0, alfa_velo],
             Kind::Unspecified,
@@ -1700,14 +1722,18 @@ fn componer(
             None => (0, None),
         };
         if let Some(x) = entrante
-            && let Some(elemento) =
-                fondo.elemento_gemelo_en(renderer, (geo.loc.x + x, geo.loc.y), (lw, lh), scale)
+            && let Some(elemento) = fondo.elemento_gemelo_en(
+                renderer,
+                (origen_fisico.x + x, origen_fisico.y),
+                (lw, lh),
+                scale,
+            )
         {
             elementos.push(OverlayElement::Memory(elemento));
         }
         if let Some(elemento) = fondo.elemento_con_alfa(
             renderer,
-            (geo.loc.x + saliente, geo.loc.y),
+            (origen_fisico.x + saliente, origen_fisico.y),
             (lw, lh),
             scale,
             // Mientras dura el cambio de imagen, el fondo nuevo entra
@@ -1721,8 +1747,8 @@ fn componer(
                 && peso_bloqueo > 0.001
             {
                 let centro_fondo: Point<i32, smithay::utils::Physical> = (
-                    geo.loc.x + (lw as f64 * 0.5 * scale).round() as i32,
-                    geo.loc.y + (lh as f64 * 0.5 * scale).round() as i32,
+                    origen_fisico.x + (lw as f64 * 0.5 * scale).round() as i32,
+                    origen_fisico.y + (lh as f64 * 0.5 * scale).round() as i32,
                 )
                     .into();
                 let zoom = 1.0 + 0.03 * f64::from(peso_bloqueo);
@@ -1751,7 +1777,7 @@ fn componer(
         // segunda copia de veinte megas para nada.
         if let Some(elemento) = saliente.elemento_en(
             renderer,
-            (geo.loc.x, geo.loc.y),
+            (origen_fisico.x, origen_fisico.y),
             (geo.size.w, geo.size.h),
             scale,
         ) {
@@ -3125,6 +3151,7 @@ fn emitir_texturas_shell(
                     combinar_commits_cristal(state.cristal_commit, zona.commit),
                     cristal,
                     state.fondo.as_ref(),
+                    (0, 0).into(),
                     pantalla,
                     zona.rect,
                     zona.radio,
@@ -3158,6 +3185,7 @@ pub(crate) fn emitir_desenfoque(
     commit: smithay::backend::renderer::utils::CommitCounter,
     cristal: &std::rc::Rc<std::cell::RefCell<crate::desenfoque::Cristal>>,
     fondo: Option<&crate::fondo::Fondo>,
+    origen_pantalla: Point<i32, smithay::utils::Physical>,
     pantalla: (i32, i32),
     rect: Rectangle<i32, smithay::utils::Physical>,
     radio: f32,
@@ -3173,8 +3201,8 @@ pub(crate) fn emitir_desenfoque(
     };
     let encuadre = fondo.encuadre(pantalla);
     if !encuadre.tiene_imagen_detras(crate::fondo::Trozo {
-        x: rect.loc.x as f64 / pantalla.0.max(1) as f64,
-        y: rect.loc.y as f64 / pantalla.1.max(1) as f64,
+        x: (rect.loc.x - origen_pantalla.x) as f64 / pantalla.0.max(1) as f64,
+        y: (rect.loc.y - origen_pantalla.y) as f64 / pantalla.1.max(1) as f64,
         w: rect.size.w as f64 / pantalla.0.max(1) as f64,
         h: rect.size.h as f64 / pantalla.1.max(1) as f64,
     }) {
@@ -3259,14 +3287,19 @@ pub fn servir_capturas(state: &mut BookosComp, renderer: &mut GlesRenderer, outp
         .collect();
     let ahora = std::time::Instant::now();
     let es_principal = output.current_location() == (0, 0).into();
+    let bloqueado_emision = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
     let emisiones = state.emisiones.tocan(output, ahora);
-    let emisiones_ventanas = state.emisiones.tocan_ventanas(
-        output,
-        es_principal,
-        &state.space,
-        state.pointer_location,
-        ahora,
-    );
+    let emisiones_ventanas = if bloqueado_emision {
+        Vec::new()
+    } else {
+        state.emisiones.tocan_ventanas(
+            output,
+            es_principal,
+            &state.space,
+            state.pointer_location,
+            ahora,
+        )
+    };
     if mias.is_empty() && emisiones.is_empty() && emisiones_ventanas.is_empty() {
         return;
     }
@@ -3762,16 +3795,20 @@ pub(super) fn servir_captura_propia_con_escena(
             crate::cuentagotas::recibir(state, &rgba, pedida_fisica, region, escala)
         }
         DestinoCaptura::Archivo if state.captura_portal.is_some() => {
-            match bookos_shell::captura::guardar_png(&rgba, w, h) {
-                Ok(ruta) => {
-                    tracing::info!(?ruta, w, h, "captura guardada");
-                    if let Some(quien) = state.captura_portal.take() {
-                        quien.entregar(ruta);
-                    }
-                }
-                Err(err) => {
-                    tracing::error!("no se pudo guardar la captura: {err}");
-                    let _ = state.captura_portal.take();
+            if let Some(quien) = state.captura_portal.take() {
+                let lanzado = std::thread::Builder::new()
+                    .name("bookos-portal-png".into())
+                    .spawn(move || match bookos_shell::captura::guardar_png(&rgba, w, h) {
+                        Ok(ruta) => {
+                            tracing::info!(?ruta, w, h, "captura guardada");
+                            quien.entregar(ruta);
+                        }
+                        Err(err) => {
+                            tracing::error!("no se pudo guardar la captura: {err}");
+                        }
+                    });
+                if let Err(err) = lanzado {
+                    tracing::error!("no se pudo lanzar el hilo de captura del portal: {err}");
                 }
             }
         }
@@ -4525,7 +4562,12 @@ pub fn schedule_panel_tick(state: &mut BookosComp) {
     if let Some(token) = state.tick_panel.take() {
         state.loop_handle.remove(token);
     }
-    let Some(delay) = state.shell.as_ref().and_then(|s| s.next_tick()) else {
+    let con_act = !state.hay_pantalla_completa();
+    let Some(delay) = state
+        .shell
+        .as_ref()
+        .and_then(|s| s.next_tick_para(con_act))
+    else {
         return;
     };
     let result = state
@@ -4902,8 +4944,10 @@ fn cambiar_dpms(state: &mut BookosComp, encendido: bool) {
             tracing::info!(encendido, "estado DPMS");
             if encendido {
                 crate::keybinds::programar_medios_bloqueo(state);
+                crate::salvapantallas::reanudar_animacion(state);
             } else {
                 crate::keybinds::cancelar_medios_bloqueo(state);
+                crate::salvapantallas::pausar_animacion(state);
             }
         }
         Err(err) => tracing::warn!(encendido, "no se pudo cambiar DPMS: {err}"),
@@ -4949,7 +4993,12 @@ fn escuchar_bateria(state: &mut BookosComp) {
 // 0.1.0
 // modified 0.1.1 -- reprograma el tick cuando el panel cambia
 pub fn refresh_panel(state: &mut BookosComp) {
-    if state.shell.as_mut().is_some_and(|s| s.refresh()) {
+    let con_act = !state.hay_pantalla_completa();
+    if state
+        .shell
+        .as_mut()
+        .is_some_and(|s| s.refresh_con(con_act))
+    {
         state.needs_redraw = true;
         // Lo que acaba de cambiar puede querer despertar antes que el tick que
         // había: un «Desconectado» de 3 s esperaba al minuto del reloj.

@@ -75,6 +75,55 @@ impl CompositorHandler for BookosComp {
             .compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        use smithay::reexports::calloop::Interest;
+        use smithay::reexports::wayland_server::Resource;
+        use smithay::wayland::compositor::{
+            BufferAssignment, SurfaceAttributes, add_blocker, add_pre_commit_hook, with_states,
+        };
+        use smithay::wayland::dmabuf::get_dmabuf;
+        use smithay::xwayland::XWaylandClientData;
+
+        let Some(client) = surface.client() else {
+            return;
+        };
+        if client.get_data::<XWaylandClientData>().is_none() {
+            return;
+        }
+
+        // Los búferes XWayland con sincronización implícita pueden llegar con la
+        // GPU aún escribiendo. Aplazar el commit deja al bucle atender la entrada
+        // y otras ventanas mientras se completa la escritura.
+        add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
+            let espera = with_states(surface, |states| {
+                let mut atributos = states.cached_state.get::<SurfaceAttributes>();
+                let Some(BufferAssignment::NewBuffer(buffer)) = &atributos.pending().buffer else {
+                    return None;
+                };
+                get_dmabuf(buffer)
+                    .ok()?
+                    .generate_blocker(Interest::READ)
+                    .ok()
+            });
+            let (Some((bloqueo, fuente)), Some(cliente)) = (espera, surface.client()) else {
+                return;
+            };
+
+            match state
+                .loop_handle
+                .insert_source(fuente, move |(), _, state| {
+                    let display = state.display_handle.clone();
+                    state
+                        .client_compositor_state(&cliente)
+                        .blocker_cleared(state, &display);
+                    Ok(())
+                }) {
+                Ok(_) => add_blocker(surface, bloqueo),
+                Err(err) => tracing::warn!(%err, "no se pudo vigilar el búfer de XWayland"),
+            }
+        });
+    }
+
     // 0.1.0
     fn commit(&mut self, surface: &WlSurface) {
         use smithay::backend::renderer::utils::on_commit_buffer_handler;

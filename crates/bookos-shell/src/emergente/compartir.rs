@@ -293,8 +293,12 @@ impl Compartir {
         match self.pestana {
             Pestana::Ventanas => self.alto_lista_ventanas() + AUDIO_HUECO + FILA_AUDIO_H,
             Pestana::Pantallas => {
-                let filas = self.filas_pantallas();
-                filas as f32 * CELDA_H + (filas.saturating_sub(1)) as f32 * HUECO
+                if self.pantallas.is_empty() {
+                    CELDA_H
+                } else {
+                    let filas = self.filas_pantallas();
+                    filas as f32 * CELDA_H + (filas.saturating_sub(1)) as f32 * HUECO
+                }
             }
         }
     }
@@ -1026,6 +1030,18 @@ impl Compartir {
     }
 
     fn vista_pantallas(&self, interior: f32) -> PanelElement<'_> {
+        if self.pantallas.is_empty() {
+            return container(
+                text(super::t("Sin pantallas disponibles", "No displays available"))
+                    .size(tema::T_CUERPO)
+                    .color(tema::texto2()),
+            )
+            .width(interior)
+            .height(CELDA_H)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into();
+        }
         let cols = self.cols_pantallas();
         let filas = self.filas_pantallas();
         let celda_w = self.ancho_celda_pantalla();
@@ -1450,5 +1466,13 @@ mod pruebas {
                 fuente: None,
             })
         );
+    }
+
+    #[test]
+    fn pestana_pantallas_vacia_renderiza_y_cuadra_altura() {
+        let c = Compartir::new(10, "App".into(), Vec::new(), Vec::new(), true, false);
+        assert_eq!(c.pestana, Pestana::Pantallas);
+        assert_eq!(c.alto_cuerpo(), CELDA_H);
+        let _ = c.view();
     }
 }

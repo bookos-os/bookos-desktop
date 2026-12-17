@@ -324,7 +324,7 @@ impl Sonando {
                 if url.starts_with("data:image/") {
                     Some(url)
                 } else {
-                    url.strip_prefix("file://").map(str::to_string)
+                    url.strip_prefix("file://").map(crate::apps::desescapar_uri)
                 }
             }),
             artista: campo(metadatos, "xesam:artist").unwrap_or_default(),
@@ -427,6 +427,7 @@ pub fn pista(bus: &str) -> Option<String> {
 pub fn favorito(bus: &str, pista: &str) -> Option<bool> {
     let salida = Command::new("busctl")
         .args([
+            "--timeout=1",
             "--user",
             "call",
             bus,
@@ -480,14 +481,34 @@ pub fn poner_favorito(bus: &str, pista: &str, si: bool) -> bool {
 /// cambiar de fuente, no por lectura.
 // 0.1.0
 pub fn cargar_caratula(fuente: &str, lado: u32, radio: f32) -> Option<(Handle, Color)> {
-    let imagen = abrir_caratula(fuente)?;
-    let (handle, rgba) = recortar(&imagen, lado, lado, radio);
-    let color = crate::actividad::color_dominante(&crate::actividad::Portada {
-        rgba,
-        width: lado,
-        height: lado,
+    use std::sync::{Mutex, OnceLock};
+    type Clave = (String, u32, u32);
+    static CACHE: OnceLock<Mutex<Vec<(Clave, Option<(Handle, Color)>)>>> = OnceLock::new();
+    let clave = (fuente.to_owned(), lado, radio.to_bits());
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, val)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == clave)
+    {
+        return val.clone();
+    }
+    let res = abrir_caratula(fuente).map(|imagen| {
+        let (handle, rgba) = recortar(&imagen, lado, lado, radio);
+        let color = crate::actividad::color_dominante(&crate::actividad::Portada {
+            rgba,
+            width: lado,
+            height: lado,
+        });
+        (handle, color)
     });
-    Some((handle, color))
+    let mut list = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() >= 16 {
+        list.remove(0);
+    }
+    list.push((clave, res.clone()));
+    res
 }
 
 /// La versión a lo ancho para un vídeo: `None` si la carátula no es apaisada
@@ -495,9 +516,29 @@ pub fn cargar_caratula(fuente: &str, lado: u32, radio: f32) -> Option<(Handle, C
 /// portada de disco. El hueco de la vista grande es 16:9.
 // añadido en la 0.2.2
 pub fn cargar_caratula_ancha(fuente: &str, ancho: u32, alto: u32, radio: f32) -> Option<Handle> {
-    let imagen = abrir_caratula(fuente)?;
-    (imagen.width() as f32 > imagen.height() as f32 * 1.34)
-        .then(|| recortar(&imagen, ancho, alto, radio).0)
+    use std::sync::{Mutex, OnceLock};
+    type Clave = (String, u32, u32, u32);
+    static CACHE: OnceLock<Mutex<Vec<(Clave, Option<Handle>)>>> = OnceLock::new();
+    let clave = (fuente.to_owned(), ancho, alto, radio.to_bits());
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, val)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == clave)
+    {
+        return val.clone();
+    }
+    let res = abrir_caratula(fuente).and_then(|imagen| {
+        (imagen.width() as f32 > imagen.height() as f32 * 1.34)
+            .then(|| recortar(&imagen, ancho, alto, radio).0)
+    });
+    let mut list = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() >= 16 {
+        list.remove(0);
+    }
+    list.push((clave, res.clone()));
+    res
 }
 
 // añadido en la 0.2.2 -- sale de cargar_caratula para servir también a la ancha
@@ -606,7 +647,7 @@ pub fn reloj(segundos: u64) -> String {
 // 0.1.0
 fn reproductores() -> Result<Vec<String>, String> {
     let salida = Command::new("busctl")
-        .args(["--user", "list", "--no-legend"])
+        .args(["--timeout=1", "--user", "list", "--no-legend"])
         .stderr(Stdio::null())
         .output()
         .map_err(|error| format!("No se pudo listar MPRIS: {error}"))?;
@@ -685,6 +726,7 @@ fn propiedad_de(bus: &str, interfaz: &str, nombre: &str) -> Option<String> {
 fn consultar_propiedad_de(bus: &str, interfaz: &str, nombre: &str) -> Result<String, String> {
     let salida = Command::new("busctl")
         .args([
+            "--timeout=1",
             "--user",
             "get-property",
             bus,
@@ -713,8 +755,23 @@ fn consultar_propiedad_de(bus: &str, interfaz: &str, nombre: &str) -> Result<Str
 /// enseñan.
 // 0.1.0
 fn campo(volcado: &str, clave: &str) -> Option<String> {
-    let resto = volcado.split_once(&format!("\"{clave}\""))?.1;
-    let valor = cadena(resto)?;
+    let resto = volcado.split_once(&format!("\"{clave}\""))?.1.trim_start();
+    let (tipo, cola) = resto
+        .split_once(char::is_whitespace)
+        .unwrap_or((resto, ""));
+    let cola = cola.trim_start();
+    match tipo {
+        "s" | "o" => {}
+        "as" => {
+            let n_str = cola.split_whitespace().next()?;
+            let n: usize = n_str.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let valor = cadena(cola)?;
     let valor = valor.trim();
     (!valor.is_empty()).then(|| valor.to_string())
 }
@@ -763,11 +820,19 @@ fn campo_numero(volcado: &str, clave: &str) -> Option<u64> {
 // 0.1.0
 fn numero(texto: &str) -> Option<u64> {
     let mut digitos = String::new();
+    let mut negativo = false;
     for c in texto.chars() {
-        if c.is_ascii_digit() {
+        if c == '-' && digitos.is_empty() {
+            negativo = true;
+        } else if c.is_ascii_digit() {
+            if negativo {
+                return None;
+            }
             digitos.push(c);
         } else if !digitos.is_empty() {
             break;
+        } else {
+            negativo = false;
         }
     }
     digitos.parse().ok()
@@ -931,6 +996,18 @@ mod tests {
         assert!(
             color.r > color.g && color.r > color.b,
             "el color sale del rojo"
+        );
+    }
+
+    #[test]
+    fn campo_y_numero_y_file_con_espacios_se_parsean_bien() {
+        let volcado = r#"a{sv} 2 "xesam:title" s "Hola" "mpris:artUrl" as 0"#;
+        assert_eq!(campo(volcado, "mpris:artUrl"), None);
+        assert_eq!(numero(" x -42"), None);
+        assert_eq!(numero(" x 42"), Some(42));
+        assert_eq!(
+            crate::apps::desescapar_uri("mi%20imagen%201.png"),
+            "mi imagen 1.png"
         );
     }
 }

@@ -273,7 +273,7 @@ pub struct Fondo {
     /// se abre la vista y se quedan puestas: son 1 MB cada una.
     mini_rgba: Vec<u8>,
     mini_pixeles: (i32, i32),
-    mini: std::cell::RefCell<Vec<MemoryRenderBuffer>>,
+    mini: std::cell::RefCell<(Option<((i32, i32), (i32, i32), (i32, i32))>, Vec<MemoryRenderBuffer>)>,
     /// Una segunda copia del fondo entero, para el cambio de escritorio.
     ///
     /// Hace falta porque durante el deslizamiento se ven **dos** fondos a la
@@ -948,7 +948,7 @@ impl Fondo {
             rgba: listo.primero.rgba,
             mini_rgba: listo.primero.mini_rgba,
             mini_pixeles: listo.primero.mini_pixeles,
-            mini: std::cell::RefCell::new(Vec::new()),
+            mini: std::cell::RefCell::new((None, Vec::new())),
             gemelo: std::cell::RefCell::new(None),
             animacion,
             horario: listo.horario,
@@ -989,7 +989,7 @@ impl Fondo {
             rgba: primero.rgba,
             mini_rgba: primero.mini_rgba,
             mini_pixeles: primero.mini_pixeles,
-            mini: std::cell::RefCell::new(Vec::new()),
+            mini: std::cell::RefCell::new((None, Vec::new())),
             gemelo: std::cell::RefCell::new(None),
             animacion,
             horario: paquete.map_or_else(Vec::new, |paquete| paquete.horas()),
@@ -1045,7 +1045,7 @@ impl Fondo {
         self.pixeles = fotograma.pixeles;
         self.mini_rgba = fotograma.mini_rgba;
         self.mini_pixeles = fotograma.mini_pixeles;
-        self.mini.get_mut().clear();
+        *self.mini.get_mut() = (None, Vec::new());
         *self.gemelo.get_mut() = None;
         if mismo_tamano {
             let mut ctx = self.buffer.render();
@@ -1230,7 +1230,13 @@ impl Fondo {
         // redondeadas van grabadas en la copia, y con `src` se quedarían en la
         // parte recortada y la miniatura volvería a asomar en pico.
         let ((x, y), (cw, ch)) = en_pixeles(encuadre.imagen, self.mini_pixeles);
-        let mut copias = self.mini.borrow_mut();
+        let clave_actual = ((x, y), (cw, ch), tam);
+        let mut guard = self.mini.borrow_mut();
+        if guard.0 != Some(clave_actual) {
+            guard.0 = Some(clave_actual);
+            guard.1.clear();
+        }
+        let copias = &mut guard.1;
         while copias.len() <= indice {
             // Con las esquinas recortadas al radio del marco: compuesta en
             // rectángulo, la miniatura asomaba en pico por las cuatro esquinas

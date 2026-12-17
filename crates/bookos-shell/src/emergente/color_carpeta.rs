@@ -141,6 +141,12 @@ fn sombra_rasterizada(alto_tarjeta: f32) -> [Icono; 4] {
     sombra_dialogo(ANCHO, alto_tarjeta)
 }
 
+pub(super) fn sombra_vacia() -> [Icono; 4] {
+    std::array::from_fn(|_| {
+        Icono::Raster(iced_core::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]))
+    })
+}
+
 /// Las cuatro tiras de la sombra de un diálogo de `ancho`×`alto` lógicos,
 /// rasterizadas una vez. La comparten todos los diálogos del escritorio.
 // modificado en la 0.2.3 -- con el ancho como parámetro
@@ -182,22 +188,19 @@ pub(super) fn sombra_dialogo(ancho_tarjeta: f32, alto_tarjeta: f32) -> [Icono; 4
 }
 
 fn color_de(hex: &str) -> Color {
-    tema::hex(rgb(hex).expect("los colores del diálogo pasan por hex_valido"))
+    tema::hex(rgb(hex).unwrap_or(0x808080))
 }
 
 impl ColorCarpeta {
     // añadido en la 0.2.0
     pub fn new(carpetas: &[(&str, Option<&str>)]) -> Self {
-        let (nombre, color) = carpetas
-            .first()
-            .copied()
-            .expect("el menú solo ofrece el color con carpetas seleccionadas");
+        let (nombre, color) = carpetas.first().copied().unwrap_or(("", None));
         let titulo = match carpetas.len() {
             1 if nombre.chars().count() > 30 => {
                 format!("{}…", nombre.chars().take(29).collect::<String>())
             }
             1 => nombre.to_string(),
-            n => format!("{n} carpetas"),
+            n => format!("{n} {}", super::t("carpetas", "folders")),
         };
         let tinta = tema::texto();
         Self {
@@ -390,8 +393,9 @@ impl ColorCarpeta {
 
     fn abrir_libre(&mut self) {
         let hex = self.color.as_deref().unwrap_or(HEX_INICIAL);
-        let (tono, sat, val) =
-            hex_a_hsv(hex).expect("los colores del diálogo pasan por hex_valido");
+        let (tono, sat, val) = hex_a_hsv(hex)
+            .or_else(|| hex_a_hsv(HEX_INICIAL))
+            .unwrap_or((0.0, 0.0, 0.5));
         self.libre = Some(Libre {
             tono,
             sat,
@@ -448,6 +452,23 @@ impl ColorCarpeta {
                 libre.hex_seleccionado = false;
                 libre.hex.pop();
             }
+            TeclaPulsada::BorrarTodo => {
+                libre.hex_seleccionado = false;
+                libre.hex.clear();
+            }
+            TeclaPulsada::Pegar(texto) => {
+                let digitos: String = texto
+                    .chars()
+                    .filter(char::is_ascii_hexdigit)
+                    .take(6)
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                if digitos.is_empty() {
+                    return Tecla::Consumida;
+                }
+                libre.hex_seleccionado = false;
+                libre.hex = format!("#{digitos}");
+            }
             _ => return Tecla::Ignorada,
         }
         // Un hex a medias no es un color: se queda en el campo hasta completarse.
@@ -466,11 +487,11 @@ impl ColorCarpeta {
         match tecla {
             TeclaPulsada::Escape => Tecla::Cerrar,
             TeclaPulsada::Intro => Tecla::Hacer(Accion::EscritorioColor(self.color.clone())),
-            TeclaPulsada::Izquierda => {
+            TeclaPulsada::Izquierda if self.libre.is_none() => {
                 self.mover_muestra(MUESTRAS.len() - 1);
                 Tecla::Consumida
             }
-            TeclaPulsada::Derecha => {
+            TeclaPulsada::Derecha if self.libre.is_none() => {
                 self.mover_muestra(1);
                 Tecla::Consumida
             }

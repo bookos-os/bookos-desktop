@@ -107,6 +107,24 @@ struct Colores {
 impl Colores {
     // 0.1.0
     fn actuales() -> Self {
+        let claro = tema::es_claro();
+        let cristal = tema::cristal();
+        let alto_contraste = tema::alto_contraste();
+        let ruta = std::env::var_os("HOME")
+            .map(|dir| std::path::PathBuf::from(dir).join(".config/bookos/palette.json"));
+        let mtime = ruta
+            .as_ref()
+            .and_then(|r| std::fs::metadata(r).and_then(|m| m.modified()).ok());
+        let acento = tema::acento();
+        let acento_enum = tema::acento_actual();
+        let clave = (claro, cristal, alto_contraste, acento_enum, mtime);
+        static CACHE: std::sync::Mutex<Option<((bool, bool, bool, tema::Acento, Option<std::time::SystemTime>), Colores)>> =
+            std::sync::Mutex::new(None);
+        if let Some((ref ck, ref c)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner())
+            && *ck == clave
+        {
+            return c.clone();
+        }
         let respaldo = Self {
             tarjeta: tema::card(),
             texto: tema::texto(),
@@ -114,24 +132,26 @@ impl Colores {
             divisor: tema::divisor(),
             borde: tema::borde(),
             hover: tema::hover(),
-            acento: tema::acento(),
+            acento,
         };
-        if tema::alto_contraste() {
-            return respaldo;
-        }
-        // Ajustes publica el JSON para renderizadores sin CSS. Se relee al
-        // dibujar para que reabrir o escribir no conserve una semilla antigua.
-        let paleta = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .and_then(|dir| std::fs::read_to_string(dir.join(".config/bookos/palette.json")).ok())
-            .and_then(|json| Self::desde_json(&json, tema::es_claro()));
-        let mut colores = paleta.unwrap_or(respaldo);
-        if tema::cristal() {
-            colores.tarjeta = tema::cristal_superficie();
-            colores.borde = tema::cristal_borde();
-            colores.divisor = tema::cristal_borde();
-            colores.hover = tema::cristal_hover();
-        }
+        let mut colores = if alto_contraste {
+            respaldo
+        } else {
+            let paleta = ruta
+                .and_then(|r| std::fs::read_to_string(r).ok())
+                .and_then(|json| Self::desde_json(&json, claro));
+            let mut c = paleta.unwrap_or(respaldo);
+            if cristal {
+                c.tarjeta = tema::cristal_superficie();
+                c.borde = tema::cristal_borde();
+                c.divisor = tema::cristal_borde();
+                c.hover = tema::cristal_hover();
+            }
+            c
+        };
+        // Normalizar por si acento vino de palette.json
+        let _ = &mut colores;
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((clave, colores.clone()));
         colores
     }
 
@@ -454,7 +474,8 @@ impl Resultado {
                 ..
             } => Some(preguntar_a_zenith(texto)),
             Self::Web { url, .. }
-                if url.starts_with("https://") || url.starts_with("http://") =>
+                if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) =>
             {
                 Some(Accion::Lanzar(format!(
                     "xdg-open {}",
@@ -504,11 +525,15 @@ pub struct Buscador {
     ambito: Ambito,
     /// Búsqueda de archivos pendiente de debounce (evita lanzar un `plocate`
     /// por cada tecla cuando se escribe rápido).
-    pendiente_archivos: Option<(String, std::time::Instant)>,
+    pendiente_archivos: Option<(u64, String, std::time::Instant)>,
     /// La búsqueda de archivos en marcha. Una nueva sustituye a la anterior:
     /// soltar el receptor basta para que su resultado se tire al llegar.
     // añadido en la 0.2.2
-    en_curso: Option<(String, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    en_curso: Option<(u64, String, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    /// Generación actual de la consulta, para descartar resultados atrasados de `plocate`.
+    busqueda_gen: u64,
+    /// Si el usuario movió la selección manualmente y no debe pisarse al llegar `plocate`.
+    seleccion_manual: bool,
     /// Las aplicaciones, leídas una vez al abrir: igual que el launchpad, que
     /// no vigila el directorio con inotify por un `dnf install` al mes.
     apps: Vec<apps::App>,
@@ -574,6 +599,8 @@ impl Buscador {
             ambito: Ambito::Todo,
             pendiente_archivos: None,
             en_curso: None,
+            busqueda_gen: 0,
+            seleccion_manual: false,
             apps,
             usos: crate::config::cargar_usos(),
             memoria: Memoria::cargar(),
@@ -674,9 +701,20 @@ impl Buscador {
     }
 
     /// Rehace la lista con lo que hay escrito.
+    fn ajustar_alto(&mut self) {
+        let objetivo = self.alto_objetivo();
+        if tema::efectos_reducidos() {
+            self.alto.fijar(objetivo);
+        } else {
+            self.alto.ir_a(objetivo);
+        }
+    }
+
     // 0.1.0
     // modified 0.1.1 -- ordena con usos y abiertas
     fn buscar(&mut self) {
+        self.busqueda_gen = self.busqueda_gen.wrapping_add(1);
+        self.seleccion_manual = false;
         self.cursor = self.cursor.min(self.consulta.len());
         // «@» sin espacio aún: es la lista de a quién se le puede hablar, no una búsqueda.
         let mencion = (self.ambito == Ambito::Todo)
@@ -728,6 +766,7 @@ impl Buscador {
             Ambito::Archivos => Some(self.consulta.trim().to_string()),
         };
         self.en_curso = None;
+        let generacion = self.busqueda_gen;
         self.pendiente_archivos = nombre.filter(|n| n.chars().count() >= 2).map(|nombre| {
             // Los archivos usados hace poco aparecen al momento, sin esperar a `plocate`.
             let recientes = buscar_recientes(&nombre);
@@ -756,7 +795,7 @@ impl Buscador {
                 self.resultados.splice(0..0, nuevos);
                 self.resultados.truncate(MAXIMO);
             }
-            (nombre, std::time::Instant::now())
+            (generacion, nombre, std::time::Instant::now())
         });
         let primera = self.primera_fila_accionable();
         self.seleccion = primera;
@@ -767,7 +806,7 @@ impl Buscador {
         // anterior, así que no se deslizan desde ella.
         self.señalada = tema::Realce::nuevo();
         self.elegida_y.fijar(primera as f32);
-        self.alto.ir_a(self.alto_objetivo());
+        self.ajustar_alto();
     }
 
     fn primera_fila_accionable(&self) -> usize {
@@ -896,10 +935,11 @@ impl Buscador {
     // añadido en la 0.2.2
     fn elegir(&mut self, i: usize) {
         self.seleccion = i;
+        self.seleccion_manual = true;
         self.pendiente = None;
         self.señalada.señalar(None);
         self.elegida_y.ir_a(i as f32);
-        self.alto.ir_a(self.alto_objetivo());
+        self.ajustar_alto();
     }
 
     /// Qué fila cae en `y`, si cae en alguna.
@@ -1001,7 +1041,7 @@ impl Buscador {
         self.señalada = tema::Realce::nuevo();
         self.sello = tema::Transicion::nueva(0.4, tema::M_REBOTE);
         self.sello.ir_a(1.0);
-        self.alto.ir_a(self.alto_objetivo());
+        self.ajustar_alto();
     }
 
     /// Lo que Intro aplica en una fila de nivel: lo pendiente, y nada si no se
@@ -1065,6 +1105,18 @@ impl Buscador {
             self.entrar(ambito, String::new());
             return None;
         }
+        if matches!(
+            self.resultados.get(i),
+            Some(Resultado::Ambito {
+                ambito: Ambito::Archivos,
+                ..
+            })
+        ) {
+            let texto = std::mem::take(&mut self.consulta);
+            self.cursor = 0;
+            self.entrar(Ambito::Archivos, texto);
+            return None;
+        }
         if matches!(self.resultados.get(i), Some(Resultado::Nivel { .. })) {
             if i != self.seleccion {
                 self.elegir(i);
@@ -1090,8 +1142,21 @@ impl Buscador {
     /// Inserta texto limpio en la posición del cursor, sustituyendo toda la
     /// consulta si estaba seleccionada con `Ctrl+A`.
     fn insertar_cadena(&mut self, texto: &str) {
-        let mut limpio = String::with_capacity(texto.len());
+        const MAX_CONSULTA: usize = 512;
+        if std::mem::take(&mut self.todo_seleccionado) {
+            self.consulta.clear();
+            self.cursor = 0;
+        }
+        let actuales = self.consulta.chars().count();
+        let quedan = MAX_CONSULTA.saturating_sub(actuales);
+        if quedan == 0 {
+            return;
+        }
+        let mut limpio = String::with_capacity(texto.len().min(quedan * 4));
         for c in texto.chars() {
+            if limpio.chars().count() >= quedan {
+                break;
+            }
             if matches!(c, '\r' | '\n' | '\t') {
                 limpio.push(' ');
             } else if !c.is_control() {
@@ -1100,10 +1165,6 @@ impl Buscador {
         }
         if limpio.is_empty() {
             return;
-        }
-        if std::mem::take(&mut self.todo_seleccionado) {
-            self.consulta.clear();
-            self.cursor = 0;
         }
         let pos = self.cursor.min(self.consulta.len());
         self.consulta.insert_str(pos, &limpio);
@@ -1431,18 +1492,18 @@ impl Buscador {
         if self.confirmando.is_some() {
             return;
         }
-        if let Some((_, desde)) = &self.pendiente_archivos
+        if let Some((_, _, desde)) = &self.pendiente_archivos
             && desde.elapsed() >= DEBOUNCE_ARCHIVOS
-            && let Some((nombre, _)) = self.pendiente_archivos.take()
+            && let Some((generacion, nombre, _)) = self.pendiente_archivos.take()
         {
             let (emisor, receptor) = std::sync::mpsc::channel();
             let buscado = nombre.clone();
             std::thread::spawn(move || {
                 let _ = emisor.send(buscar_archivos(&buscado));
             });
-            self.en_curso = Some((nombre, receptor));
+            self.en_curso = Some((generacion, nombre, receptor));
         }
-        let Some((_, receptor)) = &self.en_curso else {
+        let Some((_, _, receptor)) = &self.en_curso else {
             return;
         };
         let rutas = match receptor.try_recv() {
@@ -1450,9 +1511,12 @@ impl Buscador {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
-        let Some((nombre, _)) = self.en_curso.take() else {
+        let Some((generacion, nombre, _)) = self.en_curso.take() else {
             return;
         };
+        if generacion != self.busqueda_gen {
+            return;
+        }
         let mut vistas: std::collections::HashSet<std::path::PathBuf> = self
             .resultados
             .iter()
@@ -1516,13 +1580,25 @@ impl Buscador {
         if nuevos.is_empty() {
             return;
         }
+        let n_nuevos = nuevos.len();
         self.resultados.splice(existentes..existentes, nuevos);
         self.resultados.truncate(MAXIMO);
-        let primera = self.primera_fila_accionable();
-        self.seleccion = primera;
+        if self.seleccion_manual {
+            let max_i = self.resultados.len().min(MAXIMO).saturating_sub(1);
+            let destino = if self.seleccion >= existentes {
+                (self.seleccion + n_nuevos).min(max_i)
+            } else {
+                self.seleccion.min(max_i)
+            };
+            self.seleccion = destino;
+            self.elegida_y.fijar(destino as f32);
+        } else {
+            let primera = self.primera_fila_accionable();
+            self.seleccion = primera;
+            self.elegida_y.fijar(primera as f32);
+        }
         self.señalada = tema::Realce::nuevo();
-        self.elegida_y.fijar(primera as f32);
-        self.alto.ir_a(self.alto_objetivo());
+        self.ajustar_alto();
     }
 
     fn ancho_disponible_campo(&self) -> f32 {
@@ -1563,12 +1639,33 @@ impl Buscador {
             .map(|(i, _)| i)
             .chain(std::iter::once(self.consulta.len()))
             .collect();
+        let max_idx = bordes.len() - 1;
         let cur_idx = bordes
             .iter()
             .position(|&b| b >= pos)
-            .unwrap_or(bordes.len() - 1);
-        let mut izq_idx = 0usize;
-        let mut der_idx = bordes.len() - 1;
+            .unwrap_or(max_idx);
+        let ventana = |recorte: usize| -> (usize, usize) {
+            let l = cur_idx;
+            let r = max_idx - cur_idx;
+            let (rem_izq, rem_der) = if r > l {
+                let diff = r - l;
+                if recorte <= diff {
+                    (0, recorte)
+                } else {
+                    let resto = recorte - diff;
+                    ((resto + 1) / 2, diff + resto / 2)
+                }
+            } else {
+                let diff = l - r;
+                if recorte <= diff {
+                    (recorte, 0)
+                } else {
+                    let resto = recorte - diff;
+                    (diff + (resto + 1) / 2, resto / 2)
+                }
+            };
+            (rem_izq.min(cur_idx), max_idx.saturating_sub(rem_der).max(cur_idx))
+        };
         let armar = |ii: usize, di: usize| -> (String, String) {
             let b_izq = bordes[ii];
             let b_der = bordes[di];
@@ -1577,31 +1674,26 @@ impl Buscador {
             } else {
                 self.consulta[b_izq..pos].to_string()
             };
-            let suf = if di + 1 < bordes.len() {
+            let suf = if di < max_idx {
                 format!("{}…", &self.consulta[pos..b_der])
             } else {
                 self.consulta[pos..b_der].to_string()
             };
             (pre, suf)
         };
-        loop {
-            let (pre, suf) = armar(izq_idx, der_idx);
+        let (mut lo, mut hi) = (0usize, max_idx);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (ii, di) = ventana(mid);
+            let (pre, suf) = armar(ii, di);
             if mide(&pre) + mide(&suf) <= cabe {
-                return (pre, suf);
-            }
-            let dist_izq = cur_idx.saturating_sub(izq_idx);
-            let dist_der = der_idx.saturating_sub(cur_idx);
-            if dist_izq == 0 && dist_der == 0 {
-                return (pre, suf);
-            }
-            if dist_der > dist_izq && der_idx > cur_idx {
-                der_idx -= 1;
-            } else if izq_idx < cur_idx {
-                izq_idx += 1;
-            } else if der_idx > cur_idx {
-                der_idx -= 1;
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
         }
+        let (ii, di) = ventana(lo);
+        armar(ii, di)
     }
 
     // añadido en la 0.2.2
@@ -2737,12 +2829,37 @@ fn resultados(
     let peso = |clave: &str| usos.get(clave).copied().unwrap_or(0) * 10 + memoria.puntos(clave);
     // Con el campo vacío, lo que sueles abrir a esta hora: es lo que se busca
     // casi siempre, y así Meta+Espacio e Intro relanza lo de cada momento.
+    enum Candidato<'a> {
+        App(&'a apps::App, Option<String>),
+        Atajo(Atajo),
+        Archivo(std::path::PathBuf),
+    }
+    impl<'a> Candidato<'a> {
+        fn nombre(&self) -> &str {
+            match self {
+                Self::App(app, _) => &app.nombre,
+                Self::Atajo(a) => &a.nombre,
+                Self::Archivo(ruta) => ruta
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default(),
+            }
+        }
+        fn construir(self) -> Resultado {
+            match self {
+                Self::App(app, abierta) => resultado_app(app, abierta),
+                Self::Atajo(a) => resultado_atajo(a),
+                Self::Archivo(ruta) => resultado_archivo(ruta),
+            }
+        }
+    }
+
     if consulta.is_empty() {
-        let mut sugeridas: Vec<(u32, Resultado)> = apps
+        let mut sugeridas: Vec<(u32, Candidato<'_>)> = apps
             .iter()
             .filter_map(|app| {
                 let p = peso(&app.exec);
-                (p > 0).then(|| (p, resultado_app(app, app_id(&app.exec))))
+                (p > 0).then(|| (p, Candidato::App(app, app_id(&app.exec))))
             })
             .collect();
         let atajos = atajos();
@@ -2750,12 +2867,12 @@ fn resultados(
             if let Some(nombre) = clave.strip_prefix("accion:")
                 && let Some(atajo) = atajos.iter().find(|a| a.nombre == nombre)
             {
-                sugeridas.push((p, resultado_atajo(atajo.clone())));
+                sugeridas.push((p, Candidato::Atajo(atajo.clone())));
             } else if let Some(ruta) = clave.strip_prefix("archivo:") {
                 // Un archivo borrado o movido no se ofrece: Intro no abriría nada.
                 let ruta = std::path::PathBuf::from(ruta);
                 if ruta.exists() {
-                    sugeridas.push((p, resultado_archivo(ruta)));
+                    sugeridas.push((p, Candidato::Archivo(ruta)));
                 }
             }
         }
@@ -2763,7 +2880,7 @@ fn resultados(
         return sugeridas
             .into_iter()
             .take(SUGERENCIAS)
-            .map(|(_, r)| r)
+            .map(|(_, r)| r.construir())
             .collect();
     }
     // Con `>` delante no se busca nada: es una orden, tal cual, con sus
@@ -2818,7 +2935,7 @@ fn resultados(
         bool,
         std::cmp::Reverse<u32>,
         u32,
-        Resultado,
+        Candidato<'_>,
     )> = apps
         .iter()
         .filter_map(|app| {
@@ -2831,7 +2948,7 @@ fn resultados(
                 abierta.is_none(),
                 std::cmp::Reverse(n),
                 p,
-                resultado_app(app, abierta),
+                Candidato::App(app, abierta),
             ))
         })
         .collect();
@@ -2848,7 +2965,7 @@ fn resultados(
             true,
             std::cmp::Reverse(n),
             p,
-            resultado_atajo(atajo),
+            Candidato::Atajo(atajo),
         ))
     }));
     encajan.sort_by(|a, b| {
@@ -2856,7 +2973,12 @@ fn resultados(
             .cmp(&(b.0, b.1, b.2, b.3, b.4))
             .then_with(|| a.5.nombre().cmp(b.5.nombre()))
     });
-    lista.extend(encajan.into_iter().take(MAXIMO).map(|(.., r)| r));
+    lista.extend(
+        encajan
+            .into_iter()
+            .take(MAXIMO)
+            .map(|(.., c)| c.construir()),
+    );
 
     // Y si además es un ejecutable, se ofrece: `htop` no tiene `.desktop` y sin
     // esto habría que acordarse del prefijo `>` para lanzarlo.
@@ -3378,21 +3500,37 @@ fn calcular(consulta: &str) -> Option<f64> {
     let mut cuenta = Cuenta {
         texto: texto.as_bytes(),
         i: 0,
+        profundidad: 0,
     };
     let valor = cuenta.suma()?;
     (cuenta.i == texto.len() && valor.is_finite()).then_some(valor)
 }
 
+const MAX_PROFUNDIDAD: usize = 64;
+
 /// Descenso recursivo de toda la vida: suma → producto → potencia → factor.
 struct Cuenta<'a> {
     texto: &'a [u8],
     i: usize,
+    profundidad: usize,
 }
 
 impl Cuenta<'_> {
     // 0.1.1
     fn ver(&self) -> Option<u8> {
         self.texto.get(self.i).copied()
+    }
+
+    fn entrar(&mut self) -> Option<()> {
+        if self.profundidad >= MAX_PROFUNDIDAD {
+            return None;
+        }
+        self.profundidad += 1;
+        Some(())
+    }
+
+    fn salir(&mut self) {
+        self.profundidad = self.profundidad.saturating_sub(1);
     }
 
     // 0.1.1
@@ -3431,7 +3569,10 @@ impl Cuenta<'_> {
         let base = self.factor()?;
         if self.ver() == Some(b'^') {
             self.i += 1;
-            return Some(base.powf(self.potencia()?));
+            self.entrar()?;
+            let exp = self.potencia();
+            self.salir();
+            return Some(base.powf(exp?));
         }
         Some(base)
     }
@@ -3441,11 +3582,17 @@ impl Cuenta<'_> {
         match self.ver()? {
             b'-' => {
                 self.i += 1;
-                Some(-self.factor()?)
+                self.entrar()?;
+                let val = self.factor();
+                self.salir();
+                Some(-val?)
             }
             b'(' => {
                 self.i += 1;
-                let valor = self.suma()?;
+                self.entrar()?;
+                let valor = self.suma();
+                self.salir();
+                let valor = valor?;
                 (self.ver()? == b')').then(|| self.i += 1)?;
                 Some(valor)
             }
@@ -4367,7 +4514,7 @@ mod pruebas {
         let (emisor, receptor) = std::sync::mpsc::channel();
         emisor.send(Vec::new()).unwrap();
         b.pendiente_archivos = None;
-        b.en_curso = Some(("inexistente_xyz".into(), receptor));
+        b.en_curso = Some((b.busqueda_gen, "inexistente_xyz".into(), receptor));
         b.recoger();
 
         assert!(matches!(
@@ -4384,5 +4531,17 @@ mod pruebas {
                 "bookos-assistant --preguntar 'busca un archivo llamado inexistente_xyz'".into()
             )
         );
+    }
+
+    #[test]
+    fn calcular_no_desborda_pila_con_mucha_profundidad_e_insertar_acota_largo() {
+        let mut profunda = "(".repeat(1000);
+        profunda.push('1');
+        profunda.push_str(&")".repeat(1000));
+        assert_eq!(calcular(&profunda), None);
+
+        let mut b = buscador_con("");
+        b.insertar_cadena(&"a".repeat(1000));
+        assert_eq!(b.consulta.chars().count(), 512);
     }
 }

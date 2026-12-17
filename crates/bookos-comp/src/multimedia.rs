@@ -202,18 +202,110 @@ const TAPA_CAMARA: &str = "Samsung Galaxy Book Camera Lens Cover";
 
 /// Enseña el aviso de la cámara cuando se bloquea o desbloquea con su tecla.
 ///
-/// En el Galaxy Book esa tecla (Fn+F11 en el Book5 Pro) no llega como tecla:
-/// el driver la atiende y manda un **interruptor**, `SW_CAMERA_LENS_COVER`
-/// —medido con `hexdump`: tipo 5, código 9, valor 1 al bloquearla y 0 al
-/// soltarla—. libinput solo entiende los interruptores de tapa y de modo
-/// tableta, así que se lee el dispositivo directamente.
-///
-/// Se abre por su ruta y **no** por libseat: libinput ya lo tiene abierto por
-/// ese camino y logind no entrega dos veces el mismo dispositivo. El permiso lo
-/// da la regla de udev `session/70-bookos-camara.rules`; sin ella se avisa en
-/// el registro y la cámara sigue funcionando, solo que sin aviso.
+/// Si el servicio privilegiado `org.bookos.Camara` está instalado (el que
+/// ejecuta el bloqueo hardware real al pulsar Fn+F11), se escucha su señal
+/// `EstadoCambiado(bloqueada)` para mostrar el estado hardware autorizado y
+/// refrescar el indicador de privacidad. Si no está instalado, cae al
+/// interruptor `SW_CAMERA_LENS_COVER` de `samsung-galaxybook` por evdev.
 // 0.1.0
+// modificado -- lee el estado real de `org.bookos.Camara` cuando está disponible
 pub fn vigilar_tapa_camara(state: &mut BookosComp) {
+    if let Ok(conexion) = zbus::blocking::Connection::system()
+        && servicio_camara_instalado(&conexion)
+    {
+        if vigilar_tapa_camara_dbus(state, conexion) {
+            return;
+        }
+    }
+    vigilar_tapa_camara_evdev(state);
+}
+
+fn servicio_camara_instalado(conexion: &zbus::blocking::Connection) -> bool {
+    let tiene_dueno = zbus::names::BusName::try_from("org.bookos.Camara")
+        .ok()
+        .and_then(|nombre| {
+            zbus::blocking::fdo::DBusProxy::new(conexion)
+                .ok()
+                .and_then(|dbus| dbus.name_has_owner(nombre).ok())
+        })
+        .unwrap_or(false);
+    tiene_dueno
+        || std::path::Path::new("/run/bookos-camara/estado").exists()
+        || std::path::Path::new("/etc/systemd/system/bookos-camara.service").exists()
+}
+
+fn vigilar_tapa_camara_dbus(
+    state: &mut BookosComp,
+    conexion: zbus::blocking::Connection,
+) -> bool {
+    use smithay::reexports::calloop::channel;
+
+    let (emisor, receptor) = channel::channel::<bool>();
+    let registrado = state
+        .loop_handle
+        .insert_source(receptor, |evento, _, state| {
+            if let channel::Event::Msg(activa) = evento {
+                avisar(state, camara(Some(activa)));
+                crate::backend::actualizar_privacidad(state);
+            }
+        });
+    if let Err(err) = registrado {
+        tracing::warn!("sin aviso de la cámara por D-Bus: {err}");
+        return false;
+    }
+
+    let lanzado = std::thread::Builder::new()
+        .name("bookos-camara-estado".into())
+        .spawn(move || {
+            let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conexion) else {
+                return;
+            };
+            let Ok(regla) = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface("org.bookos.Camara")
+                .and_then(|b| b.member("EstadoCambiado"))
+                .and_then(|b| b.path("/org/bookos/Camara"))
+                .map(|b| b.build())
+            else {
+                return;
+            };
+            if let Err(err) = dbus.add_match_rule(regla.into()) {
+                tracing::warn!("no se pudo suscribir a org.bookos.Camara: {err}");
+                return;
+            }
+            for mensaje in zbus::blocking::MessageIterator::from(&conexion) {
+                let Ok(msg) = mensaje else {
+                    break;
+                };
+                if msg.message_type() != zbus::message::Type::Signal {
+                    continue;
+                }
+                let header = msg.header();
+                if header.interface().map(|i| i.as_str()) != Some("org.bookos.Camara")
+                    || header.member().map(|m| m.as_str()) != Some("EstadoCambiado")
+                    || header.path().map(|p| p.as_str()) != Some("/org/bookos/Camara")
+                {
+                    continue;
+                }
+                if let Ok(bloqueada) = msg.body().deserialize::<bool>()
+                    && emisor.send(!bloqueada).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    if let Err(err) = lanzado {
+        tracing::warn!("sin hilo de estado de cámara: {err}");
+        return false;
+    }
+    true
+}
+
+/// Respaldo por evdev cuando `org.bookos.Camara` no está instalado: en el Galaxy
+/// Book, Fn+F11 manda `SW_CAMERA_LENS_COVER` (tipo 5, código 9) en lugar de una
+/// tecla, y libinput no reenvía ese interruptor, así que se abre el nodo con
+/// permiso de `session/70-bookos-camara.rules`.
+fn vigilar_tapa_camara_evdev(state: &mut BookosComp) {
     use smithay::reexports::calloop::generic::Generic;
     use smithay::reexports::calloop::{Interest, Mode, PostAction};
     use std::io::Read;
@@ -1135,6 +1227,12 @@ mod pruebas {
         assert!(!ocultar_osd_volumen_externo(Some("bluetooth")));
         assert!(!ocultar_osd_volumen_externo(Some("notificaciones")));
         assert!(!ocultar_osd_volumen_externo(Some("buscador")));
+    }
+
+    #[test]
+    fn osd_camara_refleja_estado_bloqueado_y_activo() {
+        assert_eq!(camara(Some(!true)).0, "camara-desactivado");
+        assert_eq!(camara(Some(!false)).0, "camara");
     }
 }
 

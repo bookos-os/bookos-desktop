@@ -1776,12 +1776,43 @@ fn booleano(valor: &str, ruta: &std::path::Path, linea: usize) -> Option<bool> {
 /// las veces: `firefox` a secas ya da el icono y el `app_id` correctos.
 // 0.1.0
 // modificado en la 0.2.0 -- el cohete de serie pasa a ser el icono del tema
+fn dividir_lanzador(spec: &str) -> Vec<String> {
+    let mut partes = Vec::new();
+    let mut actual = String::new();
+    let mut esc = false;
+    for c in spec.chars() {
+        if esc {
+            actual.push(c);
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == ':' {
+            partes.push(std::mem::take(&mut actual));
+        } else {
+            actual.push(c);
+        }
+    }
+    if esc {
+        actual.push('\\');
+    }
+    partes.push(actual);
+    partes
+}
+
 fn lanzador(spec: &str) -> Option<Lanzador> {
-    let mut campos = spec.split(':').map(str::trim);
-    let exec = campos.next().filter(|s| !s.is_empty())?;
-    let o_exec = |c: Option<&str>| c.filter(|s| !s.is_empty()).unwrap_or(exec).to_string();
-    let etiqueta = o_exec(campos.next());
-    let mut icono = o_exec(campos.next());
+    let campos = dividir_lanzador(spec);
+    let mut iter = campos.into_iter();
+    let exec = iter
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let o_exec = |c: Option<String>| {
+        c.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| exec.clone())
+    };
+    let etiqueta = o_exec(iter.next());
+    let mut icono = o_exec(iter.next());
     // El cohete era el de serie hasta la 0.2.0 y quedó escrito en los
     // `panel.conf` de entonces: sin esto, el launchpad seguiría siendo el único
     // icono del dock que no cambia con el tema de iconos.
@@ -1791,8 +1822,8 @@ fn lanzador(spec: &str) -> Option<Lanzador> {
     Some(Lanzador {
         etiqueta,
         icono,
-        app_id: o_exec(campos.next()),
-        exec: exec.to_string(),
+        app_id: o_exec(iter.next()),
+        exec,
     })
 }
 

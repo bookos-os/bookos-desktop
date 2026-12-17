@@ -257,7 +257,12 @@ pub fn vista(estado: &Estado, ancho: f32) -> PanelElement<'static> {
                 }),
             );
         }
-        row![pestanas, botones, Space::new().width(Length::Fixed(MARGEN))]
+        row![
+            pestanas,
+            Space::new().width(Length::Fixed(HUECO)),
+            botones,
+            Space::new().width(Length::Fixed(MARGEN))
+        ]
             .align_y(Vertical::Center)
             .height(Length::Fill)
     } else {

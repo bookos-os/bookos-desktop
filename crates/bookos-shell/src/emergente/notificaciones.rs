@@ -192,6 +192,17 @@ pub struct Notificaciones {
     /// Aplicaciones cuyos avisos no críticos están silenciados.
     // añadido en la 0.2.4
     silenciadas: Vec<String>,
+    lista_rev: u64,
+    layout_cache: std::cell::RefCell<Option<(ClaveLayout, Vec<Colocada<Fila>>)>>,
+}
+
+#[derive(PartialEq)]
+struct ClaveLayout {
+    lista_rev: u64,
+    desplegada: Option<u32>,
+    grupo: Option<String>,
+    todos: Vec<String>,
+    menu: Option<Menu>,
 }
 
 impl Notificaciones {
@@ -215,6 +226,8 @@ impl Notificaciones {
             menu: None,
             desplazamiento: 0.0,
             silenciadas: Vec::new(),
+            lista_rev: 0,
+            layout_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -240,8 +253,17 @@ impl Notificaciones {
     // 0.1.0
     pub fn poner_silencio(&mut self, silencio: Option<(Instant, Option<Duration>)>) {
         self.silencio = silencio;
+        if let Some((_, cuanto)) = silencio
+            && let Some(i) = DURACIONES.iter().position(|d| d.2 == cuanto)
+        {
+            self.duracion = i;
+        }
         self.interruptor
             .fijar(f32::from(u8::from(self.silenciado())));
+    }
+
+    fn ajustar_desplazamiento(&mut self) {
+        self.desplazamiento = self.desplazamiento.clamp(0.0, self.maximo());
     }
 
     // 0.1.0
@@ -268,6 +290,7 @@ impl Notificaciones {
     // modified 0.2.1 -- también se olvidan el grupo, el menú y el aviso activo que ya no existan
     pub fn actualizar(&mut self, nueva: Vec<Notificacion>) {
         self.lista = nueva;
+        self.lista_rev = self.lista_rev.wrapping_add(1);
         // Lo señalado se apaga: la tarjeta que había bajo el puntero puede haber
         // desaparecido, y dejar el realce puesto marcaría a la de al lado.
         self.fila.señalar(None);
@@ -291,6 +314,7 @@ impl Notificaciones {
         }
         self.todos
             .retain(|app| self.lista.iter().any(|n| &n.app == app));
+        self.layout_cache.borrow_mut().take();
         self.desplazamiento = self.desplazamiento.min(self.maximo());
     }
 
@@ -392,7 +416,29 @@ impl Notificaciones {
 
     /// Todo lo que hay en la lista, con su altura y su `y` dentro de ella.
     // añadido en la 0.2.1
+    fn clave_layout(&self) -> ClaveLayout {
+        ClaveLayout {
+            lista_rev: self.lista_rev,
+            desplegada: self.desplegada,
+            grupo: self.grupo.clone(),
+            todos: self.todos.clone(),
+            menu: self.menu.clone(),
+        }
+    }
+
     fn colocar(&self) -> Vec<Colocada<Fila>> {
+        let clave = self.clave_layout();
+        if let Some((ref ck, ref cached)) = *self.layout_cache.borrow()
+            && *ck == clave
+        {
+            return cached.clone();
+        }
+        let v = self.calcular_colocar();
+        *self.layout_cache.borrow_mut() = Some((clave, v.clone()));
+        v
+    }
+
+    fn calcular_colocar(&self) -> Vec<Colocada<Fila>> {
         let (urgentes, grupos) = self.grupos();
         let mut v = Vec::new();
         let mut y = 0.0;
@@ -609,6 +655,7 @@ impl Notificaciones {
     // modified 0.2.4 -- silenciar o reactivar una aplicación desde el menú ⋯
     fn hacer_opcion(&mut self, menu: &Menu, opcion: Opcion) -> Option<Accion> {
         self.menu = None;
+        self.layout_cache.borrow_mut().take();
         match (menu, opcion) {
             (_, Opcion::Ajustes) => Some(Accion::Lanzar(
                 "bookos-settings --page notificaciones".into(),
@@ -906,6 +953,8 @@ impl Notificaciones {
                 self.grupo = Some(grupos[g].app.clone());
                 self.desplegada = None;
                 self.menu = None;
+                self.desplazamiento = 0.0;
+                self.layout_cache.borrow_mut().take();
                 None
             }
             Zona::Expandir(i) => {
@@ -933,6 +982,8 @@ impl Notificaciones {
                 self.grupo = None;
                 self.desplegada = None;
                 self.menu = None;
+                self.layout_cache.borrow_mut().take();
+                self.ajustar_desplazamiento();
                 None
             }
             Zona::BorrarGrupo(g) => Some(Accion::CerrarNotificaciones(
@@ -940,6 +991,8 @@ impl Notificaciones {
             )),
             Zona::Mostrar(g) => {
                 self.todos.push(grupos[g].app.clone());
+                self.layout_cache.borrow_mut().take();
+                self.ajustar_desplazamiento();
                 None
             }
             Zona::Item(k) => {
@@ -978,11 +1031,15 @@ impl Notificaciones {
         let id = self.lista[i].id;
         self.desplegada = (self.desplegada != Some(id)).then_some(id);
         self.menu = None;
+        self.layout_cache.borrow_mut().take();
         self.mostrar_aviso(i);
+        self.ajustar_desplazamiento();
     }
 
     fn alternar_menu(&mut self, m: Menu) {
         self.menu = (self.menu.as_ref() != Some(&m)).then_some(m);
+        self.layout_cache.borrow_mut().take();
+        self.ajustar_desplazamiento();
     }
 
     /// Desplaza lo justo para ver una tarjeta entera.
@@ -1028,6 +1085,8 @@ impl Notificaciones {
         match tecla {
             T::Escape => {
                 if self.menu.take().is_some() {
+                    self.layout_cache.borrow_mut().take();
+                    self.ajustar_desplazamiento();
                     Tecla::Consumida
                 } else {
                     Tecla::Cerrar
@@ -1086,6 +1145,7 @@ impl Notificaciones {
                         && self.grupo.as_deref() != Some(g.app.as_str())
                 }) {
                     self.grupo = Some(grupos[g].app.clone());
+                    self.layout_cache.borrow_mut().take();
                     return Tecla::Consumida;
                 }
                 let notif = &self.lista[i];
@@ -1494,10 +1554,11 @@ impl Notificaciones {
         row![
             container(
                 row![
-                    text(app.to_string())
+                    text(super::recortar_texto(app, ANCHO_TARJETA - 160.0, 12.0))
                         .size(12.0)
                         .font(control::peso(Weight::Semibold))
-                        .color(tema::texto2()),
+                        .color(tema::texto2())
+                        .wrapping(iced_widget::text::Wrapping::None),
                     Self::glifo("abrir", 11.0, tema::texto2()),
                 ]
                 .spacing(4)
@@ -1770,9 +1831,19 @@ impl Notificaciones {
             .into()
         } else {
             let (_, grupos) = self.grupos();
+            let colocadas = self.colocar();
+            let total = colocadas.last().map_or(0.0, |c| c.y + c.alto);
+            let alto_vis = self.alto_ventana();
+            let desp = self.desplazamiento;
             let mut todas = column![];
             let mut fin = 0.0;
-            for c in self.colocar() {
+            for c in colocadas {
+                if c.y + c.alto <= desp {
+                    continue;
+                }
+                if c.y >= desp + alto_vis {
+                    break;
+                }
                 if c.y > fin {
                     todas = todas.push(Space::new().height(Length::Fixed(c.y - fin)));
                 }
@@ -1825,10 +1896,13 @@ impl Notificaciones {
                 todas = todas.push(pieza);
                 fin = c.y + c.alto;
             }
+            if total > fin {
+                todas = todas.push(Space::new().height(Length::Fixed(total - fin)));
+            }
             lista::ventana_ancha(
                 todas.into(),
                 ANCHO_TARJETA,
-                self.alto_ventana(),
+                alto_vis,
                 self.maximo(),
                 self.desplazamiento,
             )

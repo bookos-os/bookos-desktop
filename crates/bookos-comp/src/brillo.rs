@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::gles::{
-    GlesRenderer, GlesTexture, Uniform, UniformName, UniformType,
+    GlesPixelProgram, GlesRenderer, GlesTexture, Uniform, UniformName, UniformType,
 };
 use smithay::backend::renderer::{ContextId, Renderer};
 use smithay::output::Output;
@@ -130,9 +130,17 @@ void main() {
 }
 "#;
 
+thread_local! {
+    static PROGRAMA_BRILLO: std::cell::RefCell<Option<(ContextId<GlesTexture>, GlesPixelProgram)>> =
+        const { std::cell::RefCell::new(None) };
+    static TONOS_PALETA: std::cell::RefCell<
+        Option<((bool, bookos_shell::tema::Acento), [[f32; 3]; 3])>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 pub struct Brillo {
-    /// Para qué modo y escala valen los tonos y el contexto para el programa.
-    clave: (i32, i32, i32),
+    /// Para qué modo, escala y origen valen los tonos y el contexto para el programa.
+    clave: (i32, i32, i32, i32, i32),
     contexto: ContextId<GlesTexture>,
     /// Arriba, abajo, izquierda, derecha.
     franjas: [PixelShaderElement; 4],
@@ -257,7 +265,14 @@ pub fn elementos(
     if w <= 0 || h <= 0 {
         return Vec::new();
     }
-    let clave = (tamano.w, tamano.h, (escala * 100.0).round() as i32);
+    let loc = output.current_location();
+    let clave = (
+        tamano.w,
+        tamano.h,
+        (escala * 100.0).round() as i32,
+        loc.x,
+        loc.y,
+    );
     let contexto = renderer.context_id();
     // Una por salida: pueden tener tamaños distintos.
     let nombre = output.name();
@@ -267,11 +282,21 @@ pub fn elementos(
         .is_none_or(|b| b.clave != clave || b.contexto != contexto);
     if fase.is_some() && hay_que_crear {
         let desde = state.brillo.values().next().map_or(ahora, |b| b.desde);
-        // Se lee aquí y no al pintar: leer el JSON en cada fotograma es ir al
-        // disco 120 veces por segundo.
-        let tonos = tema::roles_paleta(["blue", "accent-2", "accent-3"])
-            .unwrap_or([tema::acento(); 3])
-            .map(|c| [c.r, c.g, c.b]);
+        // Caché por tema/acento para no releer ni recalcular al reabrir Zenith.
+        let clave_paleta = (tema::es_claro(), tema::acento_actual());
+        let tonos = TONOS_PALETA.with(|c| {
+            let mut cache = c.borrow_mut();
+            if let Some((k, t)) = *cache
+                && k == clave_paleta
+            {
+                return t;
+            }
+            let t = tema::roles_paleta(["blue", "accent-2", "accent-3"])
+                .unwrap_or([tema::acento(); 3])
+                .map(|c| [c.r, c.g, c.b]);
+            *cache = Some((clave_paleta, t));
+            t
+        });
         let Some(nuevo) = crear(renderer, clave, contexto.clone(), tonos, desde, ahora) else {
             return Vec::new();
         };
@@ -322,7 +347,10 @@ pub fn elementos(
     if brillo.subido != Some(valores) {
         let [a, b, c] = brillo.tonos;
         for (elemento, (x, y, fw, fh)) in brillo.franjas.iter_mut().zip(franjas(w, h, hondo)) {
-            elemento.resize(Rectangle::new((x, y).into(), (fw, fh).into()), None);
+            elemento.resize(
+                Rectangle::new((loc.x + x, loc.y + y).into(), (fw, fh).into()),
+                None,
+            );
             elemento.update_uniforms(vec![
                 Uniform::new("origen", (x as f32, y as f32)),
                 Uniform::new("pantalla", (w as f32, h as f32)),
@@ -345,30 +373,45 @@ pub fn elementos(
 // añadido en la 0.2.0
 fn crear(
     renderer: &mut GlesRenderer,
-    clave: (i32, i32, i32),
+    clave: (i32, i32, i32, i32, i32),
     contexto: ContextId<GlesTexture>,
     tonos: [[f32; 3]; 3],
     desde: Instant,
     ahora: Instant,
 ) -> Option<Brillo> {
-    let programa = renderer
-        .compile_custom_pixel_shader(
-            FRAGMENTO,
-            &[
-                UniformName::new("origen", UniformType::_2f),
-                UniformName::new("pantalla", UniformType::_2f),
-                UniformName::new("flujo", UniformType::_1f),
-                UniformName::new("hondo", UniformType::_1f),
-                UniformName::new("luz", UniformType::_1f),
-                UniformName::new("fogonazo", UniformType::_1f),
-                UniformName::new("isla", UniformType::_1f),
-                UniformName::new("tono_a", UniformType::_3f),
-                UniformName::new("tono_b", UniformType::_3f),
-                UniformName::new("tono_c", UniformType::_3f),
-            ],
-        )
-        .inspect_err(|err| tracing::warn!("el brillo del asistente no compila: {err}"))
-        .ok()?;
+    let cached = PROGRAMA_BRILLO.with(|p| {
+        p.borrow()
+            .as_ref()
+            .filter(|(c, _)| *c == contexto)
+            .map(|(_, prog)| prog.clone())
+    });
+    let programa = match cached {
+        Some(prog) => prog,
+        None => {
+            let prog = renderer
+                .compile_custom_pixel_shader(
+                    FRAGMENTO,
+                    &[
+                        UniformName::new("origen", UniformType::_2f),
+                        UniformName::new("pantalla", UniformType::_2f),
+                        UniformName::new("flujo", UniformType::_1f),
+                        UniformName::new("hondo", UniformType::_1f),
+                        UniformName::new("luz", UniformType::_1f),
+                        UniformName::new("fogonazo", UniformType::_1f),
+                        UniformName::new("isla", UniformType::_1f),
+                        UniformName::new("tono_a", UniformType::_3f),
+                        UniformName::new("tono_b", UniformType::_3f),
+                        UniformName::new("tono_c", UniformType::_3f),
+                    ],
+                )
+                .inspect_err(|err| tracing::warn!("el brillo del asistente no compila: {err}"))
+                .ok()?;
+            PROGRAMA_BRILLO.with(|p| {
+                *p.borrow_mut() = Some((contexto.clone(), prog.clone()));
+            });
+            prog
+        }
+    };
     let franja = || {
         PixelShaderElement::new(
             programa.clone(),

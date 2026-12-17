@@ -243,10 +243,35 @@ impl Acerca {
     // 0.1.0
     // modified 0.2.2 -- letras del número de serie y aviso de copiado
     pub fn animando(&self) -> bool {
-        let letras = self.serie_desde.is_some_and(|d| {
-            d.elapsed() < LETRA_SUBE + LETRA_SUBE_PASO * TAPADO.chars().count().max(20) as u32
-        });
-        letras || self.copiado_desde.is_some_and(|d| d.elapsed() < COPIADO)
+        let duracion = self.serie_desde.map(|d| (d, self.duracion_serie()));
+        duracion.is_some_and(|(d, max)| d.elapsed() < max)
+    }
+
+    fn duracion_serie(&self) -> Duration {
+        let texto = match (self.revelado, &self.serie) {
+            (false, _) => TAPADO,
+            (true, Some(serie)) => serie.as_str(),
+            (true, None) => t("Sin permiso para leerlo", "No permission to read it"),
+        };
+        let n = texto.chars().count().saturating_sub(1) as u32;
+        if self.revelado {
+            LETRA_SUBE + LETRA_SUBE_PASO * n
+        } else {
+            LETRA_BAJA + LETRA_BAJA_PASO * n
+        }
+    }
+
+    pub fn proxima_alarma(&self) -> Option<Duration> {
+        self.copiado_desde
+            .map(|d| COPIADO.saturating_sub(d.elapsed()))
+    }
+
+    pub fn refrescar(&mut self) -> bool {
+        if self.copiado_desde.is_some_and(|d| d.elapsed() >= COPIADO) {
+            self.copiado_desde = None;
+            return true;
+        }
+        false
     }
 
     // 0.1.0
@@ -765,12 +790,17 @@ fn dibujo_del_modelo(modelo: &str) -> Dibujo {
         // por defecto en el hueco verde de la pantalla, recortado al portátil,
         // sin el ruido de alfa que dejaba el fondo del render, y a 510 px de
         // alto: el retrato mide 170, así que sale nítido hasta escala 3.
-        let png = include_bytes!("../../assets/portatil-book5-pro.png");
-        let rgba = image::load_from_memory(png)
-            .expect("el PNG del render va dentro del binario")
-            .to_rgba8();
-        let (w, h) = rgba.dimensions();
-        Dibujo::Render(iced_widget::image::Handle::from_rgba(w, h, rgba.into_raw()))
+        static RENDER: std::sync::OnceLock<iced_widget::image::Handle> =
+            std::sync::OnceLock::new();
+        let handle = RENDER.get_or_init(|| {
+            let png = include_bytes!("../../assets/portatil-book5-pro.png");
+            let rgba = image::load_from_memory(png)
+                .expect("el PNG del render va dentro del binario")
+                .to_rgba8();
+            let (w, h) = rgba.dimensions();
+            iced_widget::image::Handle::from_rgba(w, h, rgba.into_raw())
+        });
+        Dibujo::Render(handle.clone())
     } else {
         vector(include_bytes!("../../assets/portatil.svg"))
     }
@@ -827,13 +857,23 @@ fn cpu() -> Option<String> {
 /// lo que se reserva el firmware—, así que 32 GiB salen como 30,8. Se redondea
 /// al múltiplo de 4 más cercano, que es lo que de verdad hay puesto.
 // 0.1.0
+fn formatear_memoria_kb(kb: f64) -> String {
+    let gb = kb / 1024.0 / 1024.0;
+    if gb < 1.0 {
+        format!("{:.1} GB", gb.max(0.1))
+    } else if gb <= 2.0 {
+        format!("{:.0} GB", gb.round())
+    } else {
+        let redondeado = (gb / 4.0).round() * 4.0;
+        format!("{redondeado:.0} GB")
+    }
+}
+
 fn memoria() -> Option<String> {
     let texto = std::fs::read_to_string("/proc/meminfo").ok()?;
     let linea = texto.lines().find(|l| l.starts_with("MemTotal"))?;
     let kb: f64 = linea.split_whitespace().nth(1)?.parse().ok()?;
-    let gb = kb / 1024.0 / 1024.0;
-    let redondeado = (gb / 4.0).round() * 4.0;
-    Some(format!("{redondeado:.0} GB"))
+    Some(formatear_memoria_kb(kb))
 }
 
 /// El nombre comercial de la tarjeta gráfica.
@@ -897,7 +937,10 @@ fn acortar_gpu(nombre: &str) -> String {
 /// vez**, al abrir esta ventana, y nunca desde el camino del panel.
 // 0.1.0
 fn buscar_pci(vendor: &str, device: &str) -> Option<String> {
-    let texto = std::fs::read_to_string("/usr/share/hwdata/pci.ids").ok()?;
+    static TABLA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let texto = TABLA
+        .get_or_init(|| std::fs::read_to_string("/usr/share/hwdata/pci.ids").ok())
+        .as_deref()?;
     let mut en_vendor = false;
     for linea in texto.lines() {
         if linea.starts_with('#') || linea.trim().is_empty() {
@@ -1081,5 +1124,12 @@ mod tests {
         };
         let gb: f64 = m.trim_end_matches(" GB").parse().expect("memoria en GB");
         assert_eq!(gb % 4.0, 0.0, "{m} no es múltiplo de 4");
+    }
+
+    #[test]
+    fn formatea_ram_pequena_sin_mostrar_cero() {
+        assert_eq!(formatear_memoria_kb(512.0 * 1024.0), "0.5 GB");
+        assert_eq!(formatear_memoria_kb(1.9 * 1024.0 * 1024.0), "2 GB");
+        assert_eq!(formatear_memoria_kb(30.8 * 1024.0 * 1024.0), "32 GB");
     }
 }

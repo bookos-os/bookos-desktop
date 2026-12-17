@@ -692,6 +692,9 @@ impl Bluetooth {
         use crate::TeclaPulsada as T;
         match tecla {
             T::Escape => Tecla::Cerrar,
+            T::Arriba | T::Abajo | T::Intro if !self.encendido || self.estado_carga.is_some() => {
+                Tecla::Consumida
+            }
             T::Arriba | T::Abajo => {
                 self.mover(if tecla == T::Arriba { -1 } else { 1 });
                 Tecla::Consumida

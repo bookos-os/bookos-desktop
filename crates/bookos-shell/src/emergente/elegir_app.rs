@@ -13,7 +13,7 @@ use iced_core::font::Weight;
 use iced_core::{Border, Color, Font, Length, Padding};
 use iced_widget::{Space, column, container, row, stack, text};
 
-use super::color_carpeta::{SOMBRA, sombra_dialogo};
+use super::color_carpeta::{SOMBRA, sombra_dialogo, sombra_vacia};
 use super::{Ancla, FilaAccesible, Tecla, t};
 use crate::apps;
 use crate::icono::{self, Icono};
@@ -79,6 +79,8 @@ pub struct ElegirApp {
     sombra: [Icono; 4],
     señalado: Option<Pieza>,
     ultimo_clic: Option<(String, Instant)>,
+    iconos_cache: std::cell::RefCell<std::collections::HashMap<String, Option<Icono>>>,
+    filtro_cache: std::cell::RefCell<Option<(String, usize, Vec<(bool, usize)>)>>,
 }
 
 fn nombre_desde_id(id: &str) -> String {
@@ -145,17 +147,14 @@ impl ElegirApp {
         let recomendadas = construir_recomendadas(&peticion.opciones, peticion.ultima.as_deref());
         let catalogo = apps::catalogo_con_id()
             .into_iter()
-            .map(|(desktop_id, app)| {
-                let icono = icono::cargar(&app.icono);
-                Entrada {
-                    desktop_id,
-                    nombre: app.nombre,
-                    detalle: app.detalle,
-                    icono_nombre: app.icono,
-                    icono,
-                    normalizado: app.normalizado,
-                    recomendada: false,
-                }
+            .map(|(desktop_id, app)| Entrada {
+                desktop_id,
+                nombre: app.nombre,
+                detalle: app.detalle,
+                icono_nombre: app.icono,
+                icono: None,
+                normalizado: app.normalizado,
+                recomendada: false,
             })
             .collect();
         Self::con_entradas(
@@ -198,9 +197,11 @@ impl ElegirApp {
             primera: 0,
             scroll_px: 0.0,
             alto: 0.0,
-            sombra: sombra_dialogo(ANCHO, 200.0),
+            sombra: sombra_vacia(),
             señalado: None,
             ultimo_clic: None,
+            iconos_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            filtro_cache: std::cell::RefCell::new(None),
         };
         d.alto = d.y_botones() + BOTON + ABAJO;
         d.sombra = sombra_dialogo(ANCHO, d.alto);
@@ -246,7 +247,8 @@ impl ElegirApp {
     }
 
     pub fn recargar_iconos(&mut self) {
-        for e in self.recomendadas.iter_mut().chain(self.catalogo.iter_mut()) {
+        self.iconos_cache.borrow_mut().clear();
+        for e in self.recomendadas.iter_mut() {
             if !e.icono_nombre.is_empty() {
                 e.icono = icono::cargar(&e.icono_nombre);
             }
@@ -255,37 +257,83 @@ impl ElegirApp {
 
     pub fn actualizar_opciones(&mut self, opciones: Vec<String>) -> bool {
         self.recomendadas = construir_recomendadas(&opciones, None);
+        self.filtro_cache.borrow_mut().take();
         self.ajustar_seleccion_y_scroll();
         true
     }
 
+    fn icono_de(&self, e: &Entrada) -> Option<Icono> {
+        if let Some(ref ic) = e.icono {
+            return Some(ic.clone());
+        }
+        if e.icono_nombre.is_empty() {
+            return None;
+        }
+        if let Some(ic) = self.iconos_cache.borrow().get(&e.desktop_id) {
+            return ic.clone();
+        }
+        let cargado = icono::cargar(&e.icono_nombre);
+        self.iconos_cache
+            .borrow_mut()
+            .insert(e.desktop_id.clone(), cargado.clone());
+        cargado
+    }
+
     fn filtradas(&self) -> Vec<&Entrada> {
         let q = self.consulta.trim();
+        let rec_len = self.recomendadas.len();
+        if let Some((ref cq, cr, ref indices)) = *self.filtro_cache.borrow()
+            && cq == q
+            && cr == rec_len
+        {
+            return indices
+                .iter()
+                .filter_map(|&(es_rec, idx)| {
+                    if es_rec {
+                        self.recomendadas.get(idx)
+                    } else {
+                        self.catalogo.get(idx)
+                    }
+                })
+                .collect();
+        }
+        let mut indices: Vec<(bool, usize)> = Vec::new();
         if q.is_empty() {
-            return if !self.recomendadas.is_empty() {
-                self.recomendadas.iter().collect()
+            if !self.recomendadas.is_empty() {
+                indices.extend((0..self.recomendadas.len()).map(|i| (true, i)));
             } else {
-                self.catalogo.iter().collect()
+                indices.extend((0..self.catalogo.len()).map(|i| (false, i)));
+            }
+        } else {
+            let norm = apps::normalizar(q);
+            let lower = q.to_lowercase();
+            let casa = |e: &Entrada| {
+                e.normalizado.contains(&norm) || e.desktop_id.to_lowercase().contains(&lower)
             };
-        }
-        let norm = apps::normalizar(q);
-        let lower = q.to_lowercase();
-        let casa = |e: &&Entrada| {
-            e.normalizado.contains(&norm) || e.desktop_id.to_lowercase().contains(&lower)
-        };
-        let mut vistas = HashSet::new();
-        let mut salida = Vec::new();
-        for e in self.recomendadas.iter().filter(casa) {
-            if vistas.insert(e.desktop_id.as_str()) {
-                salida.push(e);
+            let mut vistas = HashSet::new();
+            for (i, e) in self.recomendadas.iter().enumerate() {
+                if casa(e) && vistas.insert(e.desktop_id.as_str()) {
+                    indices.push((true, i));
+                }
+            }
+            for (i, e) in self.catalogo.iter().enumerate() {
+                if casa(e) && vistas.insert(e.desktop_id.as_str()) {
+                    indices.push((false, i));
+                }
             }
         }
-        for e in self.catalogo.iter().filter(casa) {
-            if vistas.insert(e.desktop_id.as_str()) {
-                salida.push(e);
-            }
-        }
-        salida
+        let res = indices
+            .iter()
+            .filter_map(|&(es_rec, idx)| {
+                if es_rec {
+                    self.recomendadas.get(idx)
+                } else {
+                    self.catalogo.get(idx)
+                }
+            })
+            .collect();
+        *self.filtro_cache.borrow_mut() = Some((q.to_string(), rec_len, indices));
+        res
     }
 
     fn elegida_valida(&self) -> Option<&Entrada> {
@@ -666,8 +714,8 @@ impl ElegirApp {
         for (vis, e) in lista.iter().skip(self.primera).take(VISIBLES).enumerate() {
             let seleccionada = elegida_id == Some(e.desktop_id.as_str());
             let señalada = self.señalado == Some(Pieza::Fila(vis));
-            let icono_el: PanelElement<'_> = match &e.icono {
-                Some(ic) => icono::ver(ic, 30.0, 30.0),
+            let icono_el: PanelElement<'_> = match self.icono_de(e) {
+                Some(ic) => icono::ver_propio(ic, 30.0, 30.0),
                 None => {
                     let inicial = e
                         .nombre

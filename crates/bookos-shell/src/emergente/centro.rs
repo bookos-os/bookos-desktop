@@ -425,6 +425,8 @@ pub struct Centro {
     /// Bus de la fuente seleccionada por el usuario, para que el sondeo de 1 s
     /// no le devuelva a otra mientras siga viva.
     fuente_bus: Option<String>,
+    /// Bus seleccionado compartido con el hilo de sondeo para pedir sus extras.
+    bus_objetivo: Arc<Mutex<Option<String>>>,
     /// Acumulador vertical del touchpad y enfriamiento entre cambios de fuente.
     scroll_fuente: f32,
     ultimo_cambio_fuente: Option<Instant>,
@@ -479,6 +481,7 @@ pub struct Centro {
     reloj_avance: Option<(String, String, f64, Instant)>,
     /// Posición continua (en segundos) mientras el usuario arrastra la barra.
     posicion_arrastre: Option<f64>,
+    posicion_inicial_arrastre: Option<u64>,
     /// Aleatorio y repetición del reproductor; se leen al abrir lo que suena
     /// en grande. `None` si no los publica: entonces no se enseñan.
     aleatorio: Option<bool>,
@@ -621,10 +624,25 @@ impl Centro {
                     None => (None, None),
                 }
             };
+            let bus_seleccionado = sonando_nuevo.as_ref().map(|s| s.bus.as_str());
+            let mut extras_elegida = None;
+            // Los extras solo cuando cambia la pista o el reproductor: el
+            // favorito marcado aquí no puede volver atrás por una lectura que
+            // el hilo hizo antes del clic.
+            if l.extras_bus.as_deref() == bus_seleccionado
+                && let Some(e) = l.extras
+                && (e.pista != self.extras.pista || e.escritorio != self.extras.escritorio)
+            {
+                extras_elegida = Some(e);
+            }
             changed |= fuentes_cambiaron
                 || self.sonando != sonando_nuevo
                 || self.caratula != nueva_caratula;
             self.fuente_bus = sonando_nuevo.as_ref().map(|s| s.bus.clone());
+            *self
+                .bus_objetivo
+                .lock()
+                .expect("nadie suelta el cerrojo a medias") = self.fuente_bus.clone();
             self.sonando = sonando_nuevo;
             self.caratula = nueva_caratula;
             self.tinte = nuevo_tinte;
@@ -637,13 +655,7 @@ impl Centro {
                     self.cambio.ir_a(1.0);
                 }
             }
-            // Los extras solo cuando cambia la pista o el reproductor: el
-            // favorito marcado aquí no puede volver atrás por una lectura que
-            // el hilo hizo antes del clic.
-            if eligio_primera
-                && let Some(e) = l.extras
-                && (e.pista != self.extras.pista || e.escritorio != self.extras.escritorio)
-            {
+            if let Some(e) = extras_elegida {
                 if e.escritorio != self.extras.escritorio {
                     self.app_icono = e.escritorio.as_deref().and_then(icono_de_escritorio);
                 }
@@ -693,6 +705,7 @@ impl Centro {
             sonando: None,
             fuentes: Vec::new(),
             fuente_bus: None,
+            bus_objetivo: Arc::default(),
             scroll_fuente: 0.0,
             ultimo_cambio_fuente: None,
             cambio_fuente: tema::Transicion::nueva(1.0, tema::M_SUAVE),
@@ -713,9 +726,12 @@ impl Centro {
             calidad_abierta: false,
             calidad: tema::Transicion::nueva(0.0, tema::M_SUAVE),
             onda: Instant::now(),
-            ultimo_pintado: Instant::now() - FRAME_BARRA,
+            ultimo_pintado: Instant::now()
+                .checked_sub(FRAME_BARRA)
+                .unwrap_or_else(Instant::now),
             reloj_avance: None,
             posicion_arrastre: None,
+            posicion_inicial_arrastre: None,
             aleatorio: None,
             repetir: None,
             lectura: Arc::default(),
@@ -734,6 +750,9 @@ impl Centro {
         let primera = Lectura::nueva(Sonando::leer_todos(), None);
         c.fuentes = primera.fuentes;
         c.fuente_bus = primera.sonando.as_ref().map(|s| s.bus.clone());
+        *c.bus_objetivo
+            .lock()
+            .expect("nadie suelta el cerrojo a medias") = c.fuente_bus.clone();
         c.sonando = primera.sonando;
         c.caratula = primera.caratula;
         c.tinte = primera.tinte;
@@ -743,7 +762,7 @@ impl Centro {
             .as_ref()
             .and_then(|s| s.caratula.clone())
             .zip(c.caratula.clone().zip(c.tinte));
-        vigilar_medios(&c.lectura, previa);
+        vigilar_medios(&c.lectura, &c.bus_objetivo, previa);
         c
     }
 
@@ -753,9 +772,22 @@ impl Centro {
             return (ANCHO, d.alto());
         }
         if self.musica_grande {
-            return (ANCHO, self.alto_grande());
+            let alto = if self.calidad.animando() {
+                self.alto_grande_max()
+            } else {
+                self.alto_grande()
+            };
+            return (ANCHO, alto);
         }
         (ANCHO, self.alto_estacion())
+    }
+
+    pub fn alto_visible(&self) -> Option<f32> {
+        if self.detalle.is_none() && self.musica_grande {
+            Some(self.alto_grande())
+        } else {
+            None
+        }
     }
 
     /// El alto de la estación. Lo que suena en grande ocupa este mismo alto:
@@ -840,6 +872,10 @@ impl Centro {
     // añadido en la 0.2.0
     // modified 0.2.2 -- la maqueta del lienzo: vídeo, selector, ♥ y bloque de calidad
     fn grande(&self) -> Grande {
+        self.grande_con(self.calidad.valor())
+    }
+
+    fn grande_con(&self, calidad: f32) -> Grande {
         let ancho = ANCHO - MARGEN * 2.0;
         let video = self.caratula_ancha.is_some();
         let (caratula_w, caratula_h) = match (video, self.ver_video()) {
@@ -847,7 +883,7 @@ impl Centro {
             (true, false) => (GRANDE_VIDEO_ALTO, GRANDE_VIDEO_ALTO),
             _ => {
                 let lado = GRANDE_CARATULA
-                    + (GRANDE_CARATULA_PEQUEÑA - GRANDE_CARATULA) * self.calidad.valor();
+                    + (GRANDE_CARATULA_PEQUEÑA - GRANDE_CARATULA) * calidad;
                 (lado, lado)
             }
         };
@@ -862,7 +898,7 @@ impl Centro {
         let tiempos = avance + GRANDE_AVANCE;
         // El hueco del bloque (con su separación de 10) crece con el muelle; el
         // bloque se descubre dentro, recortado, en vez de aparecer de golpe.
-        let detalle_alto = (10.0 + DETALLE_ALTO) * self.calidad.valor().clamp(0.0, 1.0);
+        let detalle_alto = (10.0 + DETALLE_ALTO) * calidad.clamp(0.0, 1.0);
         let detalle = (detalle_alto > 0.0).then_some(tiempos + TIEMPOS);
         let mandos = tiempos + TIEMPOS + detalle_alto + 10.0;
         Grande {
@@ -878,6 +914,12 @@ impl Centro {
             mandos,
             alto: mandos + GRANDE_REPRODUCIR + MARGEN,
         }
+    }
+
+    fn alto_grande_max(&self) -> f32 {
+        self.grande_con(0.0)
+            .alto
+            .max(self.grande_con(1.0).alto)
     }
 
     /// Si se enseña el vídeo y no su portada. El muelle del selector decide:
@@ -1161,7 +1203,20 @@ impl Centro {
 
     // 0.1.0
     pub fn animando(&self) -> bool {
-        self.animacion_interactiva() || self.puntos_corriendo() || self.barra_corriendo()
+        self.animacion_interactiva() || self.necesita_repintar()
+    }
+
+    pub fn proxima_alarma(&self) -> Option<Duration> {
+        let mut sig: Option<Duration> = None;
+        if self.puntos_corriendo() {
+            let d = FRAME_PUNTOS.saturating_sub(self.ultimo_pintado.elapsed());
+            sig = Some(sig.map_or(d, |a: Duration| a.min(d)));
+        }
+        if self.barra_corriendo() {
+            let d = FRAME_BARRA.saturating_sub(self.ultimo_pintado.elapsed());
+            sig = Some(sig.map_or(d, |a: Duration| a.min(d)));
+        }
+        sig
     }
 
     fn animacion_interactiva(&self) -> bool {
@@ -1236,19 +1291,15 @@ impl Centro {
             }
             Agarre::Posicion => {
                 let destino_seg = self.posicion_arrastre.take();
+                let inicio = self.posicion_inicial_arrastre.take();
                 if let Some(s) = &self.sonando
                     && let Some(destino) = s.posicion
                 {
                     let seg = destino_seg.unwrap_or(destino as f64);
                     self.reloj_avance =
                         Some((s.bus.clone(), s.titulo.clone(), seg, Instant::now()));
-                    // Al soltar y no en cada paso: el reproductor del móvil
-                    // tarda en contestar y saltaría a saltos.
-                    let leida = Sonando::leer()
-                        .filter(|l| l.bus == s.bus)
-                        .and_then(|l| l.posicion)
-                        .unwrap_or(destino);
-                    medios::saltar_en(&s.bus, destino as i64 - leida as i64);
+                    let desde = inicio.unwrap_or(destino);
+                    medios::saltar_en(&s.bus, destino as i64 - desde as i64);
                 }
             }
             _ => {}
@@ -1352,6 +1403,10 @@ impl Centro {
         };
         self.tinte_anterior = self.tinte;
         self.fuente_bus = Some(nueva.bus.clone());
+        *self
+            .bus_objetivo
+            .lock()
+            .expect("nadie suelta el cerrojo a medias") = self.fuente_bus.clone();
         let (nueva_caratula, nuevo_tinte) = match nueva.caratula.as_deref().and_then(caratula) {
             Some((h, c)) => (Some(h), Some(c)),
             None => (None, None),
@@ -1515,6 +1570,7 @@ impl Centro {
             let calidad = self.grande_en(x, y) == Some(Zona::Calidad);
             if !calidad && holgada(self.rect_avance()).contains(p) {
                 self.agarre = Agarre::Posicion;
+                self.posicion_inicial_arrastre = self.sonando.as_ref().and_then(|s| s.posicion);
                 self.grosor.ir_a(1.0);
                 self.mover_posicion(x);
                 return None;
@@ -1760,9 +1816,22 @@ impl Centro {
                 self.poner_menu(false);
                 Tecla::Consumida
             }
-            crate::TeclaPulsada::Escape if self.detalle.is_some() || self.musica_grande => {
-                self.volver();
-                Tecla::Consumida
+            crate::TeclaPulsada::Escape => {
+                if let Some(d) = self.detalle.as_mut() {
+                    if !matches!(
+                        d.tecla(crate::TeclaPulsada::Escape),
+                        Tecla::Cerrar | Tecla::Ignorada
+                    ) {
+                        return Tecla::Consumida;
+                    }
+                    self.volver();
+                    return Tecla::Consumida;
+                }
+                if self.musica_grande {
+                    self.volver();
+                    return Tecla::Consumida;
+                }
+                Tecla::Cerrar
             }
             crate::TeclaPulsada::Arriba
                 if self.musica_grande && !self.menu_salida && self.fuentes.len() > 1 =>
@@ -1776,7 +1845,6 @@ impl Centro {
                 self.cambiar_fuente(1);
                 Tecla::Consumida
             }
-            crate::TeclaPulsada::Escape => Tecla::Cerrar,
             tecla => match self.detalle.as_mut() {
                 Some(d) => d.tecla(tecla),
                 None => Tecla::Ignorada,
@@ -1802,7 +1870,8 @@ impl Centro {
     /// repinta la tarjeta entera en CPU.
     // añadido en la 0.2.0
     fn puntos_corriendo(&self) -> bool {
-        self.musica_grande
+        !tema::efectos_reducidos()
+            && self.musica_grande
             && self.calidad_abierta
             && self.sonando.as_ref().is_some_and(|s| s.reproduciendo)
     }
@@ -3311,6 +3380,7 @@ struct Lectura {
     tinte: Option<Color>,
     /// Solo la pone el hilo, y solo al cambiar de pista.
     extras: Option<Extras>,
+    extras_bus: Option<String>,
 }
 
 type Previa = Option<(String, (iced_widget::image::Handle, Color))>;
@@ -3337,6 +3407,7 @@ impl Lectura {
             caratula,
             tinte,
             extras: None,
+            extras_bus: None,
         }
     }
 }
@@ -3352,8 +3423,13 @@ impl Lectura {
 ///
 /// `previa` es la carátula ya descodificada con su ruta, para reutilizarla.
 // 0.1.0
-fn vigilar_medios(lectura: &Arc<Mutex<Option<Lectura>>>, mut previa: Previa) {
+fn vigilar_medios(
+    lectura: &Arc<Mutex<Option<Lectura>>>,
+    bus_objetivo: &Arc<Mutex<Option<String>>>,
+    mut previa: Previa,
+) {
     let destino = Arc::downgrade(lectura);
+    let objetivo_ref = Arc::downgrade(bus_objetivo);
     let mut clave_extras: Option<(String, String)> = None;
     let resultado = std::thread::Builder::new()
         .name("bookos-centro-medios".into())
@@ -3371,16 +3447,20 @@ fn vigilar_medios(lectura: &Arc<Mutex<Option<Lectura>>>, mut previa: Previa) {
                     }
                 };
                 let mut l = Lectura::nueva(fuentes, previa.take());
+                let objetivo = objetivo_ref
+                    .upgrade()
+                    .and_then(|arc| arc.lock().ok().and_then(|g| g.clone()));
+                let s_extras = objetivo
+                    .as_deref()
+                    .and_then(|bus| l.fuentes.iter().find(|s| s.bus == bus))
+                    .or(l.sonando.as_ref());
                 // El `.desktop`, la pista y el favorito: tres `busctl` más, así
                 // que solo cuando cambian el reproductor o la canción.
-                let clave = l
-                    .sonando
-                    .as_ref()
-                    .map(|s| (s.bus.clone(), s.titulo.clone()));
+                let clave = s_extras.map(|s| (s.bus.clone(), s.titulo.clone()));
                 if clave != clave_extras {
+                    l.extras_bus = s_extras.map(|s| s.bus.clone());
                     l.extras = Some(
-                        l.sonando
-                            .as_ref()
+                        s_extras
                             .map(|s| Extras::leer(&s.bus))
                             .unwrap_or_default(),
                     );
@@ -4107,5 +4187,19 @@ mod tests {
         );
         c.ultimo_pintado = Instant::now() - FRAME_BARRA - Duration::from_millis(5);
         assert!(c.necesita_repintar());
+    }
+
+    #[test]
+    fn animando_devuelve_false_entre_fotogramas_de_puntos_tras_pintar() {
+        let mut c = grande_con_flac();
+        c.calidad_abierta = true;
+        c.calidad.fijar(1.0);
+        assert!(c.puntos_corriendo());
+        c.marcar_pintada();
+        assert!(
+            !c.animando(),
+            "no debe girar a 120 Hz entre ticks de puntos"
+        );
+        assert!(c.proxima_alarma().is_some());
     }
 }

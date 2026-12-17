@@ -1,0 +1,19 @@
+[Unit]
+Description=Bloqueo hardware de cámara por Fn+F11 de BookOS
+After=systemd-udevd.service dbus-broker.service dbus.service
+Before=graphical.target display-manager.service
+Wants=systemd-udevd.service
+
+[Service]
+Type=dbus
+BusName=org.bookos.Camara
+RuntimeDirectory=bookos-camara
+RuntimeDirectoryMode=0755
+StateDirectory=bookos-camara
+StateDirectoryMode=0700
+ExecStart=/usr/local/libexec/bookos-camara.py
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

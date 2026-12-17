@@ -241,7 +241,10 @@ impl Escritorios {
             return Some(Accion::CrearEscritorio);
         }
         for i in 0..self.nombres.len() {
-            if self.nombres.len() > 1 && Self::contiene(self.cerrar_rect(i), x, y) {
+            if self.nombres.len() > 1
+                && !self.editando.as_ref().is_some_and(|(j, _)| *j == i)
+                && Self::contiene(self.cerrar_rect(i), x, y)
+            {
                 return Some(Accion::EliminarEscritorio(i));
             }
             if Self::contiene(self.nombre_rect(i), x, y) {

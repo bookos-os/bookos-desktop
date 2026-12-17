@@ -547,6 +547,13 @@ impl Red {
         if let Some(c) = &mut self.clave {
             match tecla {
                 T::Caracter(ch) if !ch.is_control() => c.texto.push(ch),
+                T::Pegar(s) => {
+                    for ch in s.chars() {
+                        if !ch.is_control() {
+                            c.texto.push(ch);
+                        }
+                    }
+                }
                 T::Retroceso => {
                     c.texto.pop();
                 }
@@ -565,6 +572,7 @@ impl Red {
         }
         match tecla {
             T::Escape => Tecla::Cerrar,
+            T::Arriba | T::Abajo | T::Intro if !self.encendida => Tecla::Consumida,
             T::Arriba | T::Abajo => {
                 self.mover(if tecla == T::Arriba { -1 } else { 1 });
                 Tecla::Consumida

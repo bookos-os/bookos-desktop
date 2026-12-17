@@ -116,7 +116,7 @@ impl Respuesta {
         } else {
             // Sin parpadeo, por lo mismo que el buscador: dos repintados por
             // segundo de una tarjeta quieta es un despertar que no se paga.
-            text(super::recortar_texto(
+            text(super::recortar_cola(
                 &format!("{}▏", self.texto),
                 ancho_texto,
                 16.0,

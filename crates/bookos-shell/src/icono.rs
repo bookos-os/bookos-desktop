@@ -148,13 +148,17 @@ pub fn desde_svg(svg: &str) -> Icono {
 /// necesita un pictograma que ya trae sus colores dentro.
 // 0.1.0
 pub fn ver(icono: &Icono, ancho: f32, alto: f32) -> crate::view::PanelElement<'_> {
+    ver_propio(icono.clone(), ancho, alto)
+}
+
+pub fn ver_propio<'a>(icono: Icono, ancho: f32, alto: f32) -> crate::view::PanelElement<'a> {
     use iced_core::Length;
     match icono {
-        Icono::Svg(handle) => svg(handle.clone())
+        Icono::Svg(handle) => svg(handle)
             .width(Length::Fixed(ancho))
             .height(Length::Fixed(alto))
             .into(),
-        Icono::Raster(handle) => iced_image(handle.clone())
+        Icono::Raster(handle) => iced_image(handle)
             .width(Length::Fixed(ancho))
             .height(Length::Fixed(alto))
             .into(),
@@ -662,6 +666,16 @@ const SOLIDOS: &[(&str, &str, &[u8])] = &[
         "mantener",
         "solido/mantener",
         include_bytes!("../assets/iconos/solido/mantener.svg"),
+    ),
+    (
+        "micro",
+        "solido/micro",
+        include_bytes!("../assets/iconos/solido/micro.svg"),
+    ),
+    (
+        "micro-silencio",
+        "solido/micro-silencio",
+        include_bytes!("../assets/iconos/solido/micro-silencio.svg"),
     ),
     (
         "musica",
@@ -1254,7 +1268,7 @@ fn resolver_elegido(
 /// dock. Se lee por `gsettings` porque es donde Ajustes lo escribe; el nombre
 /// se descarta si no es un directorio simple, ya que acaba en una ruta.
 // 0.1.0
-pub fn tema_elegido() -> Option<String> {
+fn leer_tema_gsettings() -> Option<String> {
     let salida = std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "icon-theme"])
         .stderr(std::process::Stdio::null())
@@ -1263,6 +1277,18 @@ pub fn tema_elegido() -> Option<String> {
     let texto = String::from_utf8(salida.stdout).ok()?;
     let nombre = texto.trim().trim_matches('\'');
     (!nombre.is_empty() && !nombre.contains(['/', '.'])).then(|| nombre.to_string())
+}
+
+static TEMA_GSETTINGS: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+pub fn tema_elegido() -> Option<String> {
+    let mut cache = TEMA_GSETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref guardado) = *cache {
+        return guardado.clone();
+    }
+    let leido = leer_tema_gsettings();
+    *cache = Some(leido.clone());
+    leido
 }
 
 /// Las categorías de freedesktop que usa el escritorio. `status` y
@@ -1443,6 +1469,18 @@ fn limpiar_cache_interna() {
 pub fn recargar_tema() {
     *MODO_ICONOS.lock().unwrap_or_else(|e| e.into_inner()) = ModoIconos::SegunGSettings;
     limpiar_cache_interna();
+    let _ = std::thread::Builder::new()
+        .name("bookos-icon-theme".into())
+        .spawn(|| {
+            let nuevo = leer_tema_gsettings();
+            let mut cache = TEMA_GSETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+            let cambio = cache.as_ref() != Some(&nuevo);
+            *cache = Some(nuevo);
+            drop(cache);
+            if cambio {
+                limpiar_cache_interna();
+            }
+        });
 }
 
 /// Descarta la caché de directorios e iconos cuando cambia claro/oscuro sin

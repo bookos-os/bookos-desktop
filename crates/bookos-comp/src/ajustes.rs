@@ -1371,6 +1371,7 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
                 shell.publicar_actividad(estado);
                 state.needs_redraw = true;
             }
+            crate::backend::schedule_panel_tick(state);
         }
         Aviso::CerrarActividad(app_id, remitente) => {
             // Solo cierra quien la publicó. Con cuatro BookOS Player abiertos

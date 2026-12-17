@@ -287,8 +287,9 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             // silenciado esa aplicación, el aviso queda en la campana sin
             // molestar; las críticas —batería a punto de agotarse— salen igual.
             let bloqueada_por_foco = modo_foco.is_some() && !permitida_en_foco(&notificacion.app);
-            if (completa || bloqueada_por_foco || shell.app_silenciada(&notificacion.app))
-                && !notificacion.critica
+            if shell.esta_bloqueado()
+                || ((completa || bloqueada_por_foco || shell.app_silenciada(&notificacion.app))
+                    && !notificacion.critica)
             {
                 shell.archivar_notificacion(notificacion)
             } else {
@@ -321,6 +322,19 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
 /// pila, cada uno se va a su hora, y el despertar del primero no sirve para el
 /// segundo.
 // 0.1.0
+pub(crate) fn mostrar_osd(
+    state: &mut crate::state::BookosComp,
+    icono: &str,
+    nivel: Option<u8>,
+    texto: Option<String>,
+) {
+    if let Some(shell) = state.shell.as_mut() {
+        shell.mostrar_osd(icono, nivel, texto);
+        despertar_para_la_salida(state);
+    }
+    state.needs_redraw = true;
+}
+
 pub(crate) fn despertar_para_la_salida(state: &mut crate::state::BookosComp) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     for token in state.toast_timers.drain(..) {

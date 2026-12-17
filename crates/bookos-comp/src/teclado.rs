@@ -399,6 +399,17 @@ enum Fase {
 /// Pulsa y suelta lo que haga falta para que salga `salida`.
 // 0.1.1
 fn escribir(state: &mut BookosComp, salida: Salida, fase: Fase) {
+    if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
+        if matches!(fase, Fase::Entera | Fase::Baja) {
+            let accion = match salida {
+                Salida::Intro => crate::keybinds::Accion::BloqueoComprobar,
+                Salida::Retroceso => crate::keybinds::Accion::BloqueoBorrar,
+                Salida::Caracter(c) => crate::keybinds::Accion::BloqueoEscribir(c),
+            };
+            crate::keybinds::ejecutar(state, accion);
+        }
+        return;
+    }
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };

@@ -385,10 +385,19 @@ impl Dock {
     /// La lista tal y como se escribe en `panel.conf`, para poder guardarla.
     // 0.1.0
     pub fn como_configuracion(&self) -> Vec<String> {
+        let escapar = |s: &str| s.replace('\\', "\\\\").replace(':', "\\:");
         self.items
             .iter()
             .filter(|i| i.anclada)
-            .map(|i| format!("{}:{}:{}:{}", i.exec, i.label, i.icono_nombre(), i.app_id()))
+            .map(|i| {
+                format!(
+                    "{}:{}:{}:{}",
+                    escapar(&i.exec),
+                    escapar(&i.label),
+                    escapar(i.icono_nombre()),
+                    escapar(i.app_id())
+                )
+            })
             .collect()
     }
 
@@ -607,6 +616,14 @@ impl Dock {
     // añadido en la 0.2.0 -- los iconos se pintan apoyados; la GPU aplica el salto después.
     pub fn view_icono(&self, indice: usize) -> PanelElement<'_> {
         let item = &self.items[indice];
+        self.vista_item(item)
+    }
+
+    pub fn view_icono_opt(&self, indice: usize) -> Option<PanelElement<'_>> {
+        self.items.get(indice).map(|item| self.vista_item(item))
+    }
+
+    fn vista_item<'a>(&'a self, item: &'a DockItem) -> PanelElement<'a> {
         if self.arrastrado.as_deref() == Some(item.app_id()) {
             Space::new()
                 .width(Length::Fixed(self.tamano))

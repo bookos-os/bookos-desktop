@@ -524,16 +524,25 @@ impl MenuDock {
     }
 
     fn ancho_rapido(&self, n: usize) -> f32 {
+        if n == 0 {
+            return 0.0;
+        }
         (self.ancho - MARGEN * 2.0 - HUECO_RAPIDO * (n as f32 - 1.0)) / n as f32
     }
 
     /// Los centros de las muestras: repartidas a lo ancho del texto de las
     /// filas, con la primera y la última alineadas con el icono y el chevron.
     fn centros_colores(&self, n: usize) -> Vec<f32> {
+        if n == 0 {
+            return Vec::new();
+        }
         let (desde, hasta) = (
             MARGEN + RELLENO + ICONO / 2.0,
             self.ancho - MARGEN - RELLENO - ICONO / 2.0,
         );
+        if n == 1 {
+            return vec![(desde + hasta) / 2.0];
+        }
         let paso = (hasta - desde) / (n as f32 - 1.0);
         (0..n).map(|k| desde + paso * k as f32).collect()
     }
@@ -558,6 +567,20 @@ impl MenuDock {
 
     fn tiene_sub(&self, o: Objetivo) -> bool {
         matches!(&self.entradas[o.entrada], Entrada::Fila(f) if !f.sub.is_empty())
+            && !self.filas_sub(o.entrada).is_empty()
+    }
+
+    pub fn contiene(&self, x: f32, y: f32) -> bool {
+        let (lx, ly) = self.local(x, y);
+        if (0.0..=self.ancho).contains(&lx) && (0.0..=self.alto_principal()).contains(&ly) {
+            return true;
+        }
+        if let Some(i) = self.abierto {
+            let (arriba, alto) = self.caja_sub(i);
+            return (self.ancho..=self.ancho + HUECO_SUBMENU + self.ancho_sub).contains(&lx)
+                && (arriba..=arriba + alto).contains(&ly);
+        }
+        false
     }
 
     // 0.1.0
@@ -600,7 +623,7 @@ impl MenuDock {
         let (x, y) = self.local(x, y);
         if let Some(j) = self.fila_sub_en(x, y) {
             let i = self.abierto?;
-            return self.filas_sub(i)[j].1.accion.clone();
+            return self.filas_sub(i).get(j).and_then(|(_, f)| f.accion.clone());
         }
         let o = self.objetivos[self.objetivo_en(x, y)?];
         if self.tiene_sub(o) {
@@ -621,7 +644,14 @@ impl MenuDock {
         if self.foco_sub
             && let Some(i) = self.abierto
         {
-            let n = self.filas_sub(i).len();
+            let filas = self.filas_sub(i);
+            let n = filas.len();
+            if n == 0 {
+                self.foco_sub = false;
+                self.abierto = None;
+                self.señalada_sub.señalar(None);
+                return Tecla::Consumida;
+            }
             let actual = self.señalada_sub.actual();
             match tecla {
                 T::Arriba => {
@@ -635,7 +665,10 @@ impl MenuDock {
                     return Tecla::Consumida;
                 }
                 T::Intro => {
-                    return match actual.and_then(|j| self.filas_sub(i)[j].1.accion.clone()) {
+                    return match actual
+                        .and_then(|j| filas.get(j))
+                        .and_then(|(_, f)| f.accion.clone())
+                    {
                         Some(accion) => Tecla::Hacer(accion),
                         None => Tecla::Consumida,
                     };
@@ -1315,5 +1348,32 @@ mod tests {
         assert!(m.puntero(Some((x, m.origen.1 + m.y_de(1) + FILA / 2.0))));
         assert_eq!(m.abierto, Some(1));
         assert!(!m.foco_sub);
+        assert_eq!(m.ancho_rapido(0), 0.0);
+
+        // Con el submenú cerrado, la zona reservada a la derecha no pertenece al menú.
+        let mut sin_sub = MenuDock::dock(
+            vec![
+                Entrada::Fila(Fila::new("Abrir", "ventana", Accion::Lanzar("uno".into()))),
+                Entrada::Fila(Fila::submenu(
+                    "Opciones",
+                    "preferencias",
+                    vec![Entrada::Fila(Fila::new(
+                        "Sub",
+                        "preferencias",
+                        Accion::Lanzar("sub".into()),
+                    ))],
+                )),
+            ],
+            100.0,
+        );
+        assert!(!sin_sub.contiene(
+            sin_sub.origen.0 + sin_sub.ancho + HUECO_SUBMENU + 10.0,
+            sin_sub.origen.1 + sin_sub.y_de(1) + FILA / 2.0,
+        ));
+        sin_sub.abierto = Some(1);
+        assert!(sin_sub.contiene(
+            sin_sub.origen.0 + sin_sub.ancho + HUECO_SUBMENU + 10.0,
+            sin_sub.origen.1 + sin_sub.y_de(1) + FILA / 2.0,
+        ));
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use iced_widget::{container, text};
 
-use crate::state::{Fecha, local_hm};
+use crate::state::local_tm;
 use crate::tema;
 use crate::view::{PanelElement, TEXT};
 use crate::widget::Widget;
@@ -58,13 +58,13 @@ fn fuente() -> iced_core::Font {
 // 0.1.0
 fn ahora() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let f = Fecha::hoy();
     let segundos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let (h, m) = local_hm(segundos);
-    format!("{}/{}/{:02} {h}:{m:02}", f.dia, f.mes, f.anio % 100)
+    let (h, m, anio, mes, dia) = local_tm(segundos);
+    let anio_corto = (1900 + anio).rem_euclid(100);
+    format!("{dia}/{}/{anio_corto:02} {h}:{m:02}", mes + 1)
 }
 
 impl Widget for Reloj {
@@ -100,11 +100,10 @@ impl Widget for Reloj {
     // 0.1.0
     fn proxima_alarma(&self) -> Option<Duration> {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
+        let d = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        Some(Duration::from_secs(60 - (secs % 60)))
+            .unwrap_or_default();
+        Some(Duration::from_secs(60) - Duration::new(d.as_secs() % 60, d.subsec_nanos()))
     }
 
     /// Lo que ocupa su texto: "15/8/26 19:23" son trece caracteres.

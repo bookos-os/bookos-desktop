@@ -683,6 +683,7 @@ pub fn run(
                         // Otro TTY toma el control: se suelta el KMS y se deja
                         // de dibujar hasta volver.
                         tracing::info!("sesión en pausa (cambio de TTY)");
+                        crate::salvapantallas::pausar_animacion(state);
                         libinput.suspend();
                         u.manager.pause();
                         u.activa = false;
@@ -715,6 +716,7 @@ pub fn run(
                         }
                         state.dpms_encendido = true;
                         state.needs_redraw = true;
+                        crate::salvapantallas::reanudar_animacion(state);
                         // Se repone antes de dibujar para que el primer
                         // fotograma tras volver del TTY nazca ya teñido.
                         crate::luz_nocturna::reponer(state);
@@ -1443,15 +1445,15 @@ fn aplicar_en_kms(
     // de protocolo y libwayland lo desconectaría. Deshabilitado, ya no se
     // anuncia pero el `bind` en vuelo sigue valiendo; a los cinco segundos
     // —«unos segundos», dice la documentación— se libera.
-    let mut viejas: Vec<_> = u
-        .salidas
-        .drain(..)
-        .map(|vieja| {
-            u.display_handle
-                .disable_global::<BookosComp>(vieja.global.clone());
-            vieja.global
-        })
-        .collect();
+    let mut viejas = Vec::with_capacity(u.salidas.len());
+    for vieja in u.salidas.drain(..) {
+        if let Some(mut ctx) = vieja.contextual {
+            ctx.limpiar(&mut u.renderer);
+        }
+        u.display_handle
+            .disable_global::<BookosComp>(vieja.global.clone());
+        viejas.push(vieja.global);
+    }
     if !viejas.is_empty() {
         let r = lazo.insert_source(
             Timer::from_duration(std::time::Duration::from_secs(5)),
@@ -1811,12 +1813,20 @@ fn dibujar_todas(state: &mut BookosComp, u: &mut Udev) {
         !salidas.is_empty(),
         salidas.iter().any(|s| s.en_vuelo || s.esperando_ritmo),
     ) {
+        let intervalo = salidas
+            .iter()
+            .filter_map(|s| s.output.current_mode())
+            .filter(|m| m.refresh > 0)
+            .map(|m| Duration::from_nanos(1_000_000_000_000u64 / m.refresh as u64))
+            .min()
+            .unwrap_or(Duration::from_millis(8))
+            .max(Duration::from_millis(8));
         for salida in salidas.iter_mut() {
             salida.pendiente = true;
             salida.esperando_ritmo = true;
         }
         let _ = state.loop_handle.insert_source(
-            Timer::from_duration(Duration::from_millis(4)),
+            Timer::from_duration(intervalo),
             |_, _, state| {
                 state.needs_redraw = true;
                 TimeoutAction::Drop
@@ -1937,7 +1947,9 @@ fn dibujar_salida(
             Ok(estados) => estados,
             Err(err) => {
                 tracing::warn!(pantalla = %nombre, "cristal contextual suspendido; se conserva el wallpaper: {err}");
-                salida.contextual = None;
+                if let Some(mut ctx) = salida.contextual.take() {
+                    ctx.limpiar(renderer);
+                }
                 None
             }
         }
@@ -2018,6 +2030,17 @@ fn dibujar_salida(
                     if acc.source.raw_os_error() == Some(libc::EBUSY) =>
                 {
                     salida.pendiente = true;
+                    if !salida.esperando_ritmo {
+                        salida.esperando_ritmo = true;
+                        let _ = state.loop_handle.insert_source(
+                            Timer::from_duration(Duration::from_millis(4)),
+                            |_, _, state| {
+                                state.needs_redraw = true;
+                                TimeoutAction::Drop
+                            },
+                        );
+                    }
+                    enviar_frames(state, &salida.output, periodo);
                     return;
                 }
                 Err(err) => {

@@ -90,6 +90,7 @@ fn busctl(metodo: &[&str]) -> Command {
     let mut orden = Command::new("busctl");
     orden
         .args([
+            "--timeout=1",
             "--user",
             "call",
             "org.bookos.Buds",

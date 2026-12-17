@@ -118,10 +118,28 @@ fn leer_avatar(
             "/var/lib/AccountsService/icons/{cuenta}"
         )));
     }
-    candidatas
-        .into_iter()
-        .find(|r| r.is_file())
-        .and_then(|r| crate::bloqueo::foto_circular_de(r.to_str()?, AVATAR_PX))
+    let ruta = candidatas.into_iter().find(|r| r.is_file())?;
+    let mtime = std::fs::metadata(&ruta).and_then(|m| m.modified()).ok();
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Clave = (PathBuf, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Clave, iced_widget::image::Handle>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let clave = (ruta.clone(), mtime);
+    if let Some(h) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&clave)
+    {
+        return Some(h.clone());
+    }
+    let handle = crate::bloqueo::foto_circular_de(ruta.to_str()?, AVATAR_PX)?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 16 {
+        map.clear();
+    }
+    map.insert(clave, handle.clone());
+    Some(handle)
 }
 
 fn ordenar_cuentas(cuentas: &mut [Cuenta]) {

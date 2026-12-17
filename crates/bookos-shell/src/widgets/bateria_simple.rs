@@ -31,8 +31,6 @@ pub struct BateriaSimple {
     icono: Option<Icono>,
     /// Con qué nombre se cargó, para no volver a buscarlo mientras no cambie.
     icono_nombre: &'static str,
-    /// Media suavizada de los minutos restantes, igual que en la otra.
-    minutos: Option<f32>,
     cruce: Cruce,
 }
 
@@ -43,7 +41,6 @@ impl BateriaSimple {
             dato: None,
             icono: None,
             icono_nombre: "",
-            minutos: None,
             cruce: Cruce::default(),
         };
         b.refrescar();
@@ -57,7 +54,7 @@ impl BateriaSimple {
     /// no vale: no existen esos dibujos y habría que inventarlos.
     // 0.1.0
     fn nombre_icono(bat: &Battery) -> &'static str {
-        if bat.charging {
+        if bat.charging || bat.plugged {
             "bateria-carga"
         } else if bat.percent <= 20 {
             "bateria-0"
@@ -71,33 +68,13 @@ impl BateriaSimple {
     /// El color: solo habla cuando hay algo que decir.
     // 0.1.0
     fn color(bat: &Battery) -> iced_core::Color {
-        if bat.charging {
+        if bat.charging || bat.plugged {
             OK()
         } else if bat.percent <= 15 {
             PELIGRO()
         } else {
             TEXT()
         }
-    }
-
-    /// Igual que en [`super::bateria`]: el cálculo crudo del tiempo restante se
-    /// mueve una barbaridad porque el kernel da la corriente instantánea.
-    // 0.1.0
-    fn suavizar(&mut self, fresco: &mut Battery) {
-        const PESO: f32 = 0.25;
-        if self.dato.map(|b| b.charging) != Some(fresco.charging) {
-            self.minutos = None;
-        }
-        let Some(crudo) = fresco.minutes else {
-            self.minutos = None;
-            return;
-        };
-        let suave = match self.minutos {
-            Some(previo) => previo + (crudo as f32 - previo) * PESO,
-            None => crudo as f32,
-        };
-        self.minutos = Some(suave);
-        fresco.minutes = Some((suave / 5.0).round() as u32 * 5);
     }
 
     /// Solo el tanto por ciento: sin la hora restante.
@@ -136,11 +113,7 @@ impl Widget for BateriaSimple {
     fn refrescar(&mut self) -> bool {
         // Sin tiempo restante: este widget solo enseña el porcentaje, y
         // estimarlo costaría 0,53 ms por refresco para tirarlo.
-        let mut fresco = Battery::read(false);
-        match fresco.as_mut() {
-            Some(b) => self.suavizar(b),
-            None => self.minutos = None,
-        }
+        let fresco = Battery::read(false);
         if fresco == self.dato {
             return false;
         }

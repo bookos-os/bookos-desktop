@@ -38,13 +38,29 @@ impl Volumen {
     /// Guarda lo leído y elige el icono. `true` si cambió algo que se ve.
     // 0.1.0
     fn aplicar(&mut self, nivel: u8, silenciado: bool) -> bool {
+        let escalon = |n: u8, s: bool| -> u8 {
+            if s || n == 0 {
+                0
+            } else if n < 34 {
+                1
+            } else if n < 67 {
+                2
+            } else {
+                3
+            }
+        };
+        let antes = self.nivel.map(|n| escalon(n, self.silenciado));
+        let despues = Some(escalon(nivel, silenciado));
         if Some(nivel) == self.nivel && silenciado == self.silenciado {
             return false;
         }
         self.nivel = Some(nivel);
         self.silenciado = silenciado;
-        self.actualizar_capas();
-        true
+        if antes != despues || silenciado != (antes == Some(0)) || !self.dibujado {
+            self.actualizar_capas();
+            return true;
+        }
+        false
     }
 
     /// Silenciado en gris: es la misma señal que da el plasmoide, y se
@@ -143,4 +159,20 @@ impl Widget for Volumen {
 // 0.1.0
 pub(crate) fn consultar(destino: &str) -> Option<(u8, bool)> {
     bookos_system::volume(destino == "@DEFAULT_AUDIO_SOURCE@")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aplicar_devuelve_false_dentro_del_mismo_tramo_visual() {
+        let mut v = Volumen::new();
+        assert!(v.aplicar(50, false));
+        assert!(
+            !v.aplicar(52, false),
+            "cambios dentro del mismo tramo visual no deben repintar el panel"
+        );
+        assert!(v.aplicar(80, false), "cambio de tramo sí repinta");
+    }
 }

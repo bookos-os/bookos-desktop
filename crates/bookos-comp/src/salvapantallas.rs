@@ -17,7 +17,7 @@ use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::{Id, Kind};
 use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::gles::{
-    GlesRenderer, GlesTexture, Uniform, UniformName, UniformType,
+    GlesPixelProgram, GlesRenderer, GlesTexture, Uniform, UniformName, UniformType,
 };
 use smithay::backend::renderer::{ContextId, Renderer};
 use smithay::output::Output;
@@ -132,9 +132,17 @@ enum Escena {
         letras: Vec<MemoryRenderBuffer>,
     },
     Estela {
-        // Un elemento por hueco conserva su identidad y sus commits de daño
-        // cuando cambian radio y color aunque la geometría quede en su sitio.
-        puntos: Option<(ContextId<GlesTexture>, Vec<Disco>)>,
+        // Programa y estado independiente por salida para multimonitor.
+        programa: Option<(ContextId<GlesTexture>, GlesPixelProgram)>,
+        fallo: Option<ContextId<GlesTexture>>,
+        por_salida: std::collections::HashMap<
+            String,
+            (
+                ContextId<GlesTexture>,
+                smithay::utils::Point<i32, smithay::utils::Logical>,
+                Vec<Disco>,
+            ),
+        >,
     },
 }
 
@@ -209,6 +217,9 @@ impl Estado {
             return Vec::new();
         };
         let escala = output.current_scale().fractional_scale();
+        let loc = output.current_location();
+        let origen_fisico: smithay::utils::Point<i32, smithay::utils::Physical> =
+            loc.to_f64().to_physical_precise_round(escala);
         let pantalla = output.current_transform().transform_size(modo.size);
         // En Ajustes interesa ver el dibujo desde el primer fotograma, sin
         // esperar el negro con el que empieza una aparición por inactividad.
@@ -226,7 +237,7 @@ impl Estado {
                     geometria((pantalla.w, pantalla.h), escala, t, reducidos);
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    (x, y),
+                    (origen_fisico.x as f64 + x, origen_fisico.y as f64 + y),
                     &letras[rebotes % letras.len()],
                     None,
                     Some(Rectangle::from_size(
@@ -239,10 +250,16 @@ impl Estado {
                     Err(err) => tracing::warn!("no se pudo dibujar el salvapantallas: {err}"),
                 }
             }
-            Escena::Estela { puntos } => {
+            Escena::Estela {
+                programa,
+                fallo,
+                por_salida,
+            } => {
                 let contexto = renderer.context_id();
-                if puntos.as_ref().is_none_or(|(c, _)| *c != contexto) {
-                    let programa = renderer.compile_custom_pixel_shader(
+                if programa.as_ref().is_none_or(|(c, _)| *c != contexto)
+                    && *fallo != Some(contexto.clone())
+                {
+                    match renderer.compile_custom_pixel_shader(
                         FRAGMENTO_PUNTO,
                         &[
                             UniformName::new("centro", UniformType::_2f),
@@ -250,32 +267,62 @@ impl Estado {
                             UniformName::new("suavizado", UniformType::_1f),
                             UniformName::new("luz", UniformType::_4f),
                         ],
-                    );
-                    let nuevos = match programa {
-                        Ok(programa) => (0..HILERAS * MAX_POR_HILERA)
-                            .map(|_| Disco {
-                                elemento: PixelShaderElement::new(
-                                    programa.clone(),
-                                    Rectangle::default(),
-                                    None,
-                                    1.0,
-                                    Vec::new(),
-                                    Kind::Unspecified,
-                                ),
-                                ultimo: None,
-                            })
-                            .collect(),
+                    ) {
+                        Ok(prog) => {
+                            *programa = Some((contexto.clone(), prog));
+                            *fallo = None;
+                        }
                         Err(err) => {
                             tracing::warn!("no se pudo preparar la onda del salvapantallas: {err}");
-                            Vec::new()
+                            *fallo = Some(contexto.clone());
                         }
-                    };
-                    // Si el driver rechaza el shader, queda el negro de fondo
-                    // y no se recompila ni se repite el aviso en cada fotograma.
-                    *puntos = Some((contexto, nuevos));
+                    }
                 }
-                let (_, puntos) = puntos.as_mut().expect("puntos preparados justo arriba");
-                if !puntos.is_empty() {
+                if let Some((_, prog)) = programa.as_ref() {
+                    let entry = por_salida.entry(output.name()).or_insert_with(|| {
+                        (
+                            contexto.clone(),
+                            loc,
+                            (0..HILERAS * MAX_POR_HILERA)
+                                .map(|_| Disco {
+                                    elemento: PixelShaderElement::new(
+                                        prog.clone(),
+                                        Rectangle::default(),
+                                        None,
+                                        1.0,
+                                        Vec::new(),
+                                        Kind::Unspecified,
+                                    ),
+                                    ultimo: None,
+                                })
+                                .collect(),
+                        )
+                    });
+                    if entry.0 != contexto {
+                        *entry = (
+                            contexto.clone(),
+                            loc,
+                            (0..HILERAS * MAX_POR_HILERA)
+                                .map(|_| Disco {
+                                    elemento: PixelShaderElement::new(
+                                        prog.clone(),
+                                        Rectangle::default(),
+                                        None,
+                                        1.0,
+                                        Vec::new(),
+                                        Kind::Unspecified,
+                                    ),
+                                    ultimo: None,
+                                })
+                                .collect(),
+                        );
+                    } else if entry.1 != loc {
+                        entry.1 = loc;
+                        for d in &mut entry.2 {
+                            d.ultimo = None;
+                        }
+                    }
+                    let puntos = &mut entry.2;
                     for p in estela((pantalla.w, pantalla.h), escala, t, reducidos) {
                         let disco = &mut puntos[p.hueco];
                         // Smithay incrementa el commit al actualizar uniforms;
@@ -287,7 +334,7 @@ impl Estado {
                             let lado = (margen * 2.0).ceil() as i32 + 1;
                             disco.elemento.resize(
                                 Rectangle::new(
-                                    (izquierda as i32, arriba as i32).into(),
+                                    (loc.x + izquierda as i32, loc.y + arriba as i32).into(),
                                     (lado, lado).into(),
                                 ),
                                 None,
@@ -313,7 +360,7 @@ impl Estado {
         }
         elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
             negro.clone(),
-            Rectangle::from_size(pantalla),
+            Rectangle::new(origen_fisico, pantalla),
             0,
             [0.0, 0.0, 0.0, 1.0],
             Kind::Unspecified,
@@ -692,7 +739,11 @@ pub fn activar(state: &mut BookosComp, origen: Origen, estilo: Estilo) {
                 }
             }
         }
-        Estilo::Estela => Escena::Estela { puntos: None },
+        Estilo::Estela => Escena::Estela {
+            programa: None,
+            fallo: None,
+            por_salida: std::collections::HashMap::new(),
+        },
     };
     crate::keybinds::liberar_puntero_para_capa(state);
     state.meta_sola = false;
@@ -703,16 +754,38 @@ pub fn activar(state: &mut BookosComp, origen: Origen, estilo: Estilo) {
         negro: Id::new(),
     };
     state.needs_redraw = true;
+    armar_fotograma(state);
+}
+
+pub fn pausar_animacion(state: &mut BookosComp) {
+    if let Some(token) = state.salvapantallas.fotograma.take() {
+        state.loop_handle.remove(token);
+    }
+}
+
+pub fn reanudar_animacion(state: &mut BookosComp) {
+    if state.salvapantallas.activo()
+        && state.dpms_encendido
+        && state.salvapantallas.fotograma.is_none()
+    {
+        armar_fotograma(state);
+        state.needs_redraw = true;
+    }
+}
+
+fn armar_fotograma(state: &mut BookosComp) {
+    pausar_animacion(state);
+    if !state.salvapantallas.activo() || !state.dpms_encendido {
+        return;
+    }
     let resultado = state
         .loop_handle
         .insert_source(Timer::immediate(), |_, _, state| {
-            if !state.salvapantallas.activo() {
+            if !state.salvapantallas.activo() || !state.dpms_encendido {
                 state.salvapantallas.fotograma = None;
                 return TimeoutAction::Drop;
             }
-            if state.dpms_encendido {
-                state.needs_redraw = true;
-            }
+            state.needs_redraw = true;
             TimeoutAction::ToDuration(if bookos_shell::tema::efectos_reducidos() {
                 Duration::from_secs(60)
             } else {
@@ -763,7 +836,12 @@ pub fn actividad(state: &mut BookosComp) -> bool {
     if state.salvapantallas.pantalla_apagada() && state.dpms_encendido {
         state.salvapantallas.modo = Modo::Escritorio;
     }
-    if state.salvapantallas.alarma.is_none() || state.salvapantallas.alarma_apagado.is_none() {
+    let falta_alarma = state.salvapantallas.alarma.is_none()
+        && !state.salvapantallas.inactividad.is_zero();
+    let falta_apagado = state.salvapantallas.alarma_apagado.is_none()
+        && !state.salvapantallas.apagado.is_zero()
+        && state.aplicar_dpms.is_some();
+    if falta_alarma || falta_apagado {
         programar(state);
     }
     false

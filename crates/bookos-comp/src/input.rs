@@ -88,6 +88,7 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     }
     crate::multimedia::soltar_chasquido(state);
     let mut repetir: Option<TeclaPulsada> = None;
+    let mut repetir_bloqueo = false;
     let mut pegar_shell = false;
     let mut tecla_vista = None;
     let mut cerro_emergente = false;
@@ -232,16 +233,25 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
             // forma de distinguir "el atajo no funciona" de "la tecla no
             // llega": anidado, el compositor de debajo se queda con
             // Alt+Tab y aquí no aparece nada.
-            tracing::debug!(
-                codigo = codigo.raw(),
-                sym = handle.modified_sym().raw(),
-                nombre = ?handle.modified_sym().name(),
-                alt = modifiers.alt,
-                logo = modifiers.logo,
-                ctrl = modifiers.ctrl,
-                shift = modifiers.shift,
-                "tecla"
-            );
+            // Nunca registrar keysym/código con bloqueo o diálogo Polkit activo
+            // para no volcar pulsaciones de contraseña en el journal.
+            let secreto = bloqueado
+                || state
+                    .shell
+                    .as_ref()
+                    .is_some_and(|s| s.emergente_nombre() == Some("polkit"));
+            if !secreto {
+                tracing::debug!(
+                    codigo = codigo.raw(),
+                    sym = handle.modified_sym().raw(),
+                    nombre = ?handle.modified_sym().name(),
+                    alt = modifiers.alt,
+                    logo = modifiers.logo,
+                    ctrl = modifiers.ctrl,
+                    shift = modifiers.shift,
+                    "tecla"
+                );
+            }
             // Meta empieza a contar como «sola» solo si no hay nada más
             // pulsado ni una capa modal o bloqueo impidiendo abrir el launchpad.
             let bloqueada_meta = bloqueado
@@ -283,7 +293,8 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
             {
                 return FilterResult::Intercept(Some(crate::keybinds::Accion::ConmutarCancelar));
             }
-            if handle.modified_sym().raw() == keysyms::KEY_Escape
+            if !bloqueado
+                && handle.modified_sym().raw() == keysyms::KEY_Escape
                 && state
                     .miniatura_captura
                     .as_mut()
@@ -382,19 +393,34 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                 // acertaba nunca. Ese fue el fallo que dejaba el
                 // bloqueo sin salida.
                 let sym = handle.modified_sym();
-                let tecla = match sym.raw() {
+                if es_tecla_muerta(sym.raw()) {
+                    state.tecla_muerta = Some(sym.raw());
+                    return FilterResult::Intercept(None);
+                }
+                let tecla_confirmar = match sym.raw() {
                     keysyms::KEY_Escape => bookos_shell::TeclaPulsada::Escape,
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         bookos_shell::TeclaPulsada::Intro
                     }
                     keysyms::KEY_Left => bookos_shell::TeclaPulsada::Izquierda,
                     keysyms::KEY_Right => bookos_shell::TeclaPulsada::Derecha,
-                    keysyms::KEY_Tab => bookos_shell::TeclaPulsada::Tabulador,
-                    _ => bookos_shell::TeclaPulsada::Caracter(' '),
+                    keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+                        bookos_shell::TeclaPulsada::Tabulador
+                    }
+                    keysyms::KEY_space => bookos_shell::TeclaPulsada::Caracter(' '),
+                    // Cualquier otra tecla se pasa como carácter nulo para que
+                    // el diálogo abierto la consuma sin activar Confirmar (Espacio).
+                    _ => sym
+                        .key_char()
+                        .filter(|c| !c.is_control())
+                        .map_or(bookos_shell::TeclaPulsada::Caracter('\0'), |c| {
+                            bookos_shell::TeclaPulsada::Caracter(if c == ' ' { '\0' } else { c })
+                        }),
                 };
                 if let Some(shell) = state.shell.as_mut() {
-                    let (consumida, peticion) = shell.bloqueo_confirmar_tecla(tecla);
+                    let (consumida, peticion) = shell.bloqueo_confirmar_tecla(tecla_confirmar);
                     if consumida {
+                        state.tecla_muerta = None;
                         state.needs_redraw = true;
                         return FilterResult::Intercept(
                             peticion.map(crate::keybinds::Accion::Energia),
@@ -403,18 +429,30 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                 }
                 let accion = match sym.raw() {
                     keysyms::KEY_F9 => Some(crate::keybinds::Accion::BloqueoHuella),
-                    keysyms::KEY_Escape => Some(crate::keybinds::Accion::BloqueoLimpiar),
-                    keysyms::KEY_BackSpace => Some(crate::keybinds::Accion::BloqueoBorrar),
+                    keysyms::KEY_Escape => {
+                        state.tecla_muerta = None;
+                        Some(crate::keybinds::Accion::BloqueoLimpiar)
+                    }
+                    keysyms::KEY_BackSpace => {
+                        state.tecla_muerta = None;
+                        repetir_bloqueo = true;
+                        Some(crate::keybinds::Accion::BloqueoBorrar)
+                    }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                        state.tecla_muerta = None;
                         Some(crate::keybinds::Accion::BloqueoComprobar)
                     }
-                    _ => sym
-                        .key_char()
-                        // Los caracteres de control —tabulador, avance
-                        // de línea— tienen `key_char` y no son parte de
-                        // ninguna contraseña.
-                        .filter(|c| !c.is_control())
-                        .map(crate::keybinds::Accion::BloqueoEscribir),
+                    _ => {
+                        let c = sym.key_char().filter(|c| !c.is_control());
+                        c.map(|c| {
+                            let final_c = state
+                                .tecla_muerta
+                                .take()
+                                .and_then(|muerta| combinar_muerta(muerta, c))
+                                .unwrap_or(c);
+                            crate::keybinds::Accion::BloqueoEscribir(final_c)
+                        })
+                    }
                 };
                 // Ninguna tecla llega a los clientes, se entienda o no:
                 // es la propiedad que define un bloqueo.
@@ -469,7 +507,25 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                     return FilterResult::Intercept(Some(crate::keybinds::Accion::DelShell(accion)));
                 }
             }
-            if (buscador || respuesta || polkit || elegir_app)
+            let acepta_pegado = state.shell.as_ref().is_some_and(|s| {
+                matches!(
+                    s.emergente_nombre(),
+                    Some(
+                        "buscador"
+                            | "respuesta"
+                            | "polkit"
+                            | "elegir-app"
+                            | "dialogo"
+                            | "escritorios"
+                            | "red"
+                            | "centro"
+                            | "color-carpeta"
+                            | "launchpad"
+                            | "portapapeles"
+                    )
+                )
+            });
+            if acepta_pegado
                 && modifiers.ctrl
                 && matches!(
                     handle.modified_sym().raw(),
@@ -480,7 +536,7 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                 pegar_shell = true;
                 return FilterResult::Intercept(None);
             }
-            if buscador || portapapeles || respuesta || polkit || elegir_app {
+            if acepta_pegado || emojis {
                 let raw = handle.modified_sym().raw();
                 if es_tecla_muerta(raw) {
                     state.tecla_muerta = Some(raw);
@@ -558,6 +614,8 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     }
     if let Some(tecla_rep) = repetir {
         repetir_tecla(state, tecla_rep);
+    } else if repetir_bloqueo {
+        repetir_bloqueo_borrar(state);
     }
     // El orden importa y es este: la suelta de Alt ya ha salido hacia el
     // cliente **antiguo** —que es quien vio la pulsación y la espera— y
@@ -571,10 +629,11 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     }
     if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
         let caps_lock = kbd.modifier_state().caps_lock;
-        if let Some(shell) = state.shell.as_mut() {
-            shell.bloqueo_caps_lock(caps_lock);
+        if let Some(shell) = state.shell.as_mut()
+            && shell.bloqueo_caps_lock(caps_lock)
+        {
+            state.needs_redraw = true;
         }
-        state.needs_redraw = true;
     }
     if state
         .shell
@@ -687,6 +746,32 @@ fn repetir_tecla(state: &mut BookosComp, tecla: TeclaPulsada) {
     }
 }
 
+fn repetir_bloqueo_borrar(state: &mut BookosComp) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let (retardo, velocidad) = state.teclado_repeticion;
+    if velocidad == 0 {
+        return;
+    }
+    let espera = std::time::Duration::from_millis(retardo.into());
+    let cada = std::time::Duration::from_millis((1000 / velocidad).into());
+    let token =
+        state
+            .loop_handle
+            .insert_source(Timer::from_duration(espera), move |_, _, state| {
+                if !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
+                    state.repeticion_retroceso = None;
+                    return TimeoutAction::Drop;
+                }
+                crate::keybinds::ejecutar(state, crate::keybinds::Accion::BloqueoBorrar);
+                state.needs_redraw = true;
+                TimeoutAction::ToDuration(cada)
+            });
+    match token {
+        Ok(token) => state.repeticion_retroceso = Some(token),
+        Err(err) => tracing::warn!("sin repetición de retroceso en bloqueo: {err}"),
+    }
+}
+
 fn es_tecla_muerta(sym: u32) -> bool {
     matches!(
         sym,
@@ -763,10 +848,24 @@ fn canal_pegado(state: &mut BookosComp) -> smithay::reexports::calloop::channel:
     let (tx, rx) = channel::channel::<String>();
     let insertado = state.loop_handle.insert_source(rx, |evento, _, state| {
         if let channel::Event::Msg(texto) = evento
-            && state
-                .shell
-                .as_ref()
-                .is_some_and(|s| matches!(s.emergente_nombre(), Some("buscador" | "respuesta" | "polkit" | "elegir-app")))
+            && state.shell.as_ref().is_some_and(|s| {
+                matches!(
+                    s.emergente_nombre(),
+                    Some(
+                        "buscador"
+                            | "respuesta"
+                            | "polkit"
+                            | "elegir-app"
+                            | "dialogo"
+                            | "escritorios"
+                            | "red"
+                            | "centro"
+                            | "color-carpeta"
+                            | "launchpad"
+                            | "portapapeles"
+                    )
+                )
+            })
             && let Some(shell) = state.shell.as_mut()
             && shell.tecla(TeclaPulsada::Pegar(texto)).0
         {
@@ -1633,6 +1732,33 @@ pub(crate) fn toque_abajo_normal(
     punto: Point<f64, Logical>,
     time: u32,
 ) {
+    if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
+        state.pointer_location = punto;
+        let Some(touch) = state.seat.get_touch() else {
+            return;
+        };
+        let _ = touch;
+        if state.toque_emulado.is_none() {
+            crate::extras::toque_fuera(state);
+            set_pointer(state, punto, time);
+            let directo = state
+                .shell
+                .as_ref()
+                .is_some_and(|s| s.bloqueo_toque_directo(punto.x, punto.y));
+            state.toque_emulado = Some(if !directo {
+                ToqueEmulado::Pendiente {
+                    slot,
+                    origen: punto,
+                    tiempo: time,
+                    arrastrable: false,
+                }
+            } else {
+                boton(state, BTN_LEFT, ButtonState::Pressed, time);
+                ToqueEmulado::Arrastrando(slot)
+            });
+        }
+        return;
+    }
     if crate::multitarea_tactil::pulsar(state, Some(slot), punto, time) {
         return;
     }
@@ -2271,6 +2397,39 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
         }
         return;
     }
+    // Con el bloqueo echado no pasan clics a miniaturas, toasts ni pill de grabación.
+    if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
+        if pulsado == ButtonState::Pressed {
+            if button == BTN_LEFT {
+                let (x, y) = (state.pointer_location.x, state.pointer_location.y);
+                let en_enviar = state
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.bloqueo_en_boton_enviar(x, y));
+                if en_enviar {
+                    crate::keybinds::ejecutar(state, crate::keybinds::Accion::BloqueoComprobar);
+                } else {
+                    let peticion = state
+                        .shell
+                        .as_mut()
+                        .and_then(|shell| shell.bloqueo_pulsado(x, y));
+                    if let Some(peticion) = peticion {
+                        crate::keybinds::ejecutar(
+                            state,
+                            crate::keybinds::Accion::Energia(peticion),
+                        );
+                    }
+                }
+                state.needs_redraw = true;
+            }
+        } else if button == BTN_LEFT
+            && let Some(shell) = state.shell.as_mut()
+        {
+            shell.bloqueo_soltar();
+            state.needs_redraw = true;
+        }
+        return;
+    }
     // añadido en la 0.2.4 -- interacción continua con la miniatura flotante de captura.
     if pulsado == ButtonState::Pressed {
         let pantalla = state.pantalla();
@@ -2404,24 +2563,6 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
         }
         cursor_de_captura(state);
         state.needs_redraw = true;
-        return;
-    }
-    if state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()) {
-        if pulsado == ButtonState::Pressed {
-            let (x, y) = (state.pointer_location.x, state.pointer_location.y);
-            let peticion = state
-                .shell
-                .as_mut()
-                .and_then(|shell| shell.bloqueo_pulsado(x, y));
-            if let Some(peticion) = peticion {
-                crate::keybinds::ejecutar(state, crate::keybinds::Accion::Energia(peticion));
-            }
-            state.needs_redraw = true;
-        } else if let Some(shell) = state.shell.as_mut() {
-            // añadido en la 0.2.3 -- soltar la barra de la música salta ahí.
-            shell.bloqueo_soltar();
-            state.needs_redraw = true;
-        }
         return;
     }
     // Pulsar lo que asoma de una ventana apartada las trae todas, como en
@@ -2894,33 +3035,41 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
     let pointer = state.pointer.clone();
     let mut bloqueado = false;
     if let Some((surface, origen)) = foco_anterior.as_ref() {
+        enum Movimiento {
+            Bloqueado,
+            Confinado { dentro_de_region: bool },
+        }
+
+        // Smithay mantiene el mutex de la superficie durante la consulta.
+        // Buscar la ventana bajo el cursor aquí volvería a tomar ese mismo
+        // mutex al mover el ratón dentro de un juego que lo confina.
         let decision = with_pointer_constraint(surface, &pointer, |constraint| {
             let constraint = constraint.filter(|c| c.is_active())?;
             match &*constraint {
-                PointerConstraint::Locked(_) => Some((true, false)),
-                PointerConstraint::Confined(_) => {
-                    let dentro = match constraint.region() {
-                        Some(region) => {
-                            let local = location - *origen;
-                            region.contains((local.x.floor() as i32, local.y.floor() as i32))
-                        }
-                        // Sin región explícita, la propia superficie es la
-                        // región. El hit-test incluye su input_region.
-                        None => state
-                            .surface_under(location)
-                            .is_some_and(|(bajo, _)| bajo == *surface),
-                    };
-                    Some((false, dentro))
+                PointerConstraint::Locked(_) => Some(Movimiento::Bloqueado),
+                PointerConstraint::Confined(confinamiento) => {
+                    let local = location - *origen;
+                    let dentro_de_region = confinamiento.region().is_none_or(|region| {
+                        region.contains((local.x.floor() as i32, local.y.floor() as i32))
+                    });
+                    Some(Movimiento::Confinado { dentro_de_region })
                 }
             }
         });
         match decision {
-            Some((true, _)) => {
+            Some(Movimiento::Bloqueado) => {
                 bloqueado = true;
                 location = anterior;
             }
-            Some((false, false)) => location = anterior,
-            _ => {}
+            Some(Movimiento::Confinado { dentro_de_region })
+                if !dentro_de_region
+                    || state
+                        .surface_under(location)
+                        .is_none_or(|(bajo, _)| bajo != *surface) =>
+            {
+                location = anterior;
+            }
+            Some(Movimiento::Confinado { .. }) | None => {}
         }
     }
     state.pointer_location = location;
@@ -2933,7 +3082,22 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
     if let Some(shell) = state.shell.as_mut()
         && shell.esta_bloqueado()
     {
-        shell.bloqueo_mover(location.x, location.y);
+        if shell.bloqueo_mover(location.x, location.y) {
+            state.needs_redraw = true;
+        }
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        let pointer = state.pointer.clone();
+        pointer.motion(
+            state,
+            None,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(state);
+        return;
     }
 
     if crate::multitarea_tactil::mover(state, None, location, time) {
@@ -3098,6 +3262,7 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
     {
         state.needs_redraw = true;
         crate::notificaciones::despertar_para_la_salida(state);
+        crate::backend::schedule_panel_tick(state);
     }
     // El cursor pegado a un borde trae de vuelta a la barra que se apartó. Va
     // en físicos porque la franja sensible se mide contra la pantalla.

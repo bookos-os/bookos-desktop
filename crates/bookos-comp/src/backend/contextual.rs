@@ -45,6 +45,14 @@ impl PruebaContextual {
         })
     }
 
+    pub fn limpiar(&mut self, renderer: &mut GlesRenderer) {
+        for zona in self.zonas.values_mut() {
+            zona.filtro.limpiar(renderer);
+        }
+        self.zonas.clear();
+        self.filtro_compartido.limpiar(renderer);
+    }
+
     pub fn actualizar(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -156,11 +164,15 @@ impl ZonaContextual {
                 return Ok(None);
             }
         }
-        let visible = Rectangle::new(
+        let visible_sin_recorte = Rectangle::new(
             (visible_global.loc.x - origen.x, visible_global.loc.y - origen.y).into(),
             visible_global.size,
         );
-        if visible.size.w <= 0 || visible.size.h <= 0 || visible.intersection(limites).is_none() {
+        let Some(visible) = visible_sin_recorte.intersection(limites) else {
+            self.resultado = None;
+            return Ok(None);
+        };
+        if visible.size.w <= 0 || visible.size.h <= 0 {
             self.resultado = None;
             return Ok(None);
         }
@@ -222,6 +234,11 @@ impl ZonaContextual {
                 r
             }
         };
+        if !interior_valido(region, limites).contains_rect(visible) {
+            tracing::debug!(?visible, ?region, "región contextual fuera del interior válido");
+            self.resultado = None;
+            return Ok(None);
+        }
         let Some(fuente) = self
             .captura
             .actualizar_en(renderer, region, origen, detras)?

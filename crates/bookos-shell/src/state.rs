@@ -673,6 +673,7 @@ pub(crate) fn local_tm(unix_secs: i64) -> (u8, u8, i32, i32, i32) {
     unsafe extern "C" {
         // 0.1.0
         fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+        fn tzset();
     }
 
     let mut tm = Tm {
@@ -688,9 +689,12 @@ pub(crate) fn local_tm(unix_secs: i64) -> (u8, u8, i32, i32, i32) {
         tm_gmtoff: 0,
         tm_zone: std::ptr::null(),
     };
-    // SAFETY: `localtime_r` escribe en el `tm` que le damos y no guarda el
-    // puntero. Si falla devuelve null y nos quedamos con el tm a cero.
-    let ok = unsafe { !localtime_r(&unix_secs, &mut tm).is_null() };
+    // SAFETY: `tzset` actualiza la zona horaria si cambiaron `TZ` o
+    // `/etc/localtime`, y `localtime_r` escribe en nuestro `Tm`.
+    let ok = unsafe {
+        tzset();
+        !localtime_r(&unix_secs, &mut tm).is_null()
+    };
     if ok {
         (
             tm.tm_hour as u8,

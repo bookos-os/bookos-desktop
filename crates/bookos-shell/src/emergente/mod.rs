@@ -133,7 +133,7 @@ pub use proyeccion::Modo as ModoProyeccion;
 /// Vive en las listas de conectividad y se saca aquí porque el toast también lo
 /// necesita: dos recortes distintos en el mismo escritorio cortan por sitios
 /// distintos.
-pub use lista::recortar as recortar_texto;
+pub use lista::{recortar as recortar_texto, recortar_cola};
 
 /// La tarjeta de notificaciones con el silencio que ya hubiera puesto.
 // 0.1.0
@@ -547,6 +547,16 @@ impl Emergente {
         }
     }
 
+    pub fn contiene(&self, x: f32, y: f32) -> bool {
+        match self {
+            Self::MenuDock(m) => m.contiene(x, y),
+            _ => {
+                let (w, h) = self.size();
+                x >= 0.0 && y >= 0.0 && x < w && y < h
+            }
+        }
+    }
+
     /// El alto con el que hay que **colocarla**, cuando no es el que mide
     /// ahora mismo.
     ///
@@ -569,6 +579,7 @@ impl Emergente {
     pub fn alto_visible(&self) -> Option<f32> {
         match self {
             Self::Buscador(b) => Some(b.alto_visible()),
+            Self::Centro(c) => c.alto_visible(),
             _ => None,
         }
     }
@@ -623,6 +634,7 @@ impl Emergente {
             Self::Centro(c) => c.refrescar(),
             Self::Brillo(b) => b.refrescar(),
             Self::Energia(e) => e.refrescar(),
+            Self::Acerca(a) => a.refrescar(),
             _ => false,
         }
     }
@@ -688,6 +700,8 @@ impl Emergente {
     pub fn proxima_alarma(&self) -> Option<std::time::Duration> {
         match self {
             Self::Buscador(b) => b.proxima_alarma(),
+            Self::Centro(c) => c.proxima_alarma(),
+            Self::Acerca(a) => a.proxima_alarma(),
             _ => None,
         }
     }
@@ -977,8 +991,8 @@ impl Emergente {
             _ if dx == 0.0 && dy == 0.0 => false,
             Self::Emojis(e) => e.desplazar(dy),
             Self::Portapapeles(p) => p.desplazar_con_origen(dy, dedos),
-            Self::Sonido(s) => s.desplazar(dx, dy),
-            Self::Brillo(b) => b.desplazar(dx, dy),
+            Self::Sonido(s) => s.desplazar_con_origen(dx, dy, dedos),
+            Self::Brillo(b) => b.desplazar_con_origen(dx, dy, dedos),
             Self::Red(r) => r.desplazar(dy),
             Self::Bluetooth(b) => b.desplazar(dy),
             Self::Centro(c) => c.desplazar(dy),
@@ -1126,4 +1140,24 @@ impl Emergente {
             _ => false,
         }
     }
+}
+
+pub(super) fn pasos_rueda(acum: &mut f32, dy: f32, dedos: bool) -> i32 {
+    if !dy.is_finite() || dy == 0.0 {
+        return 0;
+    }
+    if !dedos {
+        *acum = 0.0;
+        return if dy < 0.0 { 1 } else { -1 };
+    }
+    if (*acum > 0.0 && dy < 0.0) || (*acum < 0.0 && dy > 0.0) {
+        *acum = 0.0;
+    }
+    *acum += dy;
+    const UMBRAL: f32 = 24.0;
+    let ticks = (*acum / UMBRAL).trunc() as i32;
+    if ticks != 0 {
+        *acum -= ticks as f32 * UMBRAL;
+    }
+    -ticks
 }

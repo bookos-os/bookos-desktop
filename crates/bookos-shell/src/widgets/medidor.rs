@@ -347,25 +347,79 @@ fn parsear_red(texto: &str) -> Option<(u64, u64)> {
     hay.then_some((rx, tx))
 }
 
+fn lector_sensores() -> &'static (
+    std::sync::Mutex<(Option<i64>, Option<f64>)>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    static LECTOR: OnceLock<(Mutex<(Option<i64>, Option<f64>)>, mpsc::SyncSender<()>)> =
+        OnceLock::new();
+    LECTOR.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let estado = Mutex::new((None, None));
+        let _ = tx.try_send(());
+        let _ = std::thread::Builder::new()
+            .name("bookos-medidor-ec".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let temp = temperatura_sincrona();
+                    let vatios = leer_consumo_sincrono();
+                    if let Some((mtx, _)) = LECTOR.get() {
+                        *mtx.lock().unwrap_or_else(|e| e.into_inner()) = (temp, vatios);
+                    }
+                }
+            });
+        (estado, tx)
+    })
+}
+
+fn temperatura() -> Option<i64> {
+    let (mtx, tx) = lector_sensores();
+    let _ = tx.try_send(());
+    mtx.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+fn leer_consumo() -> Option<f64> {
+    let (mtx, tx) = lector_sensores();
+    let _ = tx.try_send(());
+    mtx.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
 /// La temperatura que se enseña, en grados.
 ///
 /// Se prefiere la del paquete del procesador. Quedarse con la máxima de todas
 /// las zonas daría la de la tarjeta wifi, que en este equipo va 5 ° por encima
 /// y no es lo que alguien quiere decir con «temperatura».
-fn temperatura() -> Option<i64> {
-    let zonas: Vec<(String, i64)> = std::fs::read_dir("/sys/class/thermal")
+fn temperatura_sincrona() -> Option<i64> {
+    use std::path::PathBuf;
+    static RUTA: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let cacheada = RUTA.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(ref p) = cacheada
+        && let Ok(s) = std::fs::read_to_string(p.join("temp"))
+        && let Ok(milis) = s.trim().parse::<i64>()
+    {
+        return (milis > 0).then_some(milis / 1000);
+    }
+    let zonas: Vec<(PathBuf, String, i64)> = std::fs::read_dir("/sys/class/thermal")
         .ok()?
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("thermal_zone"))
         .filter_map(|e| {
-            let tipo = std::fs::read_to_string(e.path().join("type")).ok()?;
-            let milis = std::fs::read_to_string(e.path().join("temp")).ok()?;
-            Some((tipo.trim().to_owned(), milis.trim().parse().ok()?))
+            let p = e.path();
+            let tipo = std::fs::read_to_string(p.join("type")).ok()?;
+            let milis = std::fs::read_to_string(p.join("temp")).ok()?;
+            Some((p, tipo.trim().to_owned(), milis.trim().parse().ok()?))
         })
         .collect();
-    elegir_temperatura(&zonas)
+    let elegida = zonas
+        .iter()
+        .find(|(_, tipo, _)| tipo == "x86_pkg_temp")
+        .or_else(|| zonas.iter().max_by_key(|(_, _, m)| *m))?;
+    *RUTA.lock().unwrap_or_else(|e| e.into_inner()) = Some(elegida.0.clone());
+    (elegida.2 > 0).then_some(elegida.2 / 1000)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn elegir_temperatura(zonas: &[(String, i64)]) -> Option<i64> {
     let milis = zonas
         .iter()
@@ -379,27 +433,38 @@ fn elegir_temperatura(zonas: &[(String, i64)]) -> Option<i64> {
 /// Los vatios que gasta la batería ahora mismo. Con `power_now` si el
 /// controlador lo da; si no, corriente por tensión, que es lo que da este
 /// equipo.
-fn leer_consumo() -> Option<f64> {
-    let bateria = std::fs::read_dir("/sys/class/power_supply")
+fn leer_consumo_sincrono() -> Option<f64> {
+    use std::path::PathBuf;
+    static BATERIA: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut bateria = BATERIA.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let leer = |dir: &PathBuf| -> Option<f64> {
+        let numero = |archivo: &str| -> Option<f64> {
+            std::fs::read_to_string(dir.join(archivo))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let vatios = numero("power_now")
+            .map(|uw| uw / 1e6)
+            .or_else(|| Some(numero("current_now")? * numero("voltage_now")? / 1e12))?;
+        Some(vatios.abs())
+    };
+    if let Some(ref dir) = bateria
+        && let Some(v) = leer(dir)
+    {
+        return Some(v);
+    }
+    let encontrada = std::fs::read_dir("/sys/class/power_supply")
         .ok()?
         .flatten()
         .find(|e| {
             std::fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "Battery")
         })?
         .path();
-    let numero = |archivo: &str| -> Option<f64> {
-        std::fs::read_to_string(bateria.join(archivo))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-    };
-    // Las dos magnitudes están en micro-unidades: µW, o µA por µV.
-    let vatios = numero("power_now")
-        .map(|uw| uw / 1e6)
-        .or_else(|| Some(numero("current_now")? * numero("voltage_now")? / 1e12))?;
-    // Algunos controladores dan la corriente con signo según el sentido.
-    Some(vatios.abs())
+    bateria = Some(encontrada.clone());
+    *BATERIA.lock().unwrap_or_else(|e| e.into_inner()) = bateria;
+    leer(&encontrada)
 }
 
 #[cfg(test)]

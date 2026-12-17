@@ -196,37 +196,43 @@ fn perfiles() -> Vec<Perfil> {
 /// Las claves de los perfiles tal como las da `power-profiles-daemon`.
 // 0.2.0
 fn claves_perfiles() -> Vec<String> {
-    let salida = Command::new("busctl")
-        .args([
-            "--system",
-            "get-property",
-            "net.hadess.PowerProfiles",
-            "/net/hadess/PowerProfiles",
-            "net.hadess.PowerProfiles",
-            "Profiles",
-        ])
-        .output()
-        .ok();
-    let Some(salida) = salida.filter(|s| s.status.success()) else {
-        return Vec::new();
-    };
-    let texto = String::from_utf8_lossy(&salida.stdout);
-    // La propiedad es un `aa{sv}` y `busctl` la imprime en una línea con las
-    // cadenas entrecomilladas. En vez de escribir un analizador del formato de
-    // salida —que cambia entre versiones—, se buscan los valores que siguen a
-    // la clave "Profile", que es lo único que hace falta.
-    let mut claves = Vec::new();
-    let mut trozos = texto.split('"');
-    while let Some(t) = trozos.next() {
-        if t.trim_end().ends_with("Profile") && t.trim_end().len() == "Profile".len() {
-            // "Profile" s "power-saver": el valor es la siguiente cadena
-            // entrecomillada, saltándose el tipo `s` que va entre medias.
-            if let Some(valor) = trozos.nth(1) {
-                claves.push(valor.to_string());
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let salida = Command::new("busctl")
+                .args([
+                    "--timeout=1",
+                    "--system",
+                    "get-property",
+                    "net.hadess.PowerProfiles",
+                    "/net/hadess/PowerProfiles",
+                    "net.hadess.PowerProfiles",
+                    "Profiles",
+                ])
+                .output()
+                .ok();
+            let Some(salida) = salida.filter(|s| s.status.success()) else {
+                return Vec::new();
+            };
+            let texto = String::from_utf8_lossy(&salida.stdout);
+            // La propiedad es un `aa{sv}` y `busctl` la imprime en una línea con las
+            // cadenas entrecomilladas. En vez de escribir un analizador del formato de
+            // salida —que cambia entre versiones—, se buscan los valores que siguen a
+            // la clave "Profile", que es lo único que hace falta.
+            let mut claves = Vec::new();
+            let mut trozos = texto.split('"');
+            while let Some(t) = trozos.next() {
+                if t.trim_end().ends_with("Profile") && t.trim_end().len() == "Profile".len() {
+                    // "Profile" s "power-saver": el valor es la siguiente cadena
+                    // entrecomillada, saltándose el tipo `s` que va entre medias.
+                    if let Some(valor) = trozos.nth(1) {
+                        claves.push(valor.to_string());
+                    }
+                }
             }
-        }
-    }
-    claves
+            claves
+        })
+        .clone()
 }
 
 /// Qué perfil está puesto ahora.
@@ -234,6 +240,7 @@ fn claves_perfiles() -> Vec<String> {
 pub(super) fn perfil_activo() -> Option<String> {
     let salida = Command::new("busctl")
         .args([
+            "--timeout=1",
             "--system",
             "get-property",
             "net.hadess.PowerProfiles",

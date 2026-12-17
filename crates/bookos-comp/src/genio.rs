@@ -201,7 +201,8 @@ pub fn capturar(renderer: &mut GlesRenderer, window: &Window, scale: f64) -> Opt
         // revés para que lo de delante quede encima.
         for elemento in elementos.iter().rev() {
             let dst = elemento.geometry(Scale::from(scale));
-            if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &[completo], &[]) {
+            let dano = [Rectangle::from_size(dst.size)];
+            if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &dano, &[]) {
                 tracing::warn!("una superficie no entró en la captura: {err}");
             }
         }

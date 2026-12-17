@@ -1144,6 +1144,7 @@ pub struct Shell {
     /// la pantalla; la de la pantalla es [`Shell::escala`].
     panel: Canvas,
     widgets: widget::Panel,
+    zonas_cache: std::cell::RefCell<Option<(f32, f32, Vec<(&'static str, f32, f32)>)>>,
     /// Lo que pide la configuración para el centro y la derecha: sirve para no
     /// rehacer el panel —y con él los procesos que lanzan algunos widgets— si
     /// Ajustes vuelve a mandar la misma lista.
@@ -1355,6 +1356,7 @@ impl Shell {
             theme: view::theme(),
             panel: canvas_panel(width as f32, alto_panel, scale),
             widgets,
+            zonas_cache: std::cell::RefCell::new(None),
             widgets_pedidos: (config.centro.clone(), config.derecha.clone()),
             escritorios_vistos: (0, 0),
             privacidad_vista: Privacidad::default(),
@@ -1435,6 +1437,7 @@ impl Shell {
                 canvas.scale = scale;
                 canvas.painted_once = false;
             }
+            self.bloqueo_capas.clear();
         }
     }
 
@@ -1481,6 +1484,7 @@ impl Shell {
     // añadido en la 0.2.0
     pub fn panel_pantalla(&mut self, alto: f32) -> bool {
         self.pantalla_alto = alto;
+        self.bloqueo_capas.clear();
         self.rehacer_panel()
     }
 
@@ -1633,6 +1637,10 @@ impl Shell {
     /// tiene que ser barata y no dar por hecho cada cuánto la llaman.
     // 0.1.0
     pub fn refresh(&mut self) -> bool {
+        self.refresh_con(true)
+    }
+
+    pub fn refresh_con(&mut self, con_actividad: bool) -> bool {
         let mut cambio = self.widgets.refrescar();
         // «No molestar» caduca solo y nadie avisa de que ha caducado: se mira
         // aquí, que se llama al menos una vez por minuto con el reloj.
@@ -1641,6 +1649,20 @@ impl Shell {
         // el dock: la app reescribe el icono en disco y nadie avisa.
         if self.dock_items.refrescar_dinamicos() {
             self.dock.painted_once = false;
+        }
+        if con_actividad
+            && self
+                .actividad
+                .as_ref()
+                .is_some_and(|(a, _)| a.ondas_pendientes())
+        {
+            cambio = true;
+        }
+        for (t, c) in &mut self.toasts {
+            if t.avanzar() {
+                c.painted_once = false;
+                cambio = true;
+            }
         }
         let cambio_emergente = self.refresh_emergente();
         cambio || cambio_emergente || !self.panel.painted_once
@@ -1668,12 +1690,16 @@ impl Shell {
         // La emergente abierta también relee lo suyo: la lista de redes cambia
         // mientras la tienes delante, y sin esto se quedaría con la foto del
         // instante en que se abrió.
-        if let Some((e, canvas)) = self.emergente.as_mut()
-            && e.refrescar()
-        {
-            cambio_emergente = true;
-            Self::ajustar(e, canvas);
-            canvas.painted_once = false;
+        if let Some((e, canvas)) = self.emergente.as_mut() {
+            let ref_e = e.refrescar();
+            let rep = e.necesita_repintar();
+            if ref_e || rep {
+                cambio_emergente = true;
+                if ref_e {
+                    Self::ajustar(e, canvas);
+                }
+                canvas.painted_once = false;
+            }
         }
         cambio_emergente
     }
@@ -1727,12 +1753,13 @@ impl Shell {
     /// Dice qué aplicación tiene el foco. Su actividad se esconde de la isla
     /// mientras esté delante y vuelve al salir de ella.
     // 0.1.0
-    pub fn poner_app_enfocada(&mut self, app_id: Option<String>) {
+    pub fn poner_app_enfocada(&mut self, app_id: Option<String>) -> bool {
         if self.app_enfocada == app_id {
-            return;
+            return false;
         }
         self.app_enfocada = app_id;
         self.sincronizar_actividad();
+        true
     }
 
     // 0.1.0
@@ -1965,6 +1992,12 @@ impl Shell {
     // 0.1.0
     pub fn actividad_animando(&self) -> bool {
         self.actividad.as_ref().is_some_and(|(a, _)| a.animando())
+    }
+
+    pub fn actividad_proxima_onda(&self) -> Option<std::time::Duration> {
+        self.actividad
+            .as_ref()
+            .and_then(|(a, _)| a.proxima_onda())
     }
 
     // 0.1.0
@@ -2264,7 +2297,9 @@ impl Shell {
     // 0.1.0
     pub fn toasts_vivos(&mut self) -> bool {
         self.toasts.retain(|(t, _)| t.queda().is_some());
-        self.toasts.iter_mut().for_each(|(t, _)| t.avanzar());
+        self.toasts.iter_mut().for_each(|(t, _)| {
+            t.avanzar();
+        });
         self.ordenar_pila();
         !self.toasts.is_empty()
     }
@@ -2695,9 +2730,12 @@ impl Shell {
             canvas.painted_once = false;
         }
         let lista = self.notificaciones.lista().to_vec();
-        if let Some((Emergente::Notificaciones(n), canvas)) = self.emergente.as_mut() {
-            n.actualizar(lista);
+        if let Some((e @ Emergente::Notificaciones(_), canvas)) = self.emergente.as_mut() {
+            if let Emergente::Notificaciones(n) = e {
+                n.actualizar(lista);
+            }
             canvas.painted_once = false;
+            Self::ajustar(e, canvas);
         }
     }
 
@@ -2746,6 +2784,7 @@ impl Shell {
             // construidos, con el color de antes dentro.
             canvas.cache = None;
         }
+        self.bloqueo_capas.clear();
     }
 
     fn recargar_iconos_internos(&mut self) {
@@ -2833,16 +2872,36 @@ impl Shell {
     /// ahora un widget nuevo con su propia cadencia entra sin tocar nada.
     // 0.1.0
     pub fn next_tick(&self) -> Option<std::time::Duration> {
+        self.next_tick_con(true)
+    }
+
+    pub fn next_tick_con(&self, incluir_actividad: bool) -> Option<std::time::Duration> {
         let widget = self.widgets.proxima_alarma();
         let emergente = self
             .emergente
             .as_ref()
             .and_then(|(e, _)| e.proxima_alarma());
-        match (widget, emergente) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        let actividad = if incluir_actividad {
+            self.actividad_proxima_onda()
+        } else {
+            None
+        };
+        let toasts = self
+            .toasts
+            .iter()
+            .filter_map(|(t, _)| t.proxima_alarma())
+            .min();
+        let bloqueo_reloj = self.bloqueo.is_some().then(|| {
+            use std::time::{Duration, SystemTime, UNIX_EPOCH};
+            let d = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            Duration::from_secs(60) - Duration::new(d.as_secs() % 60, d.subsec_nanos())
+        });
+        [widget, emergente, actividad, toasts, bloqueo_reloj]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Si la emergente abierta ha pedido un despertar programado.
@@ -3096,6 +3155,10 @@ impl Shell {
         self.emergente.is_some()
     }
 
+    pub fn emergente_contiene_local(&self, x: f32, y: f32) -> bool {
+        self.emergente.as_ref().is_some_and(|(e, _)| e.contiene(x, y))
+    }
+
     /// Tamaño **lógico** de la emergente abierta, y dónde quiere colocarse.
     /// El tercer campo es el alto con el que hay que **colocarla** cuando no es
     /// el que mide: ver [`Emergente::alto_estable`].
@@ -3247,6 +3310,7 @@ impl Shell {
             return false;
         }
         canvas.painted_once = false;
+        Self::ajustar(e, canvas);
         true
     }
 
@@ -3516,15 +3580,17 @@ impl Shell {
     /// que dibuja [`view::panel`], y por eso los anchos viven ahí.
     // 0.1.0
     pub fn panel_pulsado(&mut self, x: f32, _y: f32) -> Option<Accion> {
+        let zonas = self.zonas_panel();
+        let hit = zonas
+            .into_iter()
+            .find(|(_, x0, x1)| x >= *x0 && x <= *x1);
         // El indicador de escritorios no abre ninguna tarjeta: el punto que se
         // pulsa es el escritorio al que se va, así que sale por otro camino
         // —una acción para el compositor— antes de mirar las emergentes.
-        if let Some((nombre, x0, _)) = self
-            .zonas_panel()
-            .into_iter()
-            .find(|(_, x0, x1)| x >= *x0 && x <= *x1)
+        if let Some((nombre, x0, _)) = hit
             && let Some(accion) = self.widgets.pulsar(nombre, (x - x0) / self.panel_zoom())
         {
+            self.zonas_cache.borrow_mut().take();
             return Some(accion);
         }
         // El logo no es un widget: es zona fija a la izquierda del todo.
@@ -3535,12 +3601,7 @@ impl Shell {
             // vez de compararse con dos posiciones fijas: así responden todos y
             // no solo el reloj, y siguen respondiendo si cambian de orden en la
             // configuración.
-            let nombre = self
-                .zonas_panel()
-                .into_iter()
-                .find(|(_, x0, x1)| x >= *x0 && x <= *x1)
-                .map(|(nombre, _, _)| nombre);
-            nombre.and_then(emergente_de)
+            hit.map(|(nombre, _, _)| nombre).and_then(emergente_de)
         };
         // Pulsar el mismo sitio con su emergente ya abierta la cierra, como
         // cualquier barra de menús. Pulsar *otro* sitio cambia de emergente.
@@ -3642,12 +3703,27 @@ impl Shell {
     // modificado en la 0.2.0 -- de maqueta a lógicos de pantalla, con el zoom del panel
     pub fn zonas_panel(&self) -> Vec<(&'static str, f32, f32)> {
         let zoom = self.panel_zoom();
-        self.widgets
-            .zonas_derecha(self.panel.size.width, view::MARGEN_PANEL, view::HUECO)
+        let ancho = self.panel.size.width;
+        if self.panel.painted_once
+            && let Some((w, z, ref zonas)) = *self.zonas_cache.borrow()
+            && (w - ancho).abs() < f32::EPSILON
+            && (z - zoom).abs() < f32::EPSILON
+        {
+            return zonas.clone();
+        }
+        let zonas: Vec<(&'static str, f32, f32)> = self
+            .widgets
+            .zonas_derecha(ancho, view::MARGEN_PANEL, view::HUECO)
             .into_iter()
-            .chain(self.widgets.zona_centro(self.panel.size.width, view::HUECO))
+            .chain(self.widgets.zona_centro(ancho, view::HUECO))
             .map(|(nombre, x0, x1)| (nombre, x0 * zoom, x1 * zoom))
-            .collect()
+            .collect();
+        if self.panel.painted_once {
+            *self.zonas_cache.borrow_mut() = Some((ancho, zoom, zonas.clone()));
+        } else {
+            self.zonas_cache.borrow_mut().take();
+        }
+        zonas
     }
 
     /// El botón se ha soltado. `true` si hay que repintar.
@@ -3662,6 +3738,7 @@ impl Shell {
         let (repintar, accion) = e.soltar();
         if repintar && !solo_posicion {
             canvas.painted_once = false;
+            Self::ajustar(e, canvas);
         }
         // Lanzar algo cierra el launchpad, igual que hacía cuando la acción
         // salía de `pulsar`.
@@ -3922,7 +3999,7 @@ impl Shell {
     pub fn osd_needs_paint(&self) -> bool {
         self.osd
             .as_ref()
-            .is_some_and(|(o, c)| !c.painted_once || o.animando())
+            .is_some_and(|(o, c)| !c.painted_once || o.necesita_repintar())
     }
 
     /// El aviso, si sigue a la vista. Se retira solo al agotarse su tiempo.
@@ -4471,6 +4548,7 @@ impl Shell {
         let mut bloqueo =
             bloqueo::Bloqueo::new(hora, fecha, self.avatar.as_deref(), self.bloqueo_config);
         bloqueo.poner_avisos(avisos_bloqueo(self.notificaciones.lista()));
+        self.toasts.clear();
         self.bloqueo_capas.clear();
         self.bloqueo = Some((bloqueo, canvas));
     }
@@ -4694,12 +4772,21 @@ impl Shell {
             .is_some_and(|(p, _, _)| p.contiene(x, y))
     }
 
+    pub fn grabacion_pill_arrastrando(&self) -> bool {
+        self.grabacion_pill
+            .as_ref()
+            .is_some_and(|(p, _, _)| p.arrastrando())
+    }
+
     pub fn grabacion_pill_puntero(&mut self, x: f32, y: f32) -> bool {
         let Some((p, c, _)) = self.grabacion_pill.as_mut() else {
             return false;
         };
+        let arrastrando = p.arrastrando();
         if p.puntero(x, y) {
-            c.painted_once = false;
+            if !arrastrando {
+                c.painted_once = false;
+            }
             true
         } else {
             false
@@ -4863,6 +4950,12 @@ impl Shell {
         true
     }
 
+    pub fn bloqueo_en_boton_enviar(&self, x: f32, y: f32) -> bool {
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, c)| b.en_boton_enviar(x, y, (c.size.width, c.size.height)))
+    }
+
     /// Entrega al bloqueo la lectura de MPRIS hecha fuera del hilo de dibujo.
     // 0.1.0
     // modificado en la 0.2.3 -- también aleatorio y repetición (solo los da BookOS Player)
@@ -4943,6 +5036,24 @@ impl Shell {
         self.bloqueo
             .as_mut()
             .is_some_and(|(b, _)| b.avanzar_entrada(ahora))
+    }
+
+    pub fn bloqueo_acceso_animando(&self) -> bool {
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, _)| b.acceso_animando())
+    }
+
+    pub fn bloqueo_energia_animando(&self) -> bool {
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, _)| b.energia_animando())
+    }
+
+    pub fn bloqueo_medios_activos(&self) -> bool {
+        self.bloqueo
+            .as_ref()
+            .is_some_and(|(b, _)| b.medios_activos())
     }
 
     // añadido en la 0.2.0
@@ -5181,7 +5292,11 @@ impl Shell {
     /// El diálogo de color de lo seleccionado en el escritorio.
     // añadido en la 0.2.0
     pub fn abrir_color_carpeta(&mut self) {
-        let emergente = Emergente::color_carpeta(&self.escritorio.carpetas_seleccionadas());
+        let carpetas = self.escritorio.carpetas_seleccionadas();
+        if carpetas.is_empty() {
+            return;
+        }
+        let emergente = Emergente::color_carpeta(&carpetas);
         self.abrir(emergente);
     }
 
@@ -5293,9 +5408,13 @@ impl Shell {
         //
         // Con el nombre de un widget (`=reloj`) revienta solo ese widget y el
         // panel sigue: son dos redes distintas y se prueban por separado.
-        if std::env::var("BOOKOS_SHELL_PANIC_TEST").is_ok_and(|v| v == "shell") {
+        static PANIC_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PANIC_TEST.get_or_init(|| {
+            std::env::var("BOOKOS_SHELL_PANIC_TEST").is_ok_and(|v| v == "shell")
+        }) {
             panic!("panic de prueba del shell");
         }
+        self.zonas_cache.borrow_mut().take();
         let view = view::panel(&self.widgets);
         let Self {
             renderer_panel,
@@ -5330,14 +5449,30 @@ impl Shell {
 
     // añadido en la 0.2.0
     pub fn draw_dock_icono(&mut self, indice: usize, buf: &mut [u8]) -> Vec<Damage> {
-        let tamano = self.dock_items.capas()[indice];
-        let mut canvas = Canvas::new(Size::new(tamano.2, tamano.3), self.escala);
+        let Some(tamano) = self.dock_items.capas().get(indice).copied() else {
+            return Vec::new();
+        };
+        self.draw_dock_icono_en(indice, tamano.2, tamano.3, buf)
+    }
+
+    // añadido en la 0.2.0
+    pub fn draw_dock_icono_en(
+        &mut self,
+        indice: usize,
+        ancho: f32,
+        alto: f32,
+        buf: &mut [u8],
+    ) -> Vec<Damage> {
+        let Some(vista) = self.dock_items.view_icono_opt(indice) else {
+            return Vec::new();
+        };
+        let mut canvas = Canvas::new(Size::new(ancho, alto), self.escala);
         Self::paint(
             &mut canvas,
             &mut self.renderer_dock,
             &mut self.mask,
             &self.theme,
-            self.dock_items.view_icono(indice),
+            vista,
             buf,
         )
     }
