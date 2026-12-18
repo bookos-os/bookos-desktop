@@ -489,14 +489,8 @@ impl Resultado {
     }
 }
 
-/// `bookos-assistant --preguntar` se lo pasa por su socket a la instancia que
-/// ya corre, que lo trata como una orden dicha: misma isla, mismas acciones.
-// añadido en la 0.2.2
 fn preguntar_a_zenith(texto: &str) -> Accion {
-    Accion::Lanzar(format!(
-        "bookos-assistant --preguntar {}",
-        crate::escritorio::entrecomillar(std::path::Path::new(texto))
-    ))
+    Accion::PreguntarZenith(texto.to_owned())
 }
 
 /// La ruta con `~` en vez de la carpeta personal: es como se lee y se dice.
@@ -3905,7 +3899,7 @@ mod pruebas {
         };
         assert_eq!(
             accion,
-            Accion::Lanzar("bookos-assistant --preguntar 'pon música tranquila'".into())
+            Accion::PreguntarZenith("pon música tranquila".into())
         );
     }
 
@@ -4527,9 +4521,7 @@ mod pruebas {
         };
         assert_eq!(
             accion,
-            Accion::Lanzar(
-                "bookos-assistant --preguntar 'busca un archivo llamado inexistente_xyz'".into()
-            )
+            Accion::PreguntarZenith("busca un archivo llamado inexistente_xyz".into())
         );
     }
 

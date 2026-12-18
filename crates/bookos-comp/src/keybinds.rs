@@ -1154,6 +1154,15 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
                 }
             }
         }
+        bookos_shell::Accion::PreguntarZenith(texto) => {
+            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                if let Err(error) = consultar_zenith(&texto) {
+                    tracing::warn!(%error, "Zenith no recibió la consulta");
+                }
+            }) {
+                tracing::warn!(%error, "No se pudo iniciar la consulta a Zenith");
+            }
+        }
         bookos_shell::Accion::Lanzar(cmd) => lanzar(state, &cmd),
         bookos_shell::Accion::InsertarEmoji(texto) => crate::emojis::insertar(state, &texto),
         bookos_shell::Accion::PortapapelesPegar(id) => crate::portapapeles::pegar(state, id),
@@ -2779,6 +2788,27 @@ fn alternar_lector(state: &mut BookosComp) {
 // modified 0.1.1 -- el entorno del hijo sale de orden(); avisa al dock y apunta el uso para el launchpad
 pub fn lanzar(state: &mut BookosComp, cmd: &str) {
     lanzar_con(state, cmd, |_| {});
+}
+
+fn consultar_zenith(texto: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "Falta XDG_RUNTIME_DIR"))?;
+    let uid = unsafe { libc::getuid() };
+    let ruta = std::path::PathBuf::from(dir).join(format!("bookos-assistant-{uid}.sock"));
+    let mut datos = serde_json::to_vec(&serde_json::json!({"preguntar": texto}))?;
+    datos.push(b'\n');
+    if datos.len() > 4096 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Consulta demasiado larga",
+        ));
+    }
+    let mut canal = UnixStream::connect(ruta)?;
+    canal.set_write_timeout(Some(std::time::Duration::from_millis(250)))?;
+    canal.write_all(&datos)
 }
 
 /// Recoge procesos hijos ya terminados, guarda el nuevo hijo y, opcionalmente,

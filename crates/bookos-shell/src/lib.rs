@@ -229,6 +229,7 @@ pub enum Accion {
     VentanaEscritorio(usize),
     VentanaMonitor(String),
     Lanzar(String),
+    PreguntarZenith(String),
     /// Traer al frente lo que ya está abierto, en vez de abrirlo otra vez.
     ///
     /// Lleva el `exec` además del `app_id` porque el emparejamiento por `app_id`
