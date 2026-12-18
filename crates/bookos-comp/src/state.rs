@@ -1946,6 +1946,7 @@ impl BookosComp {
         crate::portal::denegar_si_se_cerro(self);
         crate::polkit::cancelar_si_se_cerro(self);
         crate::teclado::revisar(self);
+        crate::input::revisar_captura_puntero(self);
 
         // Una emergente entrando pide fotogramas aunque no pase nada más. Es la
         // única vez que este compositor dibuja sin que haya ocurrido un evento,

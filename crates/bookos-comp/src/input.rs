@@ -20,7 +20,9 @@ use smithay::input::pointer::RelativeMotionEvent;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
 use smithay::input::touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Point, SERIAL_COUNTER};
+use smithay::wayland::compositor::get_parent;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 
 use bookos_shell::TeclaPulsada;
@@ -2998,6 +3000,22 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
     }
 
     let pointer = state.pointer.clone();
+    // Al cerrar el conmutador se puede pulsar sobre la ventana elegida sin
+    // haber movido el ratón desde que el escritorio tomó el foco del puntero.
+    if pulsado == ButtonState::Pressed
+        && pointer.current_focus().is_none()
+        && let Some(foco) = state.surface_under(punto)
+    {
+        pointer.motion(
+            state,
+            Some(foco),
+            &MotionEvent {
+                location: punto,
+                serial,
+                time,
+            },
+        );
+    }
     pointer.button(
         state,
         &ButtonEvent {
@@ -3010,11 +3028,125 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
     pointer.frame(state);
 }
 
+fn escritorio_toma_el_puntero(state: &BookosComp) -> bool {
+    state.cuentagotas
+        || state.salvapantallas.activo()
+        || state.vista_tactil.is_some()
+        || state.shell.as_ref().is_some_and(|shell| {
+            shell.esta_bloqueado()
+                || shell.hay_conmutador()
+                || shell.hay_captura()
+                || shell.vista_escritorios_abierta()
+                || shell.emergente_tapa_la_pantalla()
+        })
+}
+
+fn puede_capturar_puntero(state: &BookosComp, surface: &WlSurface) -> bool {
+    if escritorio_toma_el_puntero(state) {
+        return false;
+    }
+    let Some(teclado) = state
+        .seat
+        .get_keyboard()
+        .and_then(|kbd| kbd.current_focus())
+    else {
+        return false;
+    };
+    let mut raiz = surface.clone();
+    while raiz != teclado {
+        let Some(padre) = get_parent(&raiz) else {
+            return state.popups.find_popup(&raiz).is_some_and(|popup| {
+                smithay::desktop::find_popup_root_surface(&popup).is_ok_and(|raiz| raiz == teclado)
+            });
+        };
+        raiz = padre;
+    }
+    true
+}
+
+pub(crate) fn activar_captura_puntero(
+    state: &BookosComp,
+    surface: &WlSurface,
+    origen: Point<f64, Logical>,
+) {
+    let pointer = &state.pointer;
+    if pointer.current_focus().as_ref() != Some(surface) {
+        return;
+    }
+    let local = state.pointer_location - origen;
+    let dentro = with_pointer_constraint(surface, pointer, |constraint| {
+        constraint.is_some_and(|c| {
+            !c.is_active()
+                && c.region().is_none_or(|region| {
+                    region.contains((local.x.floor() as i32, local.y.floor() as i32))
+                })
+        })
+    });
+    if dentro && puede_capturar_puntero(state, surface) {
+        with_pointer_constraint(surface, pointer, |constraint| {
+            if let Some(constraint) = constraint {
+                constraint.activate();
+            }
+        });
+    }
+}
+
+pub(crate) fn revisar_captura_puntero(state: &mut BookosComp) {
+    let pointer = state.pointer.clone();
+    let Some(surface) = pointer.current_focus() else {
+        return;
+    };
+    if !with_pointer_constraint(&surface, &pointer, |c| c.is_some_and(|c| c.is_active())) {
+        return;
+    }
+    let posicion = state.pointer_location;
+    let bajo = (!escritorio_toma_el_puntero(state))
+        .then(|| state.surface_under(posicion))
+        .flatten();
+    let sigue_debajo = bajo.as_ref().is_some_and(|(s, _)| *s == surface);
+    if sigue_debajo && puede_capturar_puntero(state, &surface) {
+        return;
+    }
+    // Smithay suelta la restricción al cambiar el foco del puntero. Si el
+    // juego queda debajo o hay un botón pulsado, puede conservar ese foco
+    // tras perder el teclado. En ese caso hay que liberar la captura aquí.
+    if sigue_debajo || pointer.is_grabbed() {
+        with_pointer_constraint(&surface, &pointer, |constraint| {
+            if let Some(constraint) = constraint {
+                constraint.deactivate();
+            }
+        });
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        state.needs_redraw = true;
+    } else {
+        pointer.motion(
+            state,
+            bajo,
+            &MotionEvent {
+                location: posicion,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: Clock::<Monotonic>::new().now().as_millis(),
+            },
+        );
+        pointer.frame(state);
+    }
+    if state.cuentagotas {
+        state.cursor_status = smithay::input::pointer::CursorImageStatus::Hidden;
+    } else if state
+        .shell
+        .as_ref()
+        .is_some_and(|shell| shell.hay_captura())
+    {
+        cursor_de_captura(state);
+    }
+}
+
 /// Mueve el cursor a un punto lógico, lo confina al escritorio y reenvía el
 /// movimiento al cliente que haya debajo.
 // modified 0.1.1 -- con el cuentagotas, el puntero no llega a los clientes y lleva la cruz
 // modificado en la 0.2.0 -- la cruz deja paso a la lupa
 pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u32) {
+    revisar_captura_puntero(state);
     // No se confina al rectángulo envolvente: con una pantalla arriba y otra a
     // la derecha ese rectángulo contiene una esquina vacía donde el cursor
     // desaparecería. Se proyecta sobre la salida real más cercana y por eso
@@ -3352,18 +3484,7 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
         // superficie hay que activarla de nuevo; `new_constraint` no vuelve a
         // llamarse porque el objeto del cliente sigue siendo el mismo.
         if let Some((surface, origen)) = focus.as_ref() {
-            with_pointer_constraint(surface, &pointer, |constraint| {
-                let Some(constraint) = constraint.filter(|c| !c.is_active()) else {
-                    return;
-                };
-                let local = location - *origen;
-                let dentro = constraint.region().is_none_or(|region| {
-                    region.contains((local.x.floor() as i32, local.y.floor() as i32))
-                });
-                if dentro {
-                    constraint.activate();
-                }
-            });
+            activar_captura_puntero(state, surface, *origen);
         }
     }
     pointer.relative_motion(

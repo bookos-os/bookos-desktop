@@ -23,7 +23,7 @@ use smithay::wayland::foreign_toplevel_list::{
 };
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
-use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraintsHandler};
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::input_method::{InputMethodHandler, PopupSurface as InputMethodPopupSurface};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::seat::WaylandFocus;
@@ -1447,17 +1447,13 @@ impl PointerConstraintsHandler for BookosComp {
     fn new_constraint(
         &mut self,
         surface: &WlSurface,
-        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        _pointer: &smithay::input::pointer::PointerHandle<Self>,
     ) {
-        let enfocado = self
+        if let Some((_, origen)) = self
             .surface_under(self.pointer_location)
-            .is_some_and(|(actual, _)| actual == *surface);
-        if enfocado {
-            with_pointer_constraint(surface, pointer, |constraint| {
-                if let Some(constraint) = constraint {
-                    constraint.activate();
-                }
-            });
+            .filter(|(s, _)| s == surface)
+        {
+            crate::input::activar_captura_puntero(self, surface, origen);
         }
     }
 

@@ -249,7 +249,8 @@ where
             pointer.wl_pointer.leave(self, serial, time);
 
             with_pointer_constraint(self, &pointer, |constraint| {
-                if let Some(constraint) = constraint {
+                // BookOS: la restricción puede haberse soltado al perder el teclado.
+                if let Some(constraint) = constraint.filter(|c| c.is_active()) {
                     constraint.deactivate();
                 }
             });
