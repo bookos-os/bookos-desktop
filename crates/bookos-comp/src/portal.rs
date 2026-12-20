@@ -99,49 +99,51 @@ const TIPO_MONITOR: u32 = 1;
 const TIPO_VENTANA: u32 = 2;
 const TIPOS_DISPONIBLES: u32 = TIPO_MONITOR | TIPO_VENTANA;
 
-/// Firma de `restore_data`. El portal entrega lo último que guardó para la
-/// app, sea de quien sea: si vienen datos de GNOME o KDE (otra sesión en la
-/// misma cuenta) no se reconocen y se pregunta como siempre.
 const PROVEEDOR: &str = "BookOS";
-const VERSION_RESTAURAR: u32 = 1;
+const VERSION_RESTAURAR: u32 = 2;
 
-/// La fuente que se recuerda cuando la app pide `persist_mode` (OBS lo pide
-/// siempre, y sin esto preguntaba la pantalla cada vez que se abría).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FuenteGuardada {
-    /// Por nombre de conector y no por posición en la lista, que cambia al
-    /// enchufar o quitar un monitor.
-    Pantalla(String),
-    /// Por `app_id`: el título cambia con cada pestaña, y la ventana como
-    /// objeto no sobrevive a reiniciar la app.
-    Ventana { app_id: String, audio: bool },
+enum FuenteAutorizada {
+    Pantalla(smithay::output::Output),
+    Ventana {
+        ventana: smithay::desktop::Window,
+        audio: bool,
+    },
 }
 
-impl FuenteGuardada {
-    // 0.2.4
-    fn escribir(&self) -> String {
-        match self {
-            Self::Pantalla(conector) => format!("pantalla:{conector}"),
-            Self::Ventana { app_id, audio } => format!("ventana:{}:{app_id}", u8::from(*audio)),
-        }
-    }
+pub(crate) struct ConcesionCaptura {
+    pub sesion: u32,
+    cliente: String,
+    app_id: String,
+    fuente: FuenteAutorizada,
+    vence: std::time::Instant,
+}
 
-    // 0.2.4
-    fn leer(datos: &str) -> Option<Self> {
-        match datos.split_once(':')? {
-            ("pantalla", conector) if !conector.is_empty() => {
-                Some(Self::Pantalla(conector.to_string()))
-            }
-            // El `app_id` va al final porque puede llevar `:`.
-            ("ventana", resto) => match resto.split_once(':')? {
-                (audio @ ("0" | "1"), app_id) if !app_id.is_empty() => Some(Self::Ventana {
-                    app_id: app_id.to_string(),
-                    audio: audio == "1",
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
+// xdg-desktop-portal construye la ruta con el nombre único del cliente en el
+// bus. Esto también distingue clientes locales cuyo app_id llega vacío.
+fn cliente_captura(ruta: &OwnedObjectPath) -> Option<&str> {
+    let (cliente, _) = ruta
+        .as_str()
+        .strip_prefix("/org/freedesktop/portal/desktop/session/")?
+        .split_once('/')?;
+    (!cliente.is_empty()).then_some(cliente)
+}
+
+async fn pid_cliente_captura(conexion: &zbus::Connection, ruta: &OwnedObjectPath) -> Option<u32> {
+    let nombre = format!(":{}", cliente_captura(ruta)?.replace('_', "."));
+    let nombre = zbus::names::BusName::try_from(nombre).ok()?;
+    zbus::fdo::DBusProxy::new(conexion)
+        .await
+        .ok()?
+        .get_connection_unix_process_id(nombre)
+        .await
+        .ok()
+}
+
+impl ConcesionCaptura {
+    fn corresponde(&self, ruta: &OwnedObjectPath, app_id: &str, ahora: std::time::Instant) -> bool {
+        cliente_captura(ruta) == Some(self.cliente.as_str())
+            && self.app_id == app_id
+            && ahora < self.vence
     }
 }
 
@@ -152,9 +154,7 @@ pub struct RespuestaConsentir {
     pub alto: u32,
     pub source_type: u32,
     pub posicion: Option<(i32, i32)>,
-    /// Lo que se puede recordar de la fuente elegida. `None` para una ventana
-    /// sin `app_id`: no habría forma de volver a encontrarla.
-    pub guardar: Option<FuenteGuardada>,
+    pub guardar: Option<String>,
 }
 
 /// El buzón compartido entre quien espera y quien contesta.
@@ -248,15 +248,22 @@ pub enum Aviso {
         app: String,
         app_id: String,
         tipos: u32,
-        /// La fuente de una sesión anterior que el portal pide restaurar.
-        restaurar: Option<FuenteGuardada>,
+        /// Identificador opaco de la concesión devuelta por el portal.
+        restaurar: Option<String>,
+        permitir_retomar: bool,
+        solicitante_pid: Option<u32>,
         /// La fuente elegida (`RespuestaConsentir`). Soltarlo sin contestar es la negativa.
         respuesta: Emisario<RespuestaConsentir>,
         /// Va tal cual al hilo de PipeWire, que contesta con el `node_id`.
         nodo: Emisario<u32>,
     },
     /// La aplicación cerró la sesión.
-    Cerrar { sesion: u32 },
+    Cerrar {
+        sesion: u32,
+    },
+    ClienteCerro {
+        sesion: u32,
+    },
     /// El portal canceló la interacción antes de que `Start` terminara.
     Cancelar { sesion: u32 },
     /// Un socket de PipeWire ya conectado para dárselo al cliente.
@@ -310,7 +317,7 @@ struct Seleccion {
     tipos: u32,
     /// `persist_mode`: 0 no recordar, 1 mientras la app viva, 2 hasta revocarlo.
     persistir: u32,
-    restaurar: Option<FuenteGuardada>,
+    restaurar: Option<String>,
 }
 
 struct SesionRegistrada {
@@ -421,7 +428,6 @@ impl ScreenCast {
     /// recordar la fuente o trae una de antes.
     // 0.1.0
     // modified 0.2.4 -- lee y almacena `types` por sesión
-    // modified 0.2.4 -- `persist_mode` y `restore_data`: OBS deja de preguntar la fuente al abrirse
     async fn select_sources(
         &self,
         _handle: ObjectPath<'_>,
@@ -444,6 +450,9 @@ impl ScreenCast {
             .and_then(|registrada| registrada.id_de(app_id));
         if let Some(sesion) = sesion {
             let seleccion = parsear_seleccion(&mut options);
+            if seleccion.tipos == 0 {
+                return (FALLO, HashMap::new());
+            }
             self.estado
                 .selecciones
                 .lock()
@@ -471,6 +480,7 @@ impl ScreenCast {
             return (FALLO, HashMap::new());
         }
         let ruta: OwnedObjectPath = session_handle.to_owned().into();
+        let solicitante_pid = pid_cliente_captura(conexion, &ruta).await;
         let Some(sesion) = self
             .estado
             .sesiones
@@ -484,20 +494,19 @@ impl ScreenCast {
         };
         // Se saca del mapa: un segundo `Start` sobre la misma sesión no está
         // en el protocolo, y así la sesión no arrastra lo pedido al cerrarse.
-        let Seleccion {
+        let Some(Seleccion {
             tipos,
-            persistir: _,
+            persistir,
             restaurar,
-        } = self
+        }) = self
             .estado
             .selecciones
             .lock()
             .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
             .remove(&sesion)
-            .unwrap_or(Seleccion {
-                tipos: TIPO_MONITOR,
-                ..Seleccion::default()
-            });
+        else {
+            return (FALLO, HashMap::new());
+        };
 
         let ruta_solicitud: OwnedObjectPath = handle.to_owned().into();
         let cancelada = Arc::new(AtomicBool::new(false));
@@ -523,7 +532,9 @@ impl ScreenCast {
             app,
             app_id: app_id.to_string(),
             tipos,
-            restaurar,
+            restaurar: restaurar.filter(|_| persistir != 0),
+            permitir_retomar: persistir != 0,
+            solicitante_pid,
             respuesta,
             nodo,
         }) {
@@ -539,7 +550,7 @@ impl ScreenCast {
         } else if let Some(resp) = respuesta_usuario {
             match espera_nodo.await {
                 Some(node_id) if !cancelada.load(Ordering::Acquire) => {
-                    respuesta_start(sesion, node_id, resp, 0)
+                    respuesta_start(sesion, node_id, resp, persistir)
                 }
                 Some(_) => {
                     self.estado.avisar(Aviso::Cerrar { sesion });
@@ -614,7 +625,7 @@ fn parsear_seleccion(options: &mut HashMap<String, OwnedValue>) -> Seleccion {
 /// no sea de BookOS o de esta versión se ignora y se pregunta como siempre,
 /// que es lo que pide la especificación para datos que no se entienden.
 // 0.2.4
-fn parsear_restauracion(valor: OwnedValue) -> Option<FuenteGuardada> {
+fn parsear_restauracion(valor: OwnedValue) -> Option<String> {
     let Value::Structure(estructura) = Value::from(valor) else {
         return None;
     };
@@ -624,7 +635,12 @@ fn parsear_restauracion(valor: OwnedValue) -> Option<FuenteGuardada> {
             Value::U32(VERSION_RESTAURAR),
             Value::Value(datos),
         ] if proveedor.as_str() == PROVEEDOR => match &**datos {
-            Value::Str(datos) => FuenteGuardada::leer(datos.as_str()),
+            Value::Str(datos)
+                if datos.len() == 36
+                    && datos.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+            {
+                Some(datos.as_str().to_owned())
+            }
             _ => None,
         },
         _ => None,
@@ -632,16 +648,11 @@ fn parsear_restauracion(valor: OwnedValue) -> Option<FuenteGuardada> {
 }
 
 fn parsear_tipos_fuente(options: &mut HashMap<String, OwnedValue>) -> u32 {
-    let pedido = options
+    options
         .remove("types")
         .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(TIPO_MONITOR);
-    let filtrados = pedido & TIPOS_DISPONIBLES;
-    if filtrados == 0 {
-        TIPO_MONITOR
-    } else {
-        filtrados
-    }
+        .unwrap_or(TIPO_MONITOR)
+        & TIPOS_DISPONIBLES
 }
 
 // 0.1.0
@@ -674,14 +685,13 @@ fn respuesta_start(
             return (FALLO, HashMap::new());
         }
     }
-    // `persist_mode` va siempre, también a 0: según la especificación, si se
-    // omite vale el que pidió la app, y una ventana sin `app_id` no deja nada
-    // con que restaurarla.
+    // Omitir el modo haría que el portal heredara el pedido por la app. La
+    // concesión de BookOS vive en memoria y solo sirve en esta conexión.
     let guardado = resp.guardar.as_ref().filter(|_| persistir != 0);
-    let persistido = if guardado.is_some() { persistir } else { 0 };
+    let persistido = u32::from(guardado.is_some());
     resultados.insert("persist_mode".to_string(), OwnedValue::from(persistido));
     if let Some(fuente) = guardado {
-        let datos = Value::from((PROVEEDOR, VERSION_RESTAURAR, Value::from(fuente.escribir())));
+        let datos = Value::from((PROVEEDOR, VERSION_RESTAURAR, Value::from(fuente.as_str())));
         resultados.insert(
             "restore_data".to_string(),
             OwnedValue::try_from(datos).expect("solo falla con descriptores y aquí no hay"),
@@ -801,12 +811,7 @@ impl Sesion {
                 .expect("el mutex de selecciones no se comparte con nada que entre en pánico")
                 .remove(&sesion);
             tracing::info!(sesion, "la aplicación cerró la sesión de captura");
-            // modified 0.2.0 -- `Cancelar` y no `Cerrar`: si la tarjeta de
-            // permiso de esta sesión sigue abierta, hay que retirarla. Vesktop
-            // cierra una sesión y abre otra en 65 ms; con la tarjeta vieja
-            // puesta, el `Start` nuevo fallaba por «un diálogo cada vez» y lo
-            // que se aceptaba era la sesión muerta: pantalla negra en Discord.
-            self.estado.avisar(Aviso::Cancelar { sesion });
+            self.estado.avisar(Aviso::ClienteCerro { sesion });
         }
         // Se retira la tarjeta de su ruta: si no, una sesión nueva con la misma
         // ruta —el portal las reutiliza— chocaría con esta.
@@ -2049,18 +2054,31 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             app_id,
             tipos,
             restaurar,
+            permitir_retomar,
+            solicitante_pid,
             respuesta,
             nodo,
         } => {
             consentir(
-                state, sesion, ruta, app, app_id, tipos, restaurar, respuesta, nodo,
+                state,
+                sesion,
+                ruta,
+                app,
+                app_id,
+                tipos,
+                restaurar,
+                permitir_retomar,
+                solicitante_pid,
+                respuesta,
+                nodo,
             );
         }
+        Aviso::ClienteCerro { sesion } => cancelar(state, sesion, false),
         Aviso::Cerrar { sesion } => {
             state.emisiones.quitar(sesion);
             crate::backend::actualizar_privacidad(state);
         }
-        Aviso::Cancelar { sesion } => cancelar(state, sesion),
+        Aviso::Cancelar { sesion } => cancelar(state, sesion, true),
         Aviso::Descriptor { sesion, respuesta } => {
             if !portal_desbloqueado(state)
                 || !state.emisiones.activas().iter().any(|e| e.sesion == sesion)
@@ -2231,7 +2249,7 @@ pub fn responder_elegir_app(
 }
 
 // 0.1.0
-fn cancelar(state: &mut crate::state::BookosComp, sesion: u32) {
+fn cancelar(state: &mut crate::state::BookosComp, sesion: u32, revocar: bool) {
     if state
         .consentimiento
         .as_ref()
@@ -2244,7 +2262,11 @@ fn cancelar(state: &mut crate::state::BookosComp, sesion: u32) {
         }
         state.needs_redraw = true;
     }
-    state.emisiones.quitar(sesion);
+    if revocar {
+        state.emisiones.quitar(sesion);
+    } else {
+        state.emisiones.cerrar_cliente(sesion);
+    }
     crate::backend::actualizar_privacidad(state);
 }
 
@@ -2310,7 +2332,9 @@ fn consentir(
     app: String,
     app_id: String,
     tipos: u32,
-    restaurar: Option<FuenteGuardada>,
+    restaurar: Option<String>,
+    permitir_retomar: bool,
+    solicitante_pid: Option<u32>,
     respuesta: Emisario<RespuestaConsentir>,
     nodo: Emisario<u32>,
 ) {
@@ -2344,7 +2368,7 @@ fn consentir(
         })
         .collect();
 
-    let permitir_pantallas = (tipos & TIPO_MONITOR) != 0 || (tipos & TIPOS_DISPONIBLES) == 0;
+    let permitir_pantallas = (tipos & TIPO_MONITOR) != 0;
     let permitir_ventanas = (tipos & TIPO_VENTANA) != 0;
 
     let mut ventanas = Vec::new();
@@ -2385,9 +2409,24 @@ fn consentir(
         }
     }
 
-    // Los datos de restauración v1 no prueban una concesión revocable.
-    let _ = restaurar;
-
+    let restaurada = restaurar.as_ref().and_then(|token| {
+        let ahora = std::time::Instant::now();
+        let concesiones = &mut state.emisiones.concesiones;
+        if !concesiones.get(token)?.corresponde(&ruta, &app_id, ahora) {
+            return None;
+        }
+        match concesiones.remove(token)?.fuente {
+            FuenteAutorizada::Pantalla(output) if permitir_pantallas => salidas
+                .iter()
+                .position(|o| *o == output)
+                .map(bookos_shell::FuenteCompartir::Pantalla),
+            FuenteAutorizada::Ventana { ventana, audio } if permitir_ventanas => ventanas
+                .iter()
+                .position(|w| *w == ventana)
+                .map(|indice| bookos_shell::FuenteCompartir::Ventana { indice, audio }),
+            _ => None,
+        }
+    });
     let consentimiento = crate::state::Consentimiento {
         sesion,
         ruta,
@@ -2397,7 +2436,12 @@ fn consentir(
         ventanas,
         solicitante_app_id: app_id,
         solicitante_app: app.clone(),
+        permitir_retomar,
+        solicitante_pid,
     };
+    if let Some(fuente) = restaurada {
+        return emitir(state, consentimiento, fuente);
+    }
     let Some(shell) = state.shell.as_mut() else {
         return;
     };
@@ -2462,15 +2506,16 @@ fn emitir(
             };
             let tamano = crate::captura::tamano_de(&output);
             let (ancho, alto) = (tamano.w.max(0) as u32, tamano.h.max(0) as u32);
-            let conector = output.name();
-            // modified 0.2.0 -- techo subido de 60 a 120 para que el panel de 120 Hz
-            // salga entero. Es el tope que se anuncia: el consumidor puede pedir menos
-            // (Discord se queda en 60).
+            let guardar = conceder_reanudacion(state, &consentimiento, || {
+                FuenteAutorizada::Pantalla(output.clone())
+            });
+            // El readback es síncrono: el refresco del panel no debe
+            // duplicar las copias a CPU y la carga del codificador.
             let fps = output
                 .current_mode()
                 .map(|modo| (modo.refresh as u32).div_ceil(1000))
                 .unwrap_or(60)
-                .clamp(1, 120);
+                .clamp(1, 60);
             let periodo = std::time::Duration::from_micros(1_000_000 / fps as u64);
 
             let Some(emisor) = state.emisiones.hilo() else {
@@ -2506,7 +2551,7 @@ fn emitir(
                 alto,
                 source_type: TIPO_MONITOR,
                 posicion: Some((loc.x, loc.y)),
-                guardar: Some(FuenteGuardada::Pantalla(conector)),
+                guardar,
             });
         }
         bookos_shell::FuenteCompartir::Ventana { indice, audio } => {
@@ -2530,14 +2575,15 @@ fn emitir(
             if geo.size.w <= 0 || geo.size.h <= 0 {
                 return;
             }
-            let scale = output.current_scale().fractional_scale();
+            let scale =
+                crate::emision::escala_ventana(geo.size, output.current_scale().fractional_scale());
             let ancho = ((geo.size.w as f64 * scale).round() as u32).max(2);
             let alto = ((geo.size.h as f64 * scale).round() as u32).max(2);
             let fps = output
                 .current_mode()
                 .map(|modo| (modo.refresh as u32).div_ceil(1000))
                 .unwrap_or(60)
-                .clamp(1, 120);
+                .clamp(1, 60);
             let periodo = std::time::Duration::from_micros(1_000_000 / fps as u64);
 
             let app_id = crate::handlers::app_id(&window).unwrap_or_default();
@@ -2545,11 +2591,11 @@ fn emitir(
                 .then(|| bookos_shell::nombre_de_app(&app_id))
                 .flatten()
                 .unwrap_or_else(|| nombre_legible(&app_id));
-            // Copia porque `app_id` se lo queda el objetivo de audio.
-            let guardar = (!app_id.is_empty()).then(|| FuenteGuardada::Ventana {
-                app_id: app_id.clone(),
-                audio,
-            });
+            let guardar =
+                conceder_reanudacion(state, &consentimiento, || FuenteAutorizada::Ventana {
+                    ventana: window.clone(),
+                    audio,
+                });
             let titulo = crate::handlers::titulo(&window).unwrap_or_default();
             let descripcion = if titulo.trim().is_empty() {
                 app_nombre.clone()
@@ -2566,6 +2612,7 @@ fn emitir(
                     app_id,
                     app_nombre,
                     solicitante_app_id: consentimiento.solicitante_app_id.clone(),
+                    solicitante_pid: consentimiento.solicitante_pid,
                 })
             } else {
                 None
@@ -2607,6 +2654,36 @@ fn emitir(
     }
 }
 
+/// La vista previa se cierra antes de arrancar la emisión. Su concesión
+/// solo permite retomar la misma fuente desde el mismo cliente del portal.
+fn conceder_reanudacion(
+    state: &mut crate::state::BookosComp,
+    consentimiento: &crate::state::Consentimiento,
+    fuente: impl FnOnce() -> FuenteAutorizada,
+) -> Option<String> {
+    if !consentimiento.permitir_retomar {
+        return None;
+    }
+    let cliente = cliente_captura(&consentimiento.ruta)?;
+    let token = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .inspect_err(|err| tracing::warn!("no se pudo generar la concesión de captura: {err}"))
+        .ok()?;
+    let token = token.trim().to_owned();
+    let ahora = std::time::Instant::now();
+    state.emisiones.concesiones.retain(|_, c| c.vence > ahora);
+    state.emisiones.concesiones.insert(
+        token.clone(),
+        ConcesionCaptura {
+            sesion: consentimiento.sesion,
+            cliente: cliente.to_owned(),
+            app_id: consentimiento.solicitante_app_id.clone(),
+            fuente: fuente(),
+            vence: ahora + std::time::Duration::from_secs(60),
+        },
+    );
+    Some(token)
+}
+
 /// Cierra limpiamente cualquier emisión cuya ventana se haya cerrado.
 pub fn purgar_emisiones_muertas(state: &mut crate::state::BookosComp) {
     let cerradas = state.emisiones.purgar_muertas();
@@ -2646,6 +2723,9 @@ pub fn sesion_cerrada(conexion: Option<&zbus::blocking::Connection>, ruta: &Owne
 // 0.1.0
 pub fn denegar_si_se_cerro(state: &mut crate::state::BookosComp) {
     let bloqueado = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
+    if bloqueado {
+        state.emisiones.concesiones.clear();
+    }
     if state.consentimiento.is_some() {
         let abierta = state
             .shell
@@ -3012,6 +3092,8 @@ mod pruebas {
             OwnedValue::try_from(Value::from(TIPO_VENTANA | 4u32)).expect("u32"),
         )]);
         assert_eq!(parsear_tipos_fuente(&mut ventana_y_virtual), TIPO_VENTANA);
+        let mut solo_virtual = HashMap::from([("types".to_string(), OwnedValue::from(4u32))]);
+        assert_eq!(parsear_tipos_fuente(&mut solo_virtual), 0);
 
         let mut ambos = HashMap::from([(
             "types".to_string(),
@@ -3063,74 +3145,67 @@ mod pruebas {
         assert!(!streams_win[0].1.contains_key("position"));
     }
 
-    /// Lo que se guarda en `Start` tiene que volver a leerse igual en el
-    /// `SelectSources` de la próxima vez, pasando por el mismo empaquetado
-    /// D-Bus que hace el portal al sacarlo del almacén de permisos.
     #[test]
-    fn la_fuente_guardada_vuelve_igual_en_la_siguiente_sesion() {
-        for fuente in [
-            FuenteGuardada::Pantalla("eDP-1".into()),
-            FuenteGuardada::Ventana {
-                app_id: "com.obsproject.Studio".into(),
-                audio: true,
-            },
-            FuenteGuardada::Ventana {
-                app_id: "raro:con:dos_puntos".into(),
-                audio: false,
-            },
-        ] {
-            let (codigo, resultados) = respuesta_start(
-                1,
-                7,
-                RespuestaConsentir {
-                    ancho: 2880,
-                    alto: 1800,
-                    source_type: TIPO_MONITOR,
-                    posicion: None,
-                    guardar: Some(fuente.clone()),
-                },
-                2,
-            );
-            assert_eq!(codigo, CORRECTO);
-            assert_eq!(
-                u32::try_from(resultados["persist_mode"].clone()).expect("u"),
-                2
-            );
-            let mut opciones = HashMap::from([
-                (
-                    "restore_data".to_string(),
-                    resultados["restore_data"].try_clone().expect("sin fd"),
-                ),
-                ("persist_mode".to_string(), OwnedValue::from(2u32)),
-            ]);
-            let seleccion = parsear_seleccion(&mut opciones);
-            assert_eq!(seleccion.persistir, 2);
-            assert_eq!(seleccion.restaurar, Some(fuente));
-        }
+    fn el_portal_puede_devolver_la_concesion_temporal_a_la_llamada_siguiente() {
+        let token = "38a22c51-8afa-4322-a085-e4464b840607";
+        let respuesta = RespuestaConsentir {
+            ancho: 1920,
+            alto: 1080,
+            source_type: TIPO_MONITOR,
+            posicion: None,
+            guardar: Some(token.into()),
+        };
+        let (_, sin_concesion) = respuesta_start(1, 7, respuesta.clone(), 0);
+        assert!(!sin_concesion.contains_key("restore_data"));
+
+        let (codigo, resultados) = respuesta_start(1, 7, respuesta, 2);
+        assert_eq!(codigo, CORRECTO);
+        assert_eq!(
+            u32::try_from(resultados["persist_mode"].clone()).expect("u32"),
+            1
+        );
+        let mut opciones = HashMap::from([
+            (
+                "restore_data".to_string(),
+                resultados["restore_data"].clone(),
+            ),
+            ("persist_mode".to_string(), OwnedValue::from(1u32)),
+        ]);
+        assert_eq!(
+            parsear_seleccion(&mut opciones).restaurar.as_deref(),
+            Some(token)
+        );
     }
 
     #[test]
-    fn sin_persistir_o_sin_app_id_no_se_guarda_nada() {
-        let pantalla = || RespuestaConsentir {
-            ancho: 1,
-            alto: 1,
-            source_type: TIPO_MONITOR,
-            posicion: None,
-            guardar: Some(FuenteGuardada::Pantalla("eDP-1".into())),
-        };
-        let (_, sin_persistir) = respuesta_start(1, 1, pantalla(), 0);
-        assert!(!sin_persistir.contains_key("restore_data"));
-
-        let ventana_anonima = RespuestaConsentir {
-            guardar: None,
-            ..pantalla()
-        };
-        let (_, anonima) = respuesta_start(1, 1, ventana_anonima, 2);
-        assert!(!anonima.contains_key("restore_data"));
-        assert_eq!(
-            u32::try_from(anonima["persist_mode"].clone()).expect("u"),
-            0
+    fn la_concesion_no_se_traspasa_a_otro_cliente_del_bus_y_caduca() {
+        let ahora = std::time::Instant::now();
+        let salida = smithay::output::Output::new(
+            "prueba".into(),
+            smithay::output::PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+            },
         );
+        let concesion = ConcesionCaptura {
+            sesion: 1,
+            cliente: "1_75".into(),
+            app_id: String::new(),
+            fuente: FuenteAutorizada::Pantalla(salida),
+            vence: ahora + std::time::Duration::from_secs(60),
+        };
+        let ruta = |cliente| {
+            OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/session/{cliente}/nueva"
+            ))
+            .expect("ruta de sesión válida")
+        };
+        assert!(concesion.corresponde(&ruta("1_75"), "", ahora));
+        assert!(!concesion.corresponde(&ruta("1_76"), "", ahora));
+        assert!(!concesion.corresponde(&ruta("1_75"), "otra.app", ahora));
+        assert!(!concesion.corresponde(&ruta("1_75"), "", concesion.vence));
     }
 
     /// Datos de otro backend (otra sesión de escritorio en la misma cuenta) o

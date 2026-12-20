@@ -27,7 +27,7 @@ use smithay::desktop::layer_map_for_output;
 use smithay::desktop::space::{ConstrainBehavior, ConstrainReference, constrain_space_element};
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::{Logical, Point, Rectangle, Scale};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use crate::cursor::OverlayElement;
@@ -404,6 +404,19 @@ pub fn escena(
     renderer: &mut GlesRenderer,
     output: &Output,
 ) -> Vec<OverlayElement> {
+    if !state.space.outputs().any(|o| o == output) {
+        let origen = state
+            .space
+            .outputs()
+            .find(|o| o.current_location() == output.current_location())
+            .cloned();
+        if let Some(origen) = origen {
+            let elementos = escena(state, renderer, &origen);
+            return elemento_proyeccion(renderer, &elementos, &origen, output)
+                .into_iter()
+                .collect();
+        }
+    }
     if state.salvapantallas.activo() {
         return state.salvapantallas.elementos(renderer, output);
     }
@@ -493,6 +506,115 @@ pub fn escena(
         }
     }
     elementos
+}
+
+pub(crate) fn textura_de_escena<
+    E: smithay::backend::renderer::element::RenderElement<GlesRenderer>,
+>(
+    renderer: &mut GlesRenderer,
+    elementos: &[E],
+    tamano: Size<i32, Physical>,
+    origen: Point<i32, Physical>,
+    escala: f64,
+) -> Result<
+    smithay::backend::renderer::gles::GlesTexture,
+    smithay::backend::renderer::gles::GlesError,
+> {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::{Bind, Color32F, Frame, Offscreen, Renderer};
+    use smithay::utils::Transform;
+
+    let mut textura = renderer.create_buffer(Fourcc::Abgr8888, (tamano.w, tamano.h).into())?;
+    {
+        let mut fb = renderer.bind(&mut textura)?;
+        let mut frame = renderer.render(&mut fb, tamano, Transform::Normal)?;
+        frame.clear(Color32F::BLACK, &[Rectangle::from_size(tamano)])?;
+        // El renderer recorta al framebuffer las ventanas que cruzan el borde.
+        for elemento in elementos.iter().rev() {
+            let mut dst = elemento.geometry(Scale::from(escala));
+            dst.loc -= origen;
+            let dano = [Rectangle::from_size(dst.size)];
+            if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &dano, &[]) {
+                tracing::debug!("un elemento no entró en la textura de la escena: {err}");
+            }
+        }
+        let _ = frame.finish()?;
+    }
+    Ok(textura)
+}
+
+fn encuadre_proyeccion(
+    fuente: Size<i32, Physical>,
+    destino: Size<i32, Physical>,
+) -> (f64, Point<i32, Physical>) {
+    let proporcion = destino.to_f64() / fuente.to_f64();
+    let escala = proporcion.x.min(proporcion.y);
+    let ajustado = fuente.to_f64().upscale(escala).to_i32_round::<i32>();
+    (
+        escala,
+        ((destino.w - ajustado.w) / 2, (destino.h - ajustado.h) / 2).into(),
+    )
+}
+
+fn elemento_proyeccion(
+    renderer: &mut GlesRenderer,
+    elementos: &[OverlayElement],
+    fuente: &Output,
+    destino: &Output,
+) -> Option<OverlayElement> {
+    use smithay::backend::renderer::Renderer;
+    use smithay::backend::renderer::element::texture::TextureRenderElement;
+    use smithay::utils::Transform;
+
+    let tamano_fuente = fuente
+        .current_transform()
+        .transform_size(fuente.current_mode()?.size);
+    let tamano_destino = destino
+        .current_transform()
+        .transform_size(destino.current_mode()?.size);
+    let escala_fuente = fuente.current_scale().fractional_scale();
+    let escala_destino = destino.current_scale().fractional_scale();
+    let origen_fuente = fuente
+        .current_location()
+        .to_f64()
+        .to_physical_precise_round(escala_fuente);
+    let (escala, margen) = encuadre_proyeccion(tamano_fuente, tamano_destino);
+    let posicion = destino
+        .current_location()
+        .to_f64()
+        .to_physical_precise_round(escala_destino)
+        + margen;
+    // Componer primero recorta al escritorio de origen y conserva su escala
+    // para las superficies Wayland, el cursor y el shell.
+    let textura = textura_de_escena(
+        renderer,
+        elementos,
+        tamano_fuente,
+        origen_fuente,
+        escala_fuente,
+    )
+    .inspect_err(
+        |err| tracing::warn!(salida = %destino.name(), "no se pudo componer la proyección: {err}"),
+    )
+    .ok()?;
+    let elemento = TextureRenderElement::from_static_texture(
+        Id::new(),
+        renderer.context_id(),
+        posicion.to_f64(),
+        textura,
+        1,
+        Transform::Normal,
+        None,
+        None,
+        None,
+        Some(vec![Rectangle::from_size(
+            (tamano_fuente.w, tamano_fuente.h).into(),
+        )]),
+        Kind::Unspecified,
+    );
+    Some(OverlayElement::Proyeccion(
+        RescaleRenderElement::from_element(elemento, posicion, escala / escala_destino),
+    ))
 }
 
 // No borrar la marca cuando no se usa el cristal: si el usuario lo muestra
@@ -3666,7 +3788,7 @@ fn capturar_ventana_offscreen(
     if geo.size.w <= 0 || geo.size.h <= 0 {
         return;
     }
-    let scale = output.current_scale().fractional_scale();
+    let scale = crate::emision::escala_ventana(geo.size, output.current_scale().fractional_scale());
     let tam_fisico: Size<i32, Physical> = (
         ((geo.size.w as f64 * scale).round() as i32).max(2),
         ((geo.size.h as f64 * scale).round() as i32).max(2),
@@ -5240,6 +5362,17 @@ pub fn watch_hardware(state: &mut BookosComp) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn la_proyeccion_centra_un_escritorio_mas_alto_en_un_monitor_mas_pequeno() {
+        let (escala, margen) = super::encuadre_proyeccion((2880, 1800).into(), (1920, 1080).into());
+        assert_eq!(escala, 0.6);
+        assert_eq!(margen, (96, 0).into());
+
+        let (escala, margen) = super::encuadre_proyeccion((1920, 1080).into(), (1280, 1024).into());
+        assert_eq!(escala, 2.0 / 3.0);
+        assert_eq!(margen, (0, 152).into());
+    }
+
     #[test]
     fn cristal_del_fondo_prepara_solo_el_ultimo_fotograma_cuando_se_usa() {
         use super::consumir_fondo_cristal_pendiente;

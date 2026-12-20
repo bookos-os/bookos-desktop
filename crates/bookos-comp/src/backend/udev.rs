@@ -395,10 +395,16 @@ pub fn run(
             shell.entrar_barras(std::time::Instant::now() + crate::arranque::RETRASO_BARRAS);
         }
     }
-    for salida in &salidas {
-        state
-            .space
-            .map_output(&salida.output, salida.output.current_location());
+    let mapa: Vec<_> = salidas
+        .iter()
+        .map(|s| (s.output.clone(), s.output.current_location()))
+        .collect();
+    let indice_principal = salidas
+        .iter()
+        .position(|s| s.id == principal_id)
+        .unwrap_or(0);
+    for (output, pos) in pantallas::salidas_del_escritorio(&mapa, indice_principal) {
+        state.space.map_output(output, *pos);
     }
     if let Some((vt, _)) = relevo {
         guardia_relevo.soltar();
@@ -1218,7 +1224,7 @@ fn censar(u: &Udev) -> Vec<Salida> {
     let Ok(recursos) = device.resource_handles() else {
         return Vec::new();
     };
-    recursos
+    let mut salidas: Vec<_> = recursos
         .connectors()
         .iter()
         .filter_map(|handle| device.get_connector(*handle, true).ok())
@@ -1279,7 +1285,23 @@ fn censar(u: &Udev) -> Vec<Salida> {
                 logico_alto,
             }
         })
-        .collect()
+        .collect();
+    // Ajustes usa estas medidas para poner el monitor vecino al borde del
+    // escritorio. La copia puede tener un modo físico de otro tamaño.
+    let mut origenes = std::collections::HashMap::new();
+    for salida in salidas
+        .iter()
+        .filter(|s| s.activa && s.principal)
+        .chain(salidas.iter().filter(|s| s.activa))
+    {
+        origenes
+            .entry((salida.x, salida.y))
+            .or_insert((salida.logico_ancho, salida.logico_alto));
+    }
+    for salida in salidas.iter_mut().filter(|s| s.activa) {
+        (salida.logico_ancho, salida.logico_alto) = origenes[&(salida.x, salida.y)];
+    }
+    salidas
 }
 
 fn puede_actualizar_en_vivo(
@@ -1956,7 +1978,9 @@ fn dibujar_salida(
         .current_location()
         .to_f64()
         .to_physical_precise_round(escala);
-    let permitido = bookos_shell::tema::cristal()
+    let en_escritorio = state.space.outputs().any(|o| o == &salida.output);
+    let permitido = en_escritorio
+        && bookos_shell::tema::cristal()
         && !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
         && !state.salvapantallas.activo();
     let estados_fuente = if permitido && let Some(contextual) = salida.contextual.as_mut() {
@@ -2087,11 +2111,14 @@ fn dibujar_salida(
         // a dar: deja de dibujar del todo hasta que otro evento mueva la
         // pantalla.
         enviar_frames(state, &salida.output, periodo);
+        if state.hay_offscreen_pendiente() {
+            crate::backend::servir_capturas(state, renderer, &salida.output);
+        }
         return;
     }
 
     let mut feedback = OutputPresentationFeedback::new(&salida.output);
-    for window in state.space.elements() {
+    for window in state.space.elements().filter(|_| en_escritorio) {
         window.with_surfaces(|surface, data| {
             update_surface_primary_scanout_output(
                 surface,
@@ -2172,13 +2199,22 @@ fn dibujar_salida(
     // Las capturas van al final, con la escena ya presentada, y componen su
     // propio buffer. Ver `backend::servir_capturas`.
     crate::backend::servir_capturas(state, renderer, &salida.output);
-    crate::backend::servir_captura_propia_con_escena(state, renderer, &salida.output, |renderer, escena| {
-        if permitido && let Some(contextual) = salida.contextual.as_mut() {
-            if let Err(err) = contextual.actualizar_en(renderer, &salida.output, escena, origen) {
-                tracing::warn!("la captura conserva el wallpaper: {err}");
-            }
-        }
-    });
+    if en_escritorio {
+        crate::backend::servir_captura_propia_con_escena(
+            state,
+            renderer,
+            &salida.output,
+            |renderer, escena| {
+                if permitido && let Some(contextual) = salida.contextual.as_mut() {
+                    if let Err(err) =
+                        contextual.actualizar_en(renderer, &salida.output, escena, origen)
+                    {
+                        tracing::warn!("la captura conserva el wallpaper: {err}");
+                    }
+                }
+            },
+        );
+    }
 }
 
 /// Pasa un instante del reloj de pared al monotónico, midiendo ahora el desfase

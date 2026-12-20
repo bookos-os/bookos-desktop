@@ -208,14 +208,15 @@ impl ColorCarpeta {
             titulo,
             color: color.map(str::to_string),
             icono: icono_carpeta(nombre, color),
-            marca: icono::desde_svg(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
-            ),
-            mas: icono::desde_svg(&format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="#{:02X}{:02X}{:02X}" stroke-width="2.4" stroke-linecap="round"/></svg>"##,
-                (tinta.r * 255.0) as u8,
-                (tinta.g * 255.0) as u8,
-                (tinta.b * 255.0) as u8,
+            marca: icono::desde_svg(include_str!("../../assets/iconos/comprobado.svg")),
+            mas: icono::desde_svg(&include_str!("../../assets/iconos/mas.svg").replace(
+                "#ffffff",
+                &format!(
+                    "#{:02X}{:02X}{:02X}",
+                    (tinta.r * 255.0) as u8,
+                    (tinta.g * 255.0) as u8,
+                    (tinta.b * 255.0) as u8,
+                ),
             )),
             sombra: sombra_rasterizada(Self::alto_para(false)),
             libre: None,

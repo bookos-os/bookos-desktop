@@ -109,8 +109,8 @@ struct Perfil {
 /// El rayo y el aviso de la pastilla de estado: `bolt` y
 /// `exclamation-triangle` de Heroicons Outline, con el trazo a 2,5 como pide el
 /// HIG para iconos de 14 px.
-const RAYO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z"/></svg>"##;
-const AVISO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z"/></svg>"##;
+const RAYO: &str = include_str!("../../assets/iconos/rayo.svg");
+const AVISO: &str = include_str!("../../assets/iconos/aviso.svg");
 
 /// Traduce la clave del daemon: rótulo, qué hace y color.
 // 0.1.0

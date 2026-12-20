@@ -258,6 +258,8 @@ pub struct Consentimiento {
     pub solicitante_app_id: String,
     /// Nombre legible de la app solicitante.
     pub solicitante_app: String,
+    pub permitir_retomar: bool,
+    pub solicitante_pid: Option<u32>,
 }
 
 /// Un rectángulo de la pantalla que hay que fotografiar, en lógicos.

@@ -1542,6 +1542,105 @@ pub(crate) fn pid_de(state: &BookosComp, window: &Window) -> Option<u32> {
 /// a un mensaje de Wayland: son las operaciones del escritorio, y los handlers
 /// del protocolo solo las invocan.
 impl BookosComp {
+    pub(crate) fn recuperar_ventanas(
+        &mut self,
+        anteriores: &[(String, Rectangle<i32, Logical>)],
+        principal: Rectangle<i32, Logical>,
+    ) {
+        let ventanas: Vec<_> = self
+            .space
+            .elements()
+            .filter_map(|w| Some((w.clone(), self.space.element_location(w)?)))
+            .collect();
+        let posicion = |state: &Self, w: &Window, loc: Point<i32, Logical>| {
+            let size = w.geometry().size;
+            let centro = loc + Point::from((size.w / 2, size.h / 2));
+            let origen = anteriores
+                .iter()
+                .find(|(_, area)| area.contains(centro))
+                .or_else(|| anteriores.iter().find(|(_, area)| area.contains(loc)));
+            let (pantalla, desplazamiento) = if let Some((nombre, area)) = origen {
+                let pantalla = state
+                    .space
+                    .outputs()
+                    .find(|o| o.name() == *nombre)
+                    .and_then(|o| state.space.output_geometry(o))
+                    .unwrap_or(principal);
+                if pantalla == *area {
+                    return loc;
+                }
+                (pantalla, pantalla.loc - area.loc)
+            } else if state.pantalla_en_punto(loc).is_some() {
+                return loc;
+            } else {
+                (principal, Point::default())
+            };
+            state.reencuadrar_en(w, loc + desplazamiento, desplazamiento, pantalla)
+        };
+        let mut recolocadas = false;
+        for (window, loc) in ventanas {
+            let nueva = posicion(self, &window, loc);
+            if nueva != loc {
+                self.space.map_element(window, nueva, false);
+                recolocadas = true;
+            } else if recolocadas {
+                // Volver a mapear sube la ventana dentro de su nivel de apilado.
+                self.space.raise_element(&window, false);
+            }
+        }
+        let mut minimizadas = std::mem::take(&mut self.minimizadas);
+        for (window, loc) in &mut minimizadas {
+            *loc = posicion(self, window, *loc);
+        }
+        self.minimizadas = minimizadas;
+        for (window, loc) in &mut self.minimizando {
+            if let Some(nueva) = self.space.element_location(window) {
+                *loc = nueva;
+            }
+        }
+    }
+
+    pub(crate) fn reencuadrar_en(
+        &self,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        desplazamiento: Point<i32, Logical>,
+        pantalla: Rectangle<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        let area = crate::decoracion::area_util_en(self, window, pantalla);
+        let estado = estado(window);
+        if let Some(mut previa) = estado.restaurar.get() {
+            previa.loc += desplazamiento;
+            previa.loc = encima_de(previa.size, previa, area);
+            estado.restaurar.set(Some(previa));
+        }
+        let destino = if completa(window) {
+            pantalla
+        } else if let Some(zona) = zona_de(window) {
+            zona.rect(area)
+        } else {
+            let size = window.geometry().size;
+            Rectangle::new(encima_de(size, Rectangle::new(loc, size), area), size)
+        };
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|config| {
+                config.bounds = Some(area.size);
+                if completa(window) || zona_de(window).is_some() {
+                    config.size = Some(destino.size);
+                }
+            });
+            toplevel.send_pending_configure();
+        }
+        if let Some(x11) = window.x11_surface()
+            && !x11.is_override_redirect()
+        {
+            let _ = x11.configure(destino);
+        }
+        // El muelle anterior apunta a coordenadas que ya no se pueden dibujar.
+        estado.desde.set(None);
+        destino.loc
+    }
+
     /// Lo que pide el usuario: alterna, lo recuerda para la aplicación y lo
     /// dice en pantalla. Sin el aviso no había forma de saber si el atajo había
     /// hecho algo —una ventana que ya estaba delante no cambia nada a la vista—

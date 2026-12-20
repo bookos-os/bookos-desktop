@@ -21,13 +21,12 @@
 
 use std::time::Instant;
 
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::ContextId;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::{Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::{Bind, ContextId, Frame, Offscreen, Renderer};
 use smithay::output::Output;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 
 use bookos_shell::tema;
 
@@ -61,32 +60,10 @@ impl Fundido {
             .current_location()
             .to_f64()
             .to_physical_precise_round(escala);
-        let mut foto = renderer
-            .create_buffer(Fourcc::Abgr8888, (fisico.w, fisico.h).into())
-            .inspect_err(|err| tracing::warn!("no se pudo crear la foto del tema: {err}"))
-            .ok()?;
-        let completo = Rectangle::from_size(fisico);
-        {
-            let mut fb = renderer.bind(&mut foto).ok()?;
-            let mut frame = renderer.render(&mut fb, fisico, Transform::Normal).ok()?;
-            frame
-                .clear(smithay::backend::renderer::Color32F::BLACK, &[completo])
+        let foto =
+            crate::backend::textura_de_escena(renderer, elementos, fisico, origen_fisico, escala)
+                .inspect_err(|err| tracing::warn!("no se pudo fotografiar el tema: {err}"))
                 .ok()?;
-            // De delante hacia atrás en la lista: se dibujan al revés.
-            for elemento in elementos.iter().rev() {
-                let mut dst = elemento.geometry(Scale::from(escala));
-                dst.loc -= origen_fisico;
-                let dano = [Rectangle::from_size(dst.size)];
-                if let Err(err) = elemento.draw(&mut frame, elemento.src(), dst, &dano, &[]) {
-                    tracing::debug!("algo no entró en la foto del tema: {err}");
-                }
-            }
-            // Como en el genio: la foto se dibuja después en este mismo
-            // contexto GL, que ya ordena las dos cosas.
-            let _ = frame
-                .finish()
-                .inspect_err(|err| tracing::warn!("no se pudo cerrar la foto del tema: {err}"));
-        }
         Some(Self {
             foto,
             id: Id::new(),

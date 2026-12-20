@@ -1547,25 +1547,16 @@ fn soltar_escondidas(state: &mut BookosComp) {
     }
 }
 
-/// Adopta las ventanas guardadas de las salidas que ya no están.
-///
-/// Al desenchufar un monitor, sus ventanas del escritorio activo las devuelve
-/// el `Space` —`unmap_output` no las pierde—, pero las de sus **otros**
-/// escritorios se quedaban aquí colgando: nadie las volvía a mapear nunca, así
-/// que el trabajo que hubiera ahí desaparecía hasta volver a enchufar ese
-/// monitor exacto. Ahora pasan al escritorio del mismo número de la salida que
-/// quede, reencuadradas dentro de ella: cambiar de escritorio las devuelve.
-///
-/// Se guarda **el escritorio activo** de la salida que se fue, sin embargo: si
-/// vuelve a enchufarse aparece donde estaba. Lo que no puede quedarse son las
-/// ventanas, que son trabajo.
-// 0.1.0
-// modified 0.1.1 -- adopta también lo apartado en la pantalla desenchufada
-pub fn adoptar_huerfanas(state: &mut crate::state::BookosComp) {
+/// Conserva el número de escritorio de las ventanas apartadas al desconectar
+/// su monitor. Si ese escritorio ya está a la vista en la pantalla principal,
+/// la ventana se mapea ahora para que no haya que salir y volver a entrar.
+pub fn adoptar_huerfanas(
+    state: &mut BookosComp,
+    destino: &str,
+    area: Rectangle<i32, Logical>,
+    anteriores: &[(String, Rectangle<i32, Logical>)],
+) {
     let vivas: Vec<String> = state.space.outputs().map(|o| o.name()).collect();
-    if vivas.is_empty() {
-        return;
-    }
     // Lo apartado por «mostrar el escritorio» en la pantalla que se fue se
     // trata como el resto de sus ventanas: pasa a sus guardadas y se adopta
     // con ellas, visible.
@@ -1593,51 +1584,25 @@ pub fn adoptar_huerfanas(state: &mut crate::state::BookosComp) {
         .filter(|n| !vivas.contains(n))
         .cloned()
         .collect();
-    // La que adopta: la principal, que es la que siempre existe.
-    let destino = vivas
-        .iter()
-        .find(|n| {
-            state
-                .space
-                .outputs()
-                .any(|o| o.name() == **n && o.current_location() == (0, 0).into())
-        })
-        .cloned()
-        .unwrap_or_else(|| vivas[0].clone());
-    let area = state
-        .space
-        .outputs()
-        .find(|o| o.name() == destino)
-        .and_then(|o| state.space.output_geometry(o));
-
+    let activo = state.escritorios.activo_en(destino);
     for muerta in muertas {
         let Some(listas) = state.escritorios.guardadas.remove(&muerta) else {
             continue;
         };
         let vacia = listas.iter().all(|l| l.is_empty());
+        let desplazamiento = anteriores
+            .iter()
+            .find(|(nombre, _)| *nombre == muerta)
+            .map_or(Point::default(), |(_, origen)| area.loc - origen.loc);
         for (i, lista) in listas.into_iter().enumerate() {
-            if lista.is_empty() {
-                continue;
-            }
-            // Reencuadrar: las coordenadas eran del monitor que ya no está y
-            // pueden ser negativas o caer más allá del que queda. Se recorta la
-            // esquina dentro del área de destino; el tamaño de la ventana lo
-            // arregla el cliente en su siguiente configure.
-            let recolocadas: Vec<Apartada> = lista
-                .into_iter()
-                .map(|(w, p)| match area {
-                    Some(r) => {
-                        let x = p.x.clamp(r.loc.x, r.loc.x + r.size.w - 1);
-                        let y = p.y.clamp(r.loc.y, r.loc.y + r.size.h - 1);
-                        (w, (x, y).into())
-                    }
-                    None => (w, p),
-                })
-                .collect();
-            let cuantos = state.escritorios.cuantos;
-            let destino_lista = state.escritorios.guardadas_de(&destino);
-            if let Some(hueco) = destino_lista.get_mut(i.min(cuantos - 1)) {
-                hueco.extend(recolocadas);
+            let i = i.min(state.escritorios.cuantos - 1);
+            for (window, loc) in lista {
+                let loc = state.reencuadrar_en(&window, loc + desplazamiento, desplazamiento, area);
+                if i == activo {
+                    state.space.map_element(window, loc, false);
+                } else {
+                    state.escritorios.guardadas_de(destino)[i].push((window, loc));
+                }
             }
         }
         if !vacia {

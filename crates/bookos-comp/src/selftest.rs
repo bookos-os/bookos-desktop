@@ -592,9 +592,11 @@ fn comprobar_activacion(state: &mut BookosComp) {
 // modified 0.2.4 -- segunda sesión que restaura la fuente de la primera sin tarjeta
 fn comprobar_compartir(state: &mut BookosComp) {
     tracing::info!("--- permiso de compartir pantalla ---");
+    let modo = std::env::var("BOOKOS_SELFTEST_COMPARTIR").unwrap_or_default();
+    let tipos = if modo == "ventana" { 2 } else { 1 };
 
     let (respuesta, espera) = crate::portal::promesa();
-    let (nodo, espera_nodo) = crate::portal::promesa();
+    let (nodo, _espera_vista_previa) = crate::portal::promesa();
     crate::portal::recibir(
         state,
         crate::portal::Aviso::Consentir {
@@ -605,8 +607,10 @@ fn comprobar_compartir(state: &mut BookosComp) {
             .expect("ruta D-Bus fija válida"),
             app: "Autotest".into(),
             app_id: String::new(),
-            tipos: 1,
+            tipos,
             restaurar: None,
+            permitir_retomar: true,
+            solicitante_pid: None,
             respuesta,
             nodo,
         },
@@ -636,11 +640,11 @@ fn comprobar_compartir(state: &mut BookosComp) {
     // buzón tiene el valor sin necesidad de esperar a nada.
     let guardada = match futuro_ya_resuelto(espera) {
         Some(r) => {
+            assert_eq!(r.source_type, tipos);
             tracing::info!(
                 ancho = r.ancho,
                 alto = r.alto,
                 source_type = r.source_type,
-                guardar = ?r.guardar,
                 "permiso concedido"
             );
             r.guardar
@@ -655,11 +659,10 @@ fn comprobar_compartir(state: &mut BookosComp) {
         return;
     }
 
-    // Una segunda sesión con lo que se guardó de la primera, como la que abre
-    // OBS al arrancar con un `restore_token`: no debe salir tarjeta y `Start`
-    // tiene que quedar contestado en el acto.
+    // Electron cierra el flujo de la vista previa antes de abrir el definitivo.
+    crate::portal::recibir(state, crate::portal::Aviso::ClienteCerro { sesion: 1 });
     let (respuesta, espera) = crate::portal::promesa();
-    let (nodo, _espera_nodo_restaurada) = crate::portal::promesa();
+    let (nodo, espera_nodo) = crate::portal::promesa();
     crate::portal::recibir(
         state,
         crate::portal::Aviso::Consentir {
@@ -670,15 +673,20 @@ fn comprobar_compartir(state: &mut BookosComp) {
             .expect("ruta D-Bus fija válida"),
             app: "Autotest".into(),
             app_id: String::new(),
-            tipos: 1,
+            tipos,
             restaurar: guardada,
+            permitir_retomar: true,
+            solicitante_pid: None,
             respuesta,
             nodo,
         },
     );
     let abierta = state.shell.as_ref().and_then(|s| s.emergente_nombre());
     match (abierta, futuro_ya_resuelto(espera)) {
-        (None, Some(r)) => tracing::info!(guardar = ?r.guardar, "fuente restaurada sin tarjeta"),
+        (None, Some(r)) => {
+            assert_eq!(r.source_type, tipos);
+            tracing::info!("fuente restaurada sin tarjeta");
+        }
         (abierta, r) => {
             tracing::error!(
                 ?abierta,
@@ -693,7 +701,7 @@ fn comprobar_compartir(state: &mut BookosComp) {
     // sin parar: es la única forma de enchufar un consumidor de verdad
     // (`gst-launch-1.0 pipewiresrc`) y mirar los píxeles, porque sin daño en la
     // pantalla no sale ni un fotograma, que es justo el diseño.
-    let queda = std::env::var("BOOKOS_SELFTEST_COMPARTIR").is_ok_and(|v| v == "queda");
+    let queda = matches!(modo.as_str(), "queda" | "ventana");
 
     // El identificador del nodo lo asigna PipeWire en su propio hilo, así que
     // no está en esta misma vuelta del bucle. Se mira un segundo después, que
@@ -2203,6 +2211,7 @@ fn comprobar_organizacion(state: &mut BookosComp, intento: u32) {
     );
     let origen = state.space.outputs().next().unwrap().clone();
     let posicion = state.space.element_location(window).unwrap();
+    escritorios::mover_ventana(state, otra, 1);
     state.enfocar(window);
     escritorios::mover_ventana(state, window, 1);
     assert!(state.space.element_location(window).is_none());
@@ -2250,14 +2259,75 @@ fn comprobar_organizacion(state: &mut BookosComp, intento: u32) {
         state.space.element_location(window),
         Some((-1280, 0).into())
     );
-    state.mover_a_monitor(window, &origen.name());
+    state.mover_a_monitor(otra, "selftest-monitor");
+    escritorios::mover_ventana(state, otra, 1);
+    assert!(state.space.element_location(otra).is_none());
+    let retirar_monitor = |state: &mut BookosComp| {
+        crate::pantallas::tras_aplicar(
+            state,
+            crate::pantallas::Aplicado {
+                salidas: state.pantallas.compartido.salidas(),
+                mapa: vec![(origen.clone(), origen.current_location())],
+                principal: 0,
+            },
+        );
+    };
+    retirar_monitor(state);
+    assert!(crate::ventanas::completa(window));
+    assert_eq!(
+        state.space.element_location(window),
+        Some(origen.current_location()),
+        "la ventana a pantalla completa ocupa la pantalla que queda"
+    );
+    assert_eq!(
+        escritorios::salida_de(state, otra).as_deref(),
+        Some(origen.name().as_str()),
+        "la ventana guardada en el escritorio activo aparece de inmediato"
+    );
     state.pantalla_completa(window, false);
-    state.space.unmap_output(&monitor);
+    assert_eq!(
+        escritorios::salida_de(state, window).as_deref(),
+        Some(origen.name().as_str()),
+        "salir de pantalla completa conserva una posición alcanzable"
+    );
+    state.space.map_output(&monitor, (-1280, 0));
+    state.mover_a_monitor(window, "selftest-monitor");
+    assert_eq!(
+        escritorios::salida_de(state, window).as_deref(),
+        Some("selftest-monitor"),
+        "la ventana recuperada se puede volver a mover"
+    );
+    state.mover_a_monitor(otra, "selftest-monitor");
+    crate::ventanas::minimizar(state, otra.clone());
+    retirar_monitor(state);
+    assert_eq!(
+        escritorios::salida_de(state, window).as_deref(),
+        Some(origen.name().as_str()),
+        "la ventana flotante vuelve a la pantalla que queda"
+    );
+    let posicion_minimizada = state
+        .minimizando
+        .iter()
+        .chain(&state.minimizadas)
+        .find(|(w, _)| w == otra)
+        .map(|(_, loc)| *loc)
+        .expect("la segunda ventana está minimizada o de camino al dock");
+    assert!(
+        state
+            .space
+            .output_geometry(&origen)
+            .is_some_and(|area| area.contains(posicion_minimizada)),
+        "la ventana minimizada guarda una posición visible al restaurar"
+    );
     state.alternar_encima(window);
     assert!(!crate::ventanas::siempre_encima(window));
     tracing::info!(
-        "BOOKOS_ORGANIZACION_OK: encima, foco, escritorios, monitor, maximizado y fullscreen"
+        "BOOKOS_ORGANIZACION_OK: foco, escritorios, traslado y recuperación al retirar un monitor"
     );
+    if std::env::var("BOOKOS_SELFTEST_ORGANIZAR").is_ok_and(|modo| modo == "captura") {
+        captura_multitarea(state);
+        return;
+    }
     state.loop_signal.stop();
 }
 

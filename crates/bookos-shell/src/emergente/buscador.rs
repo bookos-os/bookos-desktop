@@ -2061,9 +2061,7 @@ impl Buscador {
         let escala_sello = self.sello.valor().clamp(0.0, 1.2);
         let lado = ICONO * escala_sello;
         let visto_lado = (18.0 * escala_sello).max(1.0);
-        let visto = icono::desde_svg(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"##,
-        );
+        let visto = icono::desde_svg(include_str!("../../assets/iconos/comprobado.svg"));
         let visto: PanelElement<'a> = match visto {
             Icono::Svg(h) => iced_widget::svg(h)
                 .width(Length::Fixed(visto_lado))
@@ -3238,7 +3236,7 @@ fn atajos() -> Vec<Atajo> {
                 "Batería y perfil de rendimiento",
                 "Battery and performance profile",
             ),
-            "bateria-carga",
+            "bateria-propia-carga",
             &["energia", "bateria", "power", "battery", "rendimiento"],
             // El widget se llama «bateria»: con «energia», que era lo que
             // mandaba esto antes, el shell no encontraba tarjeta y no abría nada.
@@ -3309,7 +3307,7 @@ fn atajos() -> Vec<Atajo> {
             "Batería",
             "Battery",
             "bateria",
-            "bateria-100",
+            "bateria-propia-100",
             &["energia", "bateria", "power"],
         ),
         (
@@ -3650,13 +3648,13 @@ fn estado(consulta: &str) -> Option<Resultado> {
             valor: format!("{como}{restante}"),
             copiar: Some(pct),
             icono: insignia(if bat.charging {
-                "bateria-carga"
+                "bateria-propia-carga"
             } else if bat.percent > 60 {
-                "bateria-100"
+                "bateria-propia-100"
             } else if bat.percent > 20 {
-                "bateria-50"
+                "bateria-propia-50"
             } else {
-                "bateria-0"
+                "bateria-propia-0"
             }),
         });
     }

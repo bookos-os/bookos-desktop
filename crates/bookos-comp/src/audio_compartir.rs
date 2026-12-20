@@ -34,6 +34,7 @@ pub struct ObjetivoAudio {
     /// Quién pidió compartir pantalla (para no enlazar su propio audio salvo que
     /// el usuario esté compartiendo precisamente una ventana suya).
     pub solicitante_app_id: String,
+    pub solicitante_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +47,7 @@ pub(crate) struct InfoProceso {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InfoNodo {
     pub id: u32,
+    pub cliente: Option<u32>,
     pub serial: Option<String>,
     pub media_class: String,
     pub node_name: String,
@@ -321,6 +323,17 @@ pub(crate) fn es_bucle_escritorio_redirigible(
     })
 }
 
+fn pertenece_al_solicitante(
+    objetivo: &ObjetivoAudio,
+    nodo: &InfoNodo,
+    ancestros: impl FnOnce(u32) -> Vec<u32>,
+) -> bool {
+    if let (Some(solicitante), Some(pid)) = (objetivo.solicitante_pid, nodo.pid) {
+        return solicitante == pid || ancestros(pid).contains(&solicitante);
+    }
+    !objetivo.solicitante_app_id.is_empty() && objetivo.solicitante_app_id == nodo.app_id
+}
+
 /// Empareja puertos de salida de la aplicación con puertos de entrada del nodo virtual.
 pub(crate) fn emparejar_puertos(
     salida: &[&InfoPuerto],
@@ -397,6 +410,8 @@ pub struct GestorAudio {
 #[derive(Default)]
 struct EstadoGrafo {
     nodos: HashMap<u32, InfoNodo>,
+    clientes: HashMap<u32, (pw::client::ClientListener, pw::client::Client)>,
+    pid_clientes: HashMap<u32, u32>,
     puertos: HashMap<u32, InfoPuerto>,
     enlaces: HashMap<u32, InfoEnlace>,
     metadata_default: Option<(u32, pw::metadata::Metadata)>,
@@ -416,145 +431,186 @@ impl GestorAudio {
         let registry_bind = registry.clone();
         let core_add = core.clone();
 
-        let _reg_oyente = registry
-            .add_listener_local()
-            .global(move |obj| {
-                let Some(props) = obj.props else {
-                    return;
-                };
-                let relevante = {
-                    let mut g = estado_add.borrow_mut();
-                    match obj.type_ {
-                        pw::types::ObjectType::Node => {
-                            let media_class = props.get("media.class").unwrap_or("");
-                            if matches!(
-                                media_class,
-                                "Stream/Output/Audio"
-                                    | "Stream/Input/Audio"
-                                    | "Audio/Source/Virtual"
-                                    | "Audio/Sink"
-                            ) {
-                                let pid = props
-                                    .get("application.process.id")
-                                    .and_then(|s| s.parse::<u32>().ok());
-                                let info = InfoNodo {
-                                    id: obj.id,
-                                    serial: props.get("object.serial").map(str::to_string),
-                                    media_class: media_class.to_string(),
-                                    node_name: props.get("node.name").unwrap_or("").to_string(),
-                                    app_name: props
-                                        .get("application.name")
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    app_id: props
-                                        .get("application.id")
-                                        .or_else(|| props.get("pipewire.access.portal.app_id"))
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    process_binary: props
-                                        .get("application.process.binary")
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    pid,
-                                    capture_sink: props.get("stream.capture.sink") == Some("true"),
-                                    stream_monitor: props.get("stream.monitor") == Some("true"),
-                                    target_object: props
-                                        .get("target.object")
-                                        .unwrap_or("")
-                                        .to_string(),
-                                };
-                                g.nodos.insert(obj.id, info);
-                                !g.sesiones.is_empty()
-                            } else {
-                                false
-                            }
+        let _reg_oyente =
+            registry
+                .add_listener_local()
+                .global(move |obj| {
+                    let Some(props) = obj.props else {
+                        return;
+                    };
+                    if obj.type_ == pw::types::ObjectType::Client {
+                        if let Ok(cliente) = registry_bind.bind::<pw::client::Client, _>(obj) {
+                            let id = obj.id;
+                            let estado = Rc::downgrade(&estado_add);
+                            let core = core_add.clone();
+                            let oyente = cliente
+                                .add_listener_local()
+                                .info(move |info| {
+                                    let Some(estado) = estado.upgrade() else {
+                                        return;
+                                    };
+                                    let Some(pid) = info
+                                        .props()
+                                        .and_then(|props| props.get("pipewire.sec.pid"))
+                                        .and_then(|pid| pid.parse().ok())
+                                    else {
+                                        return;
+                                    };
+                                    let anterior = estado.borrow_mut().pid_clientes.insert(id, pid);
+                                    if anterior != Some(pid) {
+                                        reconciliar_estado(&core, &estado);
+                                    }
+                                })
+                                .register();
+                            estado_add
+                                .borrow_mut()
+                                .clientes
+                                .insert(id, (oyente, cliente));
                         }
-                        pw::types::ObjectType::Port => {
-                            if let Some(node_id) =
-                                props.get("node.id").and_then(|s| s.parse::<u32>().ok())
-                            {
-                                let info = InfoPuerto {
-                                    id: obj.id,
-                                    node_id,
-                                    direction: props
-                                        .get("port.direction")
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    channel: props.get("audio.channel").unwrap_or("").to_string(),
-                                    monitor: props.get("port.monitor") == Some("true"),
-                                };
-                                g.puertos.insert(obj.id, info);
-                                !g.sesiones.is_empty()
-                            } else {
-                                false
-                            }
-                        }
-                        pw::types::ObjectType::Link => {
-                            if let (
-                                Some(out_node),
-                                Some(out_port),
-                                Some(in_node),
-                                Some(in_port),
-                            ) = (
-                                props
-                                    .get("link.output.node")
-                                    .and_then(|s| s.parse::<u32>().ok()),
-                                props
-                                    .get("link.output.port")
-                                    .and_then(|s| s.parse::<u32>().ok()),
-                                props
-                                    .get("link.input.node")
-                                    .and_then(|s| s.parse::<u32>().ok()),
-                                props
-                                    .get("link.input.port")
-                                    .and_then(|s| s.parse::<u32>().ok()),
-                            ) {
-                                let info = InfoEnlace {
-                                    out_node,
-                                    out_port,
-                                    in_node,
-                                    in_port,
-                                };
-                                g.enlaces.insert(obj.id, info);
-                                !g.sesiones.is_empty()
-                            } else {
-                                false
-                            }
-                        }
-                        pw::types::ObjectType::Metadata => {
-                            if props.get("metadata.name") == Some("default")
-                                && let Ok(meta) =
-                                    registry_bind.bind::<pw::metadata::Metadata, _>(obj)
-                            {
-                                g.metadata_default = Some((obj.id, meta));
-                                !g.sesiones.is_empty()
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
+                        return;
                     }
-                };
-                if relevante {
-                    reconciliar_estado(&core_add, &estado_add);
-                }
-            })
-            .global_remove(move |id| {
-                let mut g = estado_rm.borrow_mut();
-                g.nodos.remove(&id);
-                g.puertos.remove(&id);
-                g.enlaces.remove(&id);
-                if g.metadata_default
-                    .as_ref()
-                    .is_some_and(|(meta_id, _)| *meta_id == id)
-                {
-                    g.metadata_default = None;
-                }
-                for sesion in g.sesiones.values_mut() {
-                    sesion.redirigidos.remove(&id);
-                }
-            })
-            .register();
+                    let relevante = {
+                        let mut g = estado_add.borrow_mut();
+                        match obj.type_ {
+                            pw::types::ObjectType::Node => {
+                                let media_class = props.get("media.class").unwrap_or("");
+                                if matches!(
+                                    media_class,
+                                    "Stream/Output/Audio"
+                                        | "Stream/Input/Audio"
+                                        | "Audio/Source/Virtual"
+                                        | "Audio/Sink"
+                                ) {
+                                    let pid = props
+                                        .get("application.process.id")
+                                        .and_then(|s| s.parse::<u32>().ok());
+                                    let info = InfoNodo {
+                                        id: obj.id,
+                                        cliente: props
+                                            .get("client.id")
+                                            .and_then(|s| s.parse().ok()),
+                                        serial: props.get("object.serial").map(str::to_string),
+                                        media_class: media_class.to_string(),
+                                        node_name: props.get("node.name").unwrap_or("").to_string(),
+                                        app_name: props
+                                            .get("application.name")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        app_id: props
+                                            .get("application.id")
+                                            .or_else(|| props.get("pipewire.access.portal.app_id"))
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        process_binary: props
+                                            .get("application.process.binary")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        pid,
+                                        capture_sink: props.get("stream.capture.sink")
+                                            == Some("true"),
+                                        stream_monitor: props.get("stream.monitor") == Some("true"),
+                                        target_object: props
+                                            .get("target.object")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    };
+                                    g.nodos.insert(obj.id, info);
+                                    !g.sesiones.is_empty()
+                                } else {
+                                    false
+                                }
+                            }
+                            pw::types::ObjectType::Port => {
+                                if let Some(node_id) =
+                                    props.get("node.id").and_then(|s| s.parse::<u32>().ok())
+                                {
+                                    let info = InfoPuerto {
+                                        id: obj.id,
+                                        node_id,
+                                        direction: props
+                                            .get("port.direction")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        channel: props
+                                            .get("audio.channel")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        monitor: props.get("port.monitor") == Some("true"),
+                                    };
+                                    g.puertos.insert(obj.id, info);
+                                    !g.sesiones.is_empty()
+                                } else {
+                                    false
+                                }
+                            }
+                            pw::types::ObjectType::Link => {
+                                if let (
+                                    Some(out_node),
+                                    Some(out_port),
+                                    Some(in_node),
+                                    Some(in_port),
+                                ) = (
+                                    props
+                                        .get("link.output.node")
+                                        .and_then(|s| s.parse::<u32>().ok()),
+                                    props
+                                        .get("link.output.port")
+                                        .and_then(|s| s.parse::<u32>().ok()),
+                                    props
+                                        .get("link.input.node")
+                                        .and_then(|s| s.parse::<u32>().ok()),
+                                    props
+                                        .get("link.input.port")
+                                        .and_then(|s| s.parse::<u32>().ok()),
+                                ) {
+                                    let info = InfoEnlace {
+                                        out_node,
+                                        out_port,
+                                        in_node,
+                                        in_port,
+                                    };
+                                    g.enlaces.insert(obj.id, info);
+                                    !g.sesiones.is_empty()
+                                } else {
+                                    false
+                                }
+                            }
+                            pw::types::ObjectType::Metadata => {
+                                if props.get("metadata.name") == Some("default")
+                                    && let Ok(meta) =
+                                        registry_bind.bind::<pw::metadata::Metadata, _>(obj)
+                                {
+                                    g.metadata_default = Some((obj.id, meta));
+                                    !g.sesiones.is_empty()
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        }
+                    };
+                    if relevante {
+                        reconciliar_estado(&core_add, &estado_add);
+                    }
+                })
+                .global_remove(move |id| {
+                    let mut g = estado_rm.borrow_mut();
+                    g.nodos.remove(&id);
+                    g.clientes.remove(&id);
+                    g.pid_clientes.remove(&id);
+                    g.puertos.remove(&id);
+                    g.enlaces.remove(&id);
+                    if g.metadata_default
+                        .as_ref()
+                        .is_some_and(|(meta_id, _)| *meta_id == id)
+                    {
+                        g.metadata_default = None;
+                    }
+                    for sesion in g.sesiones.values_mut() {
+                        sesion.redirigidos.remove(&id);
+                    }
+                })
+                .register();
 
         Ok(Self {
             _reg_oyente,
@@ -590,6 +646,8 @@ impl GestorAudio {
             "media.class" => "Audio/Source/Virtual",
             "audio.position" => "FL,FR",
             "monitor.passthrough" => "true",
+            "adapter.auto-port-config" => "{ mode = dsp monitor = true position = preserve }",
+            "priority.session" => "0",
             "object.linger" => "false",
         };
         let Ok(nodo_virtual) = core
@@ -658,7 +716,14 @@ fn reconciliar_estado(
     }
 
     let puertos = g.puertos.clone();
-    let nodos = g.nodos.clone();
+    let mut nodos = g.nodos.clone();
+    // Los flujos nativos de PipeWire pueden omitir application.process.id en
+    // el nodo. En su conexión el servidor sí publica el PID autenticado.
+    for nodo in nodos.values_mut() {
+        nodo.pid = nodo
+            .pid
+            .or_else(|| g.pid_clientes.get(&nodo.cliente?).copied());
+    }
     let enlaces = g.enlaces.clone();
     let activa_principal = g.activa_principal;
     let meta = g
@@ -750,7 +815,9 @@ fn reconciliar_estado(
                 if redirigidos.contains(&nodo.id) {
                     continue;
                 }
-                if es_bucle_escritorio_redirigible(nodo, &enlaces, &puertos, &nodos, &nombre_nodo) {
+                if es_bucle_escritorio_redirigible(nodo, &enlaces, &puertos, &nodos, &nombre_nodo)
+                    && pertenece_al_solicitante(&objetivo, nodo, ancestros_pid)
+                {
                     metadata.set_property(
                         nodo.id,
                         "target.object",
@@ -811,7 +878,16 @@ mod tests {
             app_id: "org.mozilla.firefox".into(),
             app_nombre: "Firefox".into(),
             solicitante_app_id: "vesktop".into(),
+            solicitante_pid: Some(2000),
         };
+        let captura = InfoNodo {
+            pid: Some(2001),
+            ..InfoNodo::default()
+        };
+        assert!(pertenece_al_solicitante(&objetivo, &captura, |_| vec![
+            2000
+        ]));
+        assert!(!pertenece_al_solicitante(&objetivo, &captura, |_| vec![1]));
 
         let mut nodos_por_pid = HashMap::new();
         nodos_por_pid.insert(

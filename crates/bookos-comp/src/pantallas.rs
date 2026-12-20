@@ -31,6 +31,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use smithay::output::Output;
+use smithay::utils::{Logical, Point};
 use zbus::zvariant::Type;
 
 /// Versión del contrato D-Bus. Sube cuando cambie la **forma** de los tipos,
@@ -184,10 +186,7 @@ pub struct Aplicado {
     pub salidas: Vec<Salida>,
     /// La salida de Smithay de cada pantalla encendida y dónde va en el
     /// escritorio, en píxeles lógicos.
-    pub mapa: Vec<(
-        smithay::output::Output,
-        smithay::utils::Point<i32, smithay::utils::Logical>,
-    )>,
+    pub mapa: Vec<(Output, Point<i32, Logical>)>,
     /// Índice dentro de `mapa` de la que lleva el panel y el dock.
     pub principal: usize,
 }
@@ -455,7 +454,7 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
         }
     }
 
-    let activas: Vec<&Peticion> = peticion.iter().filter(|p| p.activa).collect();
+    let mut activas: Vec<&Peticion> = peticion.iter().filter(|p| p.activa).collect();
     if activas.is_empty() {
         return Err(
             "una configuración sin ninguna pantalla encendida dejaría la sesión a ciegas".into(),
@@ -506,16 +505,18 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
         }
     }
 
-    // Solaparse a medias deja ventanas partidas entre dos pantallas y una zona
-    // muerta donde el ratón desaparece. Clonar —misma posición y mismo tamaño
-    // lógico— sí vale: es lo que se pide para proyectar.
+    // Las salidas con el mismo origen muestran el escritorio de la primera
+    // del grupo, con prioridad para la principal. Solo ese rectángulo cuenta
+    // al comprobar por dónde puede pasar el puntero.
+    activas.sort_by_key(|p| !p.principal);
+    let mut origenes = std::collections::HashSet::new();
+    activas.retain(|p| origenes.insert((p.x, p.y)));
     for (i, a) in activas.iter().enumerate() {
         let (aw, ah) = tamano_logico(a.ancho, a.alto, a.escala, &a.transformacion);
         for b in activas.iter().skip(i + 1) {
             let (bw, bh) = tamano_logico(b.ancho, b.alto, b.escala, &b.transformacion);
-            let clonadas = a.x == b.x && a.y == b.y && aw == bw && ah == bh;
             let solapan = a.x < b.x + bw && b.x < a.x + aw && a.y < b.y + bh && b.y < a.y + ah;
-            if solapan && !clonadas {
+            if solapan {
                 return Err(format!(
                     "«{}» y «{}» se solapan a medias; ponlas juntas o clónalas del todo",
                     a.id, b.id
@@ -528,7 +529,7 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
     // Un hueco entre dos rectángulos crea una salida a la que el puntero no
     // puede llegar de forma continua. Tocar solo una esquina tampoco sirve:
     // el paso tendría un único punto lógico y sería prácticamente imposible
-    // cruzarlo. Las salidas clonadas sí pertenecen al mismo grupo.
+    // cruzarlo.
     if activas.len() > 1 {
         let mut alcanzables = vec![false; activas.len()];
         alcanzables[0] = true;
@@ -564,10 +565,9 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
 fn salidas_conectadas(a: &Peticion, b: &Peticion) -> bool {
     let (aw, ah) = tamano_logico(a.ancho, a.alto, a.escala, &a.transformacion);
     let (bw, bh) = tamano_logico(b.ancho, b.alto, b.escala, &b.transformacion);
-    let clonadas = a.x == b.x && a.y == b.y && aw == bw && ah == bh;
     let borde_vertical = (a.x + aw == b.x || b.x + bw == a.x) && a.y < b.y + bh && b.y < a.y + ah;
     let borde_horizontal = (a.y + ah == b.y || b.y + bh == a.y) && a.x < b.x + bw && b.x < a.x + aw;
-    clonadas || borde_vertical || borde_horizontal
+    borde_vertical || borde_horizontal
 }
 
 /// Rellena lo que la petición no decide: si nadie se declaró principal, lo es
@@ -870,11 +870,18 @@ pub fn aplicar_modo_rapido(
     state: &mut crate::state::BookosComp,
     modo: bookos_shell::ModoProyeccion,
 ) -> Result<(), String> {
-    use bookos_shell::ModoProyeccion::*;
-    if modo == SinCambios {
+    if modo == bookos_shell::ModoProyeccion::SinCambios {
         return Ok(());
     }
     let salidas = state.pantallas.compartido.salidas();
+    aplicar(state, peticion_modo_rapido(&salidas, modo)?)
+}
+
+fn peticion_modo_rapido(
+    salidas: &[Salida],
+    modo: bookos_shell::ModoProyeccion,
+) -> Result<Vec<Peticion>, String> {
+    use bookos_shell::ModoProyeccion::*;
     if salidas.len() < 2 {
         return Err(bookos_shell::t(
             "No hay otra pantalla conectada",
@@ -884,7 +891,7 @@ pub fn aplicar_modo_rapido(
     }
     let principal = salidas.iter().position(|s| s.principal).unwrap_or(0);
     let externa = (0..salidas.len()).find(|&i| i != principal).unwrap();
-    let mut peticiones = peticion_de(&salidas);
+    let mut peticiones = peticion_de(salidas);
     let poner_modo = |p: &mut Peticion, s: &Salida| -> Result<(), String> {
         let m = s
             .modos
@@ -922,7 +929,7 @@ pub fn aplicar_modo_rapido(
             peticiones[externa].x = 0;
             peticiones[externa].y = 0;
         }
-        Extender => {
+        Duplicar | Extender => {
             peticiones[principal].activa = true;
             peticiones[principal].principal = true;
             peticiones[principal].x = 0;
@@ -934,45 +941,31 @@ pub fn aplicar_modo_rapido(
                 peticiones[principal].escala,
                 &peticiones[principal].transformacion,
             );
-            peticiones[externa].x = w;
+            peticiones[externa].x = if modo == Extender { w } else { 0 };
             peticiones[externa].y = 0;
-        }
-        Duplicar => {
-            let comun = salidas[principal]
-                .modos
-                .iter()
-                .find(|a| {
-                    salidas[externa]
-                        .modos
-                        .iter()
-                        .any(|b| a.ancho == b.ancho && a.alto == b.alto)
-                })
-                .ok_or_else(|| {
-                    bookos_shell::t(
-                        "Las pantallas no comparten una resolución para duplicar",
-                        "The displays don’t share a resolution to mirror",
-                    )
-                    .to_string()
-                })?;
-            for i in [principal, externa] {
-                peticiones[i].activa = true;
-                peticiones[i].ancho = comun.ancho;
-                peticiones[i].alto = comun.alto;
-                let m = salidas[i]
-                    .modos
-                    .iter()
-                    .find(|m| m.ancho == comun.ancho && m.alto == comun.alto)
-                    .unwrap();
-                peticiones[i].refresco_mhz = m.refresco_mhz;
-                peticiones[i].escala = 1.0;
-                peticiones[i].x = 0;
-                peticiones[i].y = 0;
-            }
-            peticiones[principal].principal = true;
         }
         SinCambios => unreachable!(),
     }
-    aplicar(state, peticiones)
+    Ok(peticiones)
+}
+
+pub(crate) fn salidas_del_escritorio(
+    mapa: &[(Output, Point<i32, Logical>)],
+    principal: usize,
+) -> impl Iterator<Item = &(Output, Point<i32, Logical>)> {
+    let principal = mapa.get(principal);
+    principal
+        .into_iter()
+        .chain(mapa.iter().enumerate().filter_map(move |(i, entrada)| {
+            let (_, pos) = entrada;
+            if principal.is_some_and(|(_, origen)| origen == pos)
+                || mapa[..i].iter().any(|(_, origen)| origen == pos)
+            {
+                None
+            } else {
+                Some(entrada)
+            }
+        }))
 }
 
 /// Reajusta el escritorio a un censo nuevo: dónde va cada salida, de qué tamaño
@@ -984,24 +977,30 @@ pub fn tras_aplicar(state: &mut crate::state::BookosComp, aplicado: Aplicado) {
         mapa,
         principal,
     } = aplicado;
+    let escritorio: Vec<_> = salidas_del_escritorio(&mapa, principal).collect();
 
-    // Las salidas que ya no están se desmapean antes de colocar las nuevas: si
-    // no, una pantalla apagada seguiría ocupando su hueco en el `Space` y las
-    // ventanas no volverían a la que queda encendida.
-    let vivas: Vec<_> = mapa.iter().map(|(o, _)| o.clone()).collect();
+    // Los objetos Output se recrean tras un modeset incluso para las pantallas
+    // que siguen encendidas. El nombre identifica las que se han apagado.
+    let anteriores: Vec<_> = state
+        .space
+        .outputs()
+        .filter_map(|o| Some((o.name(), state.space.output_geometry(o)?)))
+        .collect();
+    let recuperar = anteriores.is_empty()
+        || anteriores
+            .iter()
+            .any(|(nombre, _)| !escritorio.iter().any(|(viva, _)| viva.name() == *nombre));
+    if recuperar {
+        crate::escritorios::terminar_todos(state);
+    }
     for output in state.space.outputs().cloned().collect::<Vec<_>>() {
-        if !vivas.contains(&output) {
+        if !escritorio.iter().any(|(viva, _)| *viva == output) {
             state.space.unmap_output(&output);
         }
     }
-    for (output, pos) in &mapa {
+    for (output, pos) in escritorio {
         state.space.map_output(output, *pos);
     }
-    // Las ventanas guardadas de una pantalla que acaba de irse no pueden
-    // quedarse esperándola: pasan a la que queda. Va aquí, con el `Space` ya
-    // recolocado, porque el reencuadre necesita el área de destino de ahora.
-    crate::escritorios::adoptar_huerfanas(state);
-
     if let Some((output, _)) = mapa.get(principal) {
         let escala = output.current_scale().fractional_scale();
         let modo = output.current_mode().map(|m| m.size).unwrap_or_default();
@@ -1011,6 +1010,17 @@ pub fn tras_aplicar(state: &mut crate::state::BookosComp, aplicado: Aplicado) {
         if let Some(shell) = state.shell.as_mut() {
             shell.resize(modo.w.max(1) as u32, modo.h.max(1) as u32, escala as f32);
             shell.refresh();
+        }
+        if let Some(area) = state.space.output_geometry(output) {
+            if recuperar {
+                state.recuperar_ventanas(&anteriores, area);
+            }
+            crate::escritorios::adoptar_huerfanas(state, &output.name(), area, &anteriores);
+            if recuperar {
+                crate::multitarea::ajustar_areas(state);
+                state.actualizar_dock();
+                state.revisar_barras();
+            }
         }
         state.escala_forzada = Some(escala);
         state.broadcast_preferred_scale(escala);
@@ -1249,6 +1259,42 @@ mod pruebas {
         // Clonadas del todo sí: es lo que se pide para proyectar.
         b.x = 0;
         assert!(validar(&[salida("A"), salida("B")], &[a, b]).is_ok());
+    }
+
+    #[test]
+    fn proyectar_con_resoluciones_distintas_conserva_el_modo_de_cada_monitor() {
+        use bookos_shell::ModoProyeccion::{Duplicar, Extender};
+
+        let mut interna = salida("interna");
+        interna.escala = 2.0;
+        let mut externa = salida("externa");
+        externa.activa = false;
+        externa.principal = false;
+        externa.escala = 1.0;
+        externa.modos = vec![modo(1920, 1080, 60, false)];
+        let salidas = [interna, externa];
+
+        for (perfil, x_externa) in [(Duplicar, 0), (Extender, 1440)] {
+            let peticiones =
+                peticion_modo_rapido(&salidas, perfil).expect("ambas anuncian un modo");
+            assert_eq!((peticiones[0].ancho, peticiones[0].alto), (2880, 1800));
+            assert_eq!((peticiones[1].ancho, peticiones[1].alto), (1920, 1080));
+            assert_eq!(peticiones[1].x, x_externa);
+            assert!(validar(&salidas, &peticiones).is_ok());
+        }
+    }
+
+    #[test]
+    fn una_extension_toca_el_borde_del_escritorio_duplicado() {
+        let mut a = peticion("A");
+        a.escala = 2.0;
+        let mut b = peticion("B");
+        b.principal = false;
+        b.escala = 1.0;
+        let mut c = peticion("C");
+        c.principal = false;
+        c.x = 1440;
+        assert!(validar(&[salida("B"), salida("A"), salida("C")], &[b, a, c]).is_ok());
     }
 
     #[test]

@@ -53,6 +53,9 @@ smithay::render_elements! {
     Textura=smithay::backend::renderer::element::texture::TextureRenderElement<
         smithay::backend::renderer::gles::GlesTexture,
     >,
+    Proyeccion=RescaleRenderElement<smithay::backend::renderer::element::texture::TextureRenderElement<
+        smithay::backend::renderer::gles::GlesTexture,
+    >>,
     /// Shaders de píxeles: velo de captura, bandas y puntos del salvapantallas.
     Velo=smithay::backend::renderer::gles::element::PixelShaderElement,
     /// Un rectángulo de color, para el velo del launchpad. Va aparte porque

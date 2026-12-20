@@ -245,6 +245,28 @@ const PROPIOS: &[(&str, &[u8])] = &[
         "bateria-carga",
         include_bytes!("../assets/iconos/bateria-carga.svg"),
     ),
+    (
+        "bateria-propia-0",
+        include_bytes!("../assets/iconos/bateria-propia-0.svg"),
+    ),
+    (
+        "bateria-propia-50",
+        include_bytes!("../assets/iconos/bateria-propia-50.svg"),
+    ),
+    (
+        "bateria-propia-100",
+        include_bytes!("../assets/iconos/bateria-propia-100.svg"),
+    ),
+    (
+        "bateria-propia-carga",
+        include_bytes!("../assets/iconos/bateria-propia-carga.svg"),
+    ),
+    (
+        "flecha-derecha",
+        include_bytes!("../assets/iconos/flecha-derecha.svg"),
+    ),
+    ("huella", include_bytes!("../assets/iconos/huella.svg")),
+    ("rayo", include_bytes!("../assets/iconos/rayo.svg")),
     ("wifi", include_bytes!("../assets/iconos/wifi.svg")),
     ("cable", include_bytes!("../assets/iconos/cable.svg")),
     ("sin-red", include_bytes!("../assets/iconos/sin-red.svg")),
@@ -865,7 +887,16 @@ pub fn insignia(nombre: &str) -> Option<Icono> {
         "wifi" | "red" | "sin-red" | "bluetooth" | "launchpad" | "reiniciar"
         | "perfil-equilibrado" | "monitor" => "#2F75FF",
         // Batería y accesibilidad.
-        "bateria-0" | "bateria-50" | "bateria-100" | "bateria-carga" | "ojo" | "mantener"
+        "bateria-0"
+        | "bateria-50"
+        | "bateria-100"
+        | "bateria-carga"
+        | "bateria-propia-0"
+        | "bateria-propia-50"
+        | "bateria-propia-100"
+        | "bateria-propia-carga"
+        | "ojo"
+        | "mantener"
         | "perfil-ahorro" => "#86C100",
         "brillo" | "pantalla" => "#AFDD00",
         "notificaciones" | "emoji-clock" | "noche" | "salir" | "perfil-rendimiento" => "#FF9421",

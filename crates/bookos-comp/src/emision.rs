@@ -25,7 +25,7 @@
 //! así que el hilo de PipeWire devuelve el `Vec` vacío cuando termina con él y
 //! aquí se reutiliza.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,7 @@ pub struct Emisiones {
     /// evita llenar un canal ilimitado si el consumidor se atasca.
     pendientes: HashSet<u32>,
     activas: Vec<Emision>,
+    pub(crate) concesiones: HashMap<String, crate::portal::ConcesionCaptura>,
 }
 
 impl std::fmt::Debug for Emisiones {
@@ -104,6 +105,7 @@ impl Emisiones {
             libres: Vec::new(),
             pendientes: HashSet::new(),
             activas: Vec::new(),
+            concesiones: HashMap::new(),
         }
     }
 
@@ -127,6 +129,11 @@ impl Emisiones {
     /// Para una sesión y le dice al hilo que suelte el nodo.
     // 0.1.0
     pub fn quitar(&mut self, sesion: u32) {
+        self.concesiones.retain(|_, c| c.sesion != sesion);
+        self.cerrar_cliente(sesion);
+    }
+
+    pub fn cerrar_cliente(&mut self, sesion: u32) {
         self.activas.retain(|e| e.sesion != sesion);
         self.pendientes.remove(&sesion);
         if let Some(emisor) = self.emisor.as_ref() {
@@ -196,19 +203,14 @@ impl Emisiones {
             }
             let geo_mapeada = space.element_geometry(window);
             let pertenece_a_esta_salida = if geo_mapeada.is_some() {
-                let mut salidas = space.outputs_for_element(window);
-                if salidas.iter().any(|o| *o == *output) {
-                    if *salida_win != *output {
-                        *salida_win = output.clone();
-                    }
-                    true
-                } else if salidas.is_empty() {
-                    es_principal
-                } else {
-                    if !salidas.iter().any(|o| *o == *salida_win) {
-                        *salida_win = salidas.remove(0);
+                let salidas = space.outputs_for_element(window);
+                if let Some(primera) = salidas.first() {
+                    if !salidas.contains(&salida_win) {
+                        *salida_win = (*primera).clone();
                     }
                     *salida_win == *output
+                } else {
+                    es_principal
                 }
             } else {
                 es_principal
@@ -405,6 +407,12 @@ impl Emisiones {
     }
 }
 
+pub fn escala_ventana(tamano: Size<i32, Logical>, escala: f64) -> f64 {
+    // Limitar la lectura GPU a 1080p mantiene legible el contenido y deja
+    // margen al codificador incluso si el escritorio usa resolución HiDPI.
+    escala.min((1920.0 / f64::from(tamano.w)).min(1080.0 / f64::from(tamano.h)))
+}
+
 fn cursor_relativo_a_ventana(
     geo: Option<Rectangle<i32, Logical>>,
     puntero: Point<f64, Logical>,
@@ -455,6 +463,12 @@ fn marco_necesario(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn una_ventana_hidpi_se_compone_a_1080p_sin_deformarla() {
+        assert_eq!(escala_ventana((1440, 900).into(), 2.0), 1.2);
+        assert_eq!(escala_ventana((800, 600).into(), 1.0), 1.0);
+    }
 
     #[test]
     fn marco_necesario_rechaza_dimensiones_invalidas_desbordamiento_y_bufer_corto() {

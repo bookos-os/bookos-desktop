@@ -750,13 +750,13 @@ pub struct Bloqueo {
 
 /// Candado y flecha de Heroicons, macizos: el teñido sustituye el relleno.
 /// Compartidos con el greeter: es la misma fila de estado.
-pub const WIFI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M1.371 8.143c5.858-5.857 15.356-5.857 21.213 0a.75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.06 0c-4.98-4.979-13.053-4.979-18.032 0a.75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.182 3.182c4.1-4.1 10.749-4.1 14.85 0a.75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.062 0 8.25 8.25 0 0 0-11.667 0 .75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.204 3.182a6 6 0 0 1 8.486 0 .75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.061 0 3.75 3.75 0 0 0-5.304 0 .75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.182 3.182a1.5 1.5 0 0 1 2.122 0 .75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.061 0l-.53-.53a.75.75 0 0 1 0-1.06Z" clip-rule="evenodd"/></svg>"##;
-pub const ENCENDIDO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" d="M12 2.25a.75.75 0 0 1 .75.75v9a.75.75 0 0 1-1.5 0V3a.75.75 0 0 1 .75-.75ZM6.166 5.106a.75.75 0 0 1 0 1.06 8.25 8.25 0 1 0 11.668 0 .75.75 0 1 1 1.06-1.06c3.808 3.807 3.808 9.98 0 13.788-3.807 3.808-9.98 3.808-13.788 0-3.808-3.807-3.808-9.98 0-13.788a.75.75 0 0 1 1.06 0Z" clip-rule="evenodd"/></svg>"##;
+pub const WIFI: &str = include_str!("../assets/iconos/wifi.svg");
+pub const ENCENDIDO: &str = include_str!("../assets/iconos/apagar.svg");
 /// Candado y flecha.
-pub const CANDADO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 1.5a5.25 5.25 0 0 0-5.25 5.25v3a3 3 0 0 0-3 3v6.75a3 3 0 0 0 3 3h10.5a3 3 0 0 0 3-3v-6.75a3 3 0 0 0-3-3v-3c0-2.9-2.35-5.25-5.25-5.25Zm3.75 8.25v-3a3.75 3.75 0 1 0-7.5 0v3h7.5Z"/></svg>"##;
-pub const FLECHA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" clip-rule="evenodd" d="M12.97 3.97a.75.75 0 0 1 1.06 0l7.5 7.5a.75.75 0 0 1 0 1.06l-7.5 7.5a.75.75 0 1 1-1.06-1.06l6.22-6.22H3a.75.75 0 0 1 0-1.5h16.19l-6.22-6.22a.75.75 0 0 1 0-1.06Z"/></svg>"##;
+pub const CANDADO: &str = include_str!("../assets/iconos/bloquear.svg");
+pub const FLECHA: &str = include_str!("../assets/iconos/flecha-derecha.svg");
 /// Huella digital para el aviso biométrico bajo el campo.
-pub const HUELLA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#fff"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2.25a9.75 9.75 0 0 0-7.79 3.88.75.75 0 0 0 1.2.9 8.25 8.25 0 0 1 13.18 0 .75.75 0 1 0 1.2-.9A9.75 9.75 0 0 0 12 2.25Zm-5.4 6.2a6.75 6.75 0 0 1 10.8 0 .75.75 0 0 0 1.2-.9 8.25 8.25 0 0 0-13.2 0 .75.75 0 0 0 1.2.9Zm1.9 2.38a3.75 3.75 0 0 1 7 0 .75.75 0 1 0 1.38-.6 5.25 5.25 0 0 0-9.76 0 .75.75 0 0 0 1.38.6ZM12 9.75a2.25 2.25 0 0 0-2.25 2.25c0 2.5-.62 4.65-1.93 6.37a.75.75 0 1 0 1.2.9c1.49-1.96 2.23-4.4 2.23-7.27a.75.75 0 0 1 1.5 0c0 3.33-.86 6.26-2.55 8.53a.75.75 0 1 0 1.2.9c1.89-2.52 2.85-5.76 2.85-9.43A2.25 2.25 0 0 0 12 9.75Zm-4.5 2.25a4.5 4.5 0 0 1 9 0c0 2.94-.67 5.65-1.96 7.98a.75.75 0 1 0 1.32.72C17.27 18.14 18 15.17 18 12a6 6 0 0 0-12 0c0 1.98-.46 3.7-1.45 5.14a.75.75 0 1 0 1.24.84C6.95 16.27 7.5 14.27 7.5 12Z"/></svg>"##;
+pub const HUELLA: &str = include_str!("../assets/iconos/huella.svg");
 
 impl Bloqueo {
     // 0.1.0
@@ -3392,7 +3392,7 @@ impl Bloqueo {
 /// trazo. El sólido del sistema son dos flechas paralelas y, junto al del
 /// Player, parecía otro botón.
 // añadido en la 0.2.3
-const ALEATORIO_PLAYER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>"##;
+const ALEATORIO_PLAYER: &str = include_str!("../assets/iconos/solido/aleatorio.svg");
 
 fn svg_cacheado(svg: &'static str) -> &'static crate::icono::Icono {
     use std::collections::HashMap;
