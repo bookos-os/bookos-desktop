@@ -7,7 +7,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-greetd_ipc = { version = "0.10", features = ["sync-codec"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 bookos-shell = { path = "../bookos-shell" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "thread-pool", "svg", "image-without-codecs"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

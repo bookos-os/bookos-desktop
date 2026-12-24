@@ -4,9 +4,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Context;
-use greetd_ipc::codec::SyncCodec;
-use greetd_ipc::{Request, Response};
 use iced::futures::channel::oneshot;
+
+use crate::protocolo::{Request, Response, escribir, leer};
 
 type Trabajo = (
     Request,
@@ -90,9 +90,9 @@ fn intercambiar(
     if matches!(peticion, Request::CreateSession { .. }) {
         // greetd conserva la conversación si un cliente cierra el socket sin
         // cancelar. Un reintento debe empezar sin una sesión PAM pendiente.
-        Request::CancelSession.write_to(socket)?;
+        escribir(socket, &Request::CancelSession)?;
         anyhow::ensure!(
-            matches!(Response::read_from(socket)?, Response::Success),
+            matches!(leer::<Response>(socket)?, Response::Success),
             "{}",
             idioma.t(
                 "greetd no pudo cancelar la autenticación anterior",
@@ -100,13 +100,13 @@ fn intercambiar(
             )
         );
     }
-    peticion.write_to(socket).with_context(|| {
+    escribir(socket, peticion).with_context(|| {
         idioma.t(
             "No se pudo enviar la petición a greetd",
             "Couldn't send request to greetd",
         )
     })?;
-    Response::read_from(socket).with_context(|| {
+    leer::<Response>(socket).with_context(|| {
         idioma.t(
             "No se pudo recibir la respuesta de greetd",
             "Couldn't receive response from greetd",
@@ -131,32 +131,34 @@ pub fn iniciar_sesion(programa: &str, teclado: &str, locale: &str) -> Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use greetd_ipc::{AuthMessageType, ErrorType};
+    use crate::protocolo::{AuthMessageType, ErrorType};
 
     #[test]
     fn conserva_el_socket_durante_pam_y_el_arranque() -> anyhow::Result<()> {
         let (cliente, mut servidor) = UnixStream::pair()?;
         let hilo = std::thread::spawn(move || -> anyhow::Result<()> {
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CancelSession
             ));
-            Response::Success.write_to(&mut servidor)?;
+            escribir(&mut servidor, &Response::Success)?;
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CreateSession { username } if username == "eve"
             ));
-            Response::AuthMessage {
-                auth_message_type: AuthMessageType::Secret,
-                auth_message: "Contraseña:".into(),
-            }
-            .write_to(&mut servidor)?;
+            escribir(
+                &mut servidor,
+                &Response::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "Contraseña:".into(),
+                },
+            )?;
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::PostAuthMessageResponse { response: Some(valor) } if valor == "prueba"
             ));
-            Response::Success.write_to(&mut servidor)?;
-            match Request::read_from(&mut servidor)? {
+            escribir(&mut servidor, &Response::Success)?;
+            match leer::<Request>(&mut servidor)? {
                 Request::StartSession { cmd, env } => {
                     assert_eq!(cmd, ["/usr/local/bin/bookos-session"]);
                     assert!(env.contains(&"XDG_SESSION_TYPE=wayland".into()));
@@ -169,7 +171,7 @@ mod tests {
                 }
                 _ => panic!("solo se arranca una sesión autenticada"),
             }
-            Response::Success.write_to(&mut servidor)?;
+            escribir(&mut servidor, &Response::Success)?;
             Ok(())
         });
         let mut socket = Some(cliente);
@@ -217,29 +219,31 @@ mod tests {
         let (cliente, mut servidor) = UnixStream::pair()?;
         let hilo = std::thread::spawn(move || -> anyhow::Result<()> {
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CancelSession
             ));
-            Response::Success.write_to(&mut servidor)?;
+            escribir(&mut servidor, &Response::Success)?;
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CreateSession { .. }
             ));
-            Response::Error {
-                error_type: ErrorType::AuthError,
-                description: "Cuenta rechazada".into(),
-            }
-            .write_to(&mut servidor)?;
+            escribir(
+                &mut servidor,
+                &Response::Error {
+                    error_type: ErrorType::AuthError,
+                    description: "Cuenta rechazada".into(),
+                },
+            )?;
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CancelSession
             ));
-            Response::Success.write_to(&mut servidor)?;
+            escribir(&mut servidor, &Response::Success)?;
             assert!(matches!(
-                Request::read_from(&mut servidor)?,
+                leer::<Request>(&mut servidor)?,
                 Request::CreateSession { .. }
             ));
-            Response::Success.write_to(&mut servidor)?;
+            escribir(&mut servidor, &Response::Success)?;
             Ok(())
         });
         let mut socket = Some(cliente);

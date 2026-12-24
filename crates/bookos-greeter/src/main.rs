@@ -1,5 +1,6 @@
 mod ipc;
 mod lente;
+mod protocolo;
 mod sistema;
 mod usuarios;
 mod vista;
@@ -10,9 +11,9 @@ use std::time::{Duration, Instant};
 use bookos_shell::bloqueo::Peticion;
 use bookos_shell::tema::{self, Transicion};
 use bookos_shell::{Battery, Icono, Link, Network, Shell, Superficies};
-use greetd_ipc::{AuthMessageType, ErrorType, Request, Response};
 use iced::{Point, Size, Subscription, Task, Theme};
 
+use protocolo::{AuthMessageType, ErrorType, Request, Response};
 use sistema::{EstadoBateria, EstadoWifi, Idioma, RedWifi};
 use usuarios::Persona;
 
