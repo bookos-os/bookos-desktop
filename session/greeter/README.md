@@ -158,5 +158,5 @@ Antes de distribuirlo, comprueba allí contraseña correcta e incorrecta,
 cancelación, salida de BookOS y regreso al login, cambio a otra TTY y reinicio,
 y que apagar y suspender funcionan desde la cuenta `bookos-greeter`.
 
-Referencias: [protocolo de greetd](https://github.com/kennylevinsen/greetd/tree/master/greetd_ipc),
+Referencias: [protocolo de greetd, `greetd-ipc(7)`](https://man.archlinux.org/man/greetd-ipc.7.en),
 [Cage](https://github.com/cage-kiosk/cage).
