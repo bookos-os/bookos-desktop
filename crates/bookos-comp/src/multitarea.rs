@@ -11,9 +11,50 @@ use crate::ventanas::{self, Duena};
 
 const SEPARADOR: i32 = 8;
 
+/// Hasta dónde tiran del divisor los tercios y la mitad, en fracción del área.
+/// Con 0,06 quedan huecos entre uno y otro: quien quiera un 60/40 lo tiene.
+// añadido en la 0.2.4
+const IMAN: f64 = 0.06;
+
+/// Soltar el divisor más allá de aquí cierra la pareja y deja la otra sola.
+// añadido en la 0.2.4
+const FUERA: f64 = 0.12;
+
+// añadido en la 0.2.4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eje {
+    /// Una al lado de la otra.
+    Columnas,
+    /// Una encima de la otra.
+    Filas,
+}
+
+impl Eje {
+    fn largo(self, area: Rectangle<i32, Logical>) -> i32 {
+        match self {
+            Eje::Columnas => area.size.w,
+            Eje::Filas => area.size.h,
+        }
+    }
+
+    fn inicio(self, area: Rectangle<i32, Logical>) -> i32 {
+        match self {
+            Eje::Columnas => area.loc.x,
+            Eje::Filas => area.loc.y,
+        }
+    }
+
+    pub fn de(self, punto: Point<f64, Logical>) -> f64 {
+        match self {
+            Eje::Columnas => punto.x,
+            Eje::Filas => punto.y,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Disposicion {
-    Lados(f64),
+    Lados(Eje, f64),
     Pestanas(usize),
 }
 
@@ -26,10 +67,34 @@ pub struct Grupo {
     separador_id: smithay::backend::renderer::element::Id,
 }
 
+impl Grupo {
+    // añadido en la 0.2.4
+    fn paneles(&self, eje: Eje, proporcion: f64) -> [Rectangle<i32, Logical>; 2] {
+        reparto(
+            self.area,
+            eje,
+            proporcion,
+            [
+                minimo(&self.ventanas[0].0, eje),
+                minimo(&self.ventanas[1].0, eje),
+            ],
+        )
+    }
+}
+
+// añadido en la 0.2.4
+#[derive(Debug, Clone)]
+struct Separador {
+    ventana: Window,
+    desfase: f64,
+    del_cliente: bool,
+    movido: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Multitarea {
     grupos: Vec<Grupo>,
-    separador: Option<(Window, f64, bool)>,
+    separador: Option<Separador>,
     /// Los grupos lado a lado que se deshicieron al maximizar una de sus
     /// ventanas, con esa ventana. Al restaurarla se rehacen: sin esto había que
     /// volver a arrastrar la otra al borde.
@@ -63,6 +128,17 @@ pub fn agrupada(state: &BookosComp, window: &Window) -> bool {
     indice(state, window).is_some()
 }
 
+/// ¿Reparte la pantalla con otra, en vez de compartir pestañas?
+// añadido en la 0.2.4
+pub fn dividida(state: &BookosComp, window: &Window) -> bool {
+    indice(state, window).is_some_and(|i| {
+        matches!(
+            state.multitarea.grupos[i].disposicion,
+            Disposicion::Lados(..)
+        )
+    })
+}
+
 // 0.1.1
 pub fn misma_unidad(state: &BookosComp, a: &Window, b: &Window) -> bool {
     raiz(state, a) == raiz(state, b)
@@ -76,7 +152,7 @@ pub fn visible(state: &BookosComp, window: &Window) -> bool {
     };
     let grupo = &state.multitarea.grupos[i];
     match grupo.disposicion {
-        Disposicion::Lados(_) => true,
+        Disposicion::Lados(..) => true,
         Disposicion::Pestanas(activa) => grupo
             .ventanas
             .get(activa)
@@ -96,7 +172,14 @@ pub fn familia(state: &BookosComp, window: &Window) -> Vec<Window> {
 
 // 0.1.1
 pub fn candidata(state: &BookosComp, window: &Window) -> Option<Window> {
-    state
+    candidatas(state, window).into_iter().next()
+}
+
+/// Con quién puede compartir pantalla `window`, de la más reciente a la más
+/// antigua.
+// añadido en la 0.2.4
+pub fn candidatas(state: &BookosComp, window: &Window) -> Vec<Window> {
+    let mut ventanas: Vec<_> = state
         .space
         .elements()
         .filter(|w| w.alive() && ventanas::colocada(w) && !ventanas::completa(w))
@@ -104,12 +187,17 @@ pub fn candidata(state: &BookosComp, window: &Window) -> Option<Window> {
         .filter(|w| {
             crate::escritorios::salida_de(state, w) == crate::escritorios::salida_de(state, window)
         })
-        .max_by_key(|w| ventanas::enfocada_en(w))
         .cloned()
+        .collect();
+    ventanas.sort_by_key(|w| std::cmp::Reverse(ventanas::enfocada_en(w)));
+    ventanas
 }
 
+/// `otra` va primero —a la izquierda o arriba— y `window` después. Sin eje, en
+/// pestañas.
 // modified 0.1.1 -- la barra del grupo ya no se pone aquí, la decide recolocar
-pub fn unir(state: &mut BookosComp, window: &Window, otra: &Window, pestanas: bool) {
+// modificado en la 0.2.4 -- recibe el eje en vez de un booleano
+pub fn unir(state: &mut BookosComp, window: &Window, otra: &Window, eje: Option<Eje>) {
     if misma_unidad(state, window, otra) {
         return;
     }
@@ -135,10 +223,9 @@ pub fn unir(state: &mut BookosComp, window: &Window, otra: &Window, pestanas: bo
     for (w, _) in &miembros {
         ventanas::soltar_encaje(w);
     }
-    let disposicion = if pestanas || miembros.len() > 2 {
-        Disposicion::Pestanas(miembros.len() - 1)
-    } else {
-        Disposicion::Lados(0.5)
+    let disposicion = match eje {
+        Some(eje) if miembros.len() == 2 => Disposicion::Lados(eje, 0.5),
+        _ => Disposicion::Pestanas(miembros.len() - 1),
     };
     let area = state.work_area();
     state.multitarea.grupos.push(Grupo {
@@ -162,7 +249,7 @@ pub fn aparcar(state: &mut BookosComp, window: &Window) -> bool {
     };
     if !matches!(
         state.multitarea.grupos[i].disposicion,
-        Disposicion::Lados(_)
+        Disposicion::Lados(..)
     ) {
         return false;
     }
@@ -218,10 +305,77 @@ pub fn cambiar_disposicion(state: &mut BookosComp, window: &Window, pestanas: bo
     grupo.disposicion = if pestanas {
         Disposicion::Pestanas(0)
     } else {
-        Disposicion::Lados(0.5)
+        Disposicion::Lados(Eje::Columnas, 0.5)
     };
     recolocar(state, i);
     state.enfocar(window);
+}
+
+/// Lo que ofrece el divisor: repartir a partes iguales, cambiarlas de lado o
+/// girarlas. Las ventanas viajan a su sitio, porque lo que cambia es el orden.
+// añadido en la 0.2.4
+pub fn ordenar(state: &mut BookosComp, window: &Window, orden: bookos_shell::OrdenPareja) {
+    use bookos_shell::OrdenPareja;
+    let Some(i) = indice(state, window) else {
+        return;
+    };
+    let grupo = &mut state.multitarea.grupos[i];
+    let Disposicion::Lados(eje, p) = grupo.disposicion else {
+        return;
+    };
+    match orden {
+        OrdenPareja::Iguales => grupo.disposicion = Disposicion::Lados(eje, 0.5),
+        OrdenPareja::Intercambiar => grupo.ventanas.swap(0, 1),
+        OrdenPareja::Girar => {
+            let otro = match eje {
+                Eje::Columnas => Eje::Filas,
+                Eje::Filas => Eje::Columnas,
+            };
+            grupo.disposicion = Disposicion::Lados(otro, p);
+        }
+    }
+    let animar = state.efecto_escala();
+    recolocar_interno(state, i, animar);
+}
+
+// añadido en la 0.2.4
+pub fn zona_de_sitio(sitio: bookos_shell::SitioVentana) -> ventanas::Zona {
+    use bookos_shell::SitioVentana as S;
+    match sitio {
+        S::Completa => ventanas::Zona::Maxima,
+        S::Izquierda => ventanas::Zona::Izquierda,
+        S::Derecha => ventanas::Zona::Derecha,
+        S::Arriba => ventanas::Zona::Arriba,
+        S::Abajo => ventanas::Zona::Abajo,
+    }
+}
+
+/// La otra mitad de la pareja que tiene el foco.
+// añadido en la 0.2.4
+pub fn companera(state: &BookosComp) -> Option<Window> {
+    if state.multitarea.grupos.is_empty() {
+        return None;
+    }
+    let foco = raiz(state, &state.ventana_con_foco()?);
+    let grupo = &state.multitarea.grupos[indice(state, &foco)?];
+    match grupo.disposicion {
+        Disposicion::Lados(..) => grupo
+            .ventanas
+            .iter()
+            .map(|(w, _)| w)
+            .find(|w| **w != foco)
+            .cloned(),
+        Disposicion::Pestanas(_) => None,
+    }
+}
+
+/// El eje de la pareja de `window`, si está lado a lado o apilada.
+// añadido en la 0.2.4
+pub fn eje_de(state: &BookosComp, window: &Window) -> Option<Eje> {
+    match state.multitarea.grupos[indice(state, window)?].disposicion {
+        Disposicion::Lados(eje, _) => Some(eje),
+        Disposicion::Pestanas(_) => None,
+    }
 }
 
 // 0.1.1
@@ -249,7 +403,7 @@ pub fn sacar(state: &mut BookosComp, window: &Window) -> bool {
     if raiz(state, window) != *window
         || !matches!(
             state.multitarea.grupos[i].disposicion,
-            Disposicion::Lados(_)
+            Disposicion::Lados(..)
         )
     {
         return false;
@@ -311,7 +465,10 @@ pub fn pestanas(state: &BookosComp, window: &Window) -> (Vec<String>, usize) {
         grupo
             .ventanas
             .iter()
-            .map(|(w, _)| crate::handlers::titulo(w).unwrap_or_else(|| "Aplicación".into()))
+            .map(|(w, _)| {
+                crate::handlers::titulo(w)
+                    .unwrap_or_else(|| bookos_shell::t("Aplicación", "Application").into())
+            })
             .collect(),
         activa,
     )
@@ -342,46 +499,77 @@ pub fn pulsar_pestana(state: &mut BookosComp, window: &Window, x: f64) -> bool {
     true
 }
 
+/// Lo mínimo que admite la ventana a lo largo del eje, con su barra de título
+/// si van apiladas: ahí la barra sale del alto de su mitad.
 // 0.1.1
-fn min_ancho(window: &Window) -> i32 {
-    if let Some(x11) = window.x11_surface() {
-        return x11.min_size().map_or(120, |s| s.w.max(120));
-    }
-    use smithay::wayland::compositor::with_states;
-    use smithay::wayland::shell::xdg::SurfaceCachedState;
-    window.wl_surface().map_or(120, |s| {
-        with_states(&s, |states| {
-            states
-                .cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .min_size
-                .w
-                .max(120)
+// modificado en la 0.2.4 -- también de alto
+fn minimo(window: &Window, eje: Eje) -> i32 {
+    let min = if let Some(x11) = window.x11_surface() {
+        x11.min_size().map(|s| (s.w, s.h))
+    } else {
+        use smithay::wayland::compositor::with_states;
+        use smithay::wayland::shell::xdg::SurfaceCachedState;
+        window.wl_surface().map(|s| {
+            with_states(&s, |states| {
+                let min = states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .min_size;
+                (min.w, min.h)
+            })
         })
-    })
+    };
+    let (w, h) = min.unwrap_or_default();
+    match eje {
+        Eje::Columnas => w.max(120),
+        Eje::Filas if crate::decoracion::decorada(window) => h.max(120) + crate::decoracion::ALTO,
+        Eje::Filas => h.max(120),
+    }
 }
 
 // 0.1.1
+// modificado en la 0.2.4 -- reparte en columnas o en filas
 fn reparto(
     area: Rectangle<i32, Logical>,
+    eje: Eje,
     proporcion: f64,
     minimos: [i32; 2],
 ) -> [Rectangle<i32, Logical>; 2] {
-    let ancho = (area.size.w - SEPARADOR).max(2);
-    let (minimo, maximo) = if minimos[0] + minimos[1] <= ancho {
-        (minimos[0].max(1), (ancho - minimos[1]).min(ancho - 1))
+    let largo = (eje.largo(area) - SEPARADOR).max(2);
+    let (minimo, maximo) = if minimos[0] + minimos[1] <= largo {
+        (minimos[0].max(1), (largo - minimos[1]).min(largo - 1))
     } else {
-        (ancho / 2, ancho / 2)
+        (largo / 2, largo / 2)
     };
-    let izquierda = ((ancho as f64 * proporcion).round() as i32).clamp(minimo, maximo);
-    [
-        Rectangle::new(area.loc, (izquierda, area.size.h).into()),
-        Rectangle::new(
-            (area.loc.x + izquierda + SEPARADOR, area.loc.y).into(),
-            (ancho - izquierda, area.size.h).into(),
-        ),
-    ]
+    let primera = ((largo as f64 * proporcion).round() as i32).clamp(minimo, maximo);
+    let resto = largo - primera;
+    match eje {
+        Eje::Columnas => [
+            Rectangle::new(area.loc, (primera, area.size.h).into()),
+            Rectangle::new(
+                (area.loc.x + primera + SEPARADOR, area.loc.y).into(),
+                (resto, area.size.h).into(),
+            ),
+        ],
+        Eje::Filas => [
+            Rectangle::new(area.loc, (area.size.w, primera).into()),
+            Rectangle::new(
+                (area.loc.x, area.loc.y + primera + SEPARADOR).into(),
+                (area.size.w, resto).into(),
+            ),
+        ],
+    }
+}
+
+/// Dónde se asienta el divisor al soltarlo: tercios y mitad tiran de él cuando
+/// se queda cerca, y fuera de ahí respeta el sitio exacto.
+// añadido en la 0.2.4
+fn asentar(proporcion: f64) -> f64 {
+    [1.0 / 3.0, 0.5, 2.0 / 3.0]
+        .into_iter()
+        .find(|p| (proporcion - p).abs() <= IMAN)
+        .unwrap_or(proporcion)
 }
 
 // modified 0.1.1 -- barra del grupo solo con pestañas; lado a lado cada ventana lleva la suya
@@ -394,15 +582,7 @@ fn recolocar_interno(state: &mut BookosComp, i: usize, animar: bool) {
     let grupo = &state.multitarea.grupos[i];
     let destinos: Vec<_> = match grupo.disposicion {
         Disposicion::Pestanas(_) => vec![grupo.area; grupo.ventanas.len()],
-        Disposicion::Lados(p) => reparto(
-            grupo.area,
-            p,
-            [
-                min_ancho(&grupo.ventanas[0].0),
-                min_ancho(&grupo.ventanas[1].0),
-            ],
-        )
-        .to_vec(),
+        Disposicion::Lados(eje, p) => grupo.paneles(eje, p).to_vec(),
     };
     // La barra del grupo solo hace falta con pestañas, que es donde viven.
     // Lado a lado cada ventana ya trae la suya —la de Firefox, la de GTK o la
@@ -476,7 +656,22 @@ pub fn separador_en(state: &BookosComp, punto: Point<f64, Logical>) -> Option<Wi
     separador_en_con_holgura(state, punto, 0.0)
 }
 
-/// Igual que [`separador_en`], ampliando la zona de agarre horizontal en `holgura`
+/// El hueco que deja la primera ventana antes de la segunda.
+// añadido en la 0.2.4
+fn ranura(eje: Eje, primera: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    match eje {
+        Eje::Columnas => Rectangle::new(
+            (primera.loc.x + primera.size.w, primera.loc.y).into(),
+            (SEPARADOR, primera.size.h).into(),
+        ),
+        Eje::Filas => Rectangle::new(
+            (primera.loc.x, primera.loc.y + primera.size.h).into(),
+            (primera.size.w, SEPARADOR).into(),
+        ),
+    }
+}
+
+/// Igual que [`separador_en`], ampliando la zona de agarre en `holgura`
 /// píxeles por cada lado (útil para dedos en pantalla táctil).
 pub fn separador_en_con_holgura(
     state: &BookosComp,
@@ -492,16 +687,18 @@ pub fn separador_en_con_holgura(
     for w in state.space.elements().rev().filter(|w| visible(state, w)) {
         if let Some(i) = indice(state, w) {
             let g = &state.multitarea.grupos[i];
-            if let Disposicion::Lados(p) = g.disposicion {
-                let [izq, _] = reparto(
-                    g.area,
-                    p,
-                    [min_ancho(&g.ventanas[0].0), min_ancho(&g.ventanas[1].0)],
-                );
-                let rect = Rectangle::new(
-                    (izq.loc.x + izq.size.w - h, izq.loc.y).into(),
-                    (SEPARADOR + h * 2, izq.size.h).into(),
-                );
+            if let Disposicion::Lados(eje, p) = g.disposicion {
+                let mut rect = ranura(eje, g.paneles(eje, p)[0]);
+                match eje {
+                    Eje::Columnas => {
+                        rect.loc.x -= h;
+                        rect.size.w += h * 2;
+                    }
+                    Eje::Filas => {
+                        rect.loc.y -= h;
+                        rect.size.h += h * 2;
+                    }
+                }
                 if rect.to_f64().contains(punto) {
                     return Some(g.ventanas[0].0.clone());
                 }
@@ -533,35 +730,96 @@ pub fn empezar_separador_tactil(state: &mut BookosComp, punto: Point<f64, Logica
     let Some(w) = separador_en_con_holgura(state, punto, 24.0) else {
         return false;
     };
-    empezar_redimension_en(state, &w, punto.x, false)
+    empezar_redimension_en(state, &w, punto, false)
 }
 
 // 0.1.1
 pub fn seguir_separador(state: &mut BookosComp) -> bool {
-    let Some((w, desfase, _)) = state.multitarea.separador.clone() else {
+    let Some(Separador {
+        ventana, desfase, ..
+    }) = state.multitarea.separador.clone()
+    else {
         return false;
     };
-    let Some(i) = indice(state, &w) else {
+    let Some(i) = indice(state, &ventana) else {
         state.multitarea.separador = None;
         return false;
     };
     let grupo = &mut state.multitarea.grupos[i];
-    grupo.disposicion = Disposicion::Lados(
-        (state.pointer_location.x - desfase - grupo.area.loc.x as f64)
-            / (grupo.area.size.w - SEPARADOR).max(1) as f64,
-    );
+    let Disposicion::Lados(eje, _) = grupo.disposicion else {
+        return false;
+    };
+    let proporcion = (eje.de(state.pointer_location) - desfase - eje.inicio(grupo.area) as f64)
+        / (eje.largo(grupo.area) - SEPARADOR).max(1) as f64;
+    grupo.disposicion = Disposicion::Lados(eje, proporcion);
+    if let Some(s) = state.multitarea.separador.as_mut() {
+        s.movido = true;
+    }
     recolocar(state, i);
     true
 }
 
+/// Suelta el divisor donde esté, sin asentarlo: un gesto cancelado no decide
+/// nada. Ver [`soltar_divisor`].
 // 0.1.1
 pub fn soltar(state: &mut BookosComp) -> bool {
     state
         .multitarea
         .separador
         .take()
-        .is_some_and(|(_, _, del_cliente)| !del_cliente)
+        .is_some_and(|s| !s.del_cliente)
         | std::mem::take(&mut state.multitarea.clic_consumido)
+}
+
+/// Cómo acabó el gesto sobre el divisor.
+// añadido en la 0.2.4
+pub enum Suelta {
+    /// No había divisor ni clic que consumir.
+    Nada,
+    Consumida,
+    /// Se pulsó sin moverlo: toca enseñar sus opciones.
+    Pulsado(Window),
+}
+
+/// Termina el arrastre del divisor: lo asienta en un tercio o la mitad si está
+/// cerca y, si se llevó hasta el borde, deshace la pareja y deja la otra sola.
+// añadido en la 0.2.4
+pub fn soltar_divisor(state: &mut BookosComp) -> Suelta {
+    let separador = state.multitarea.separador.clone();
+    let consumida = soltar(state);
+    let Some(s) = separador else {
+        return if consumida {
+            Suelta::Consumida
+        } else {
+            Suelta::Nada
+        };
+    };
+    if !s.movido {
+        return if s.del_cliente {
+            Suelta::Nada
+        } else {
+            Suelta::Pulsado(s.ventana)
+        };
+    }
+    if let Some(i) = indice(state, &s.ventana) {
+        let grupo = &mut state.multitarea.grupos[i];
+        if let Disposicion::Lados(eje, p) = grupo.disposicion {
+            if !(FUERA..=1.0 - FUERA).contains(&p) {
+                let queda = grupo.ventanas[usize::from(p < FUERA)].0.clone();
+                state.encajar(&queda, ventanas::Zona::Maxima);
+                state.enfocar(&queda);
+            } else {
+                grupo.disposicion = Disposicion::Lados(eje, asentar(p));
+                let animar = state.efecto_escala();
+                recolocar_interno(state, i, animar);
+            }
+        }
+    }
+    if consumida {
+        Suelta::Consumida
+    } else {
+        Suelta::Nada
+    }
 }
 
 // 0.1.1
@@ -609,10 +867,14 @@ pub fn purgar(state: &mut BookosComp) {
         }
         false
     });
-    if let Some((ref w, _, _)) = state.multitarea.separador
+    if let Some(Separador { ventana: ref w, .. }) = state.multitarea.separador
         && (!w.alive()
-            || indice(state, w)
-                .is_none_or(|i| !matches!(state.multitarea.grupos[i].disposicion, Disposicion::Lados(_))))
+            || indice(state, w).is_none_or(|i| {
+                !matches!(
+                    state.multitarea.grupos[i].disposicion,
+                    Disposicion::Lados(..)
+                )
+            }))
     {
         state.multitarea.separador = None;
     }
@@ -643,13 +905,13 @@ pub fn ajustar_monitor(state: &mut BookosComp, window: &Window, nombre: &str) {
 
 // 0.1.1
 pub fn empezar_redimension(state: &mut BookosComp, window: &Window, del_cliente: bool) -> bool {
-    empezar_redimension_en(state, window, state.pointer_location.x, del_cliente)
+    empezar_redimension_en(state, window, state.pointer_location, del_cliente)
 }
 
 fn empezar_redimension_en(
     state: &mut BookosComp,
     window: &Window,
-    x: f64,
+    punto: Point<f64, Logical>,
     del_cliente: bool,
 ) -> bool {
     if raiz(state, window) != *window {
@@ -659,16 +921,16 @@ fn empezar_redimension_en(
         return false;
     };
     let g = &state.multitarea.grupos[i];
-    let Disposicion::Lados(p) = g.disposicion else {
+    let Disposicion::Lados(eje, p) = g.disposicion else {
         return false;
     };
-    let [izq, _] = reparto(
-        g.area,
-        p,
-        [min_ancho(&g.ventanas[0].0), min_ancho(&g.ventanas[1].0)],
-    );
-    let desfase = x - (izq.loc.x + izq.size.w) as f64;
-    state.multitarea.separador = Some((window.clone(), desfase, del_cliente));
+    let hueco = ranura(eje, g.paneles(eje, p)[0]);
+    state.multitarea.separador = Some(Separador {
+        ventana: window.clone(),
+        desfase: eje.de(punto) - eje.inicio(hueco) as f64,
+        del_cliente,
+        movido: false,
+    });
     true
 }
 
@@ -678,7 +940,13 @@ pub fn encajada(state: &mut BookosComp, window: &Window, zona: ventanas::Zona) {
     let opuesta = match zona {
         Zona::Izquierda => Zona::Derecha,
         Zona::Derecha => Zona::Izquierda,
+        Zona::Arriba => Zona::Abajo,
+        Zona::Abajo => Zona::Arriba,
         _ => return,
+    };
+    let eje = match zona {
+        Zona::Arriba | Zona::Abajo => Eje::Filas,
+        _ => Eje::Columnas,
     };
     // El cliente Wayland puede conservar el búfer de cuando estaba maximizado.
     // A la derecha, su centro antiguo quedaría fuera justo hasta el configure.
@@ -701,33 +969,107 @@ pub fn encajada(state: &mut BookosComp, window: &Window, zona: ventanas::Zona) {
         })
         .cloned();
     if let Some(otra) = otra {
-        if zona == Zona::Derecha {
-            unir(state, window, &otra, false);
+        if matches!(zona, Zona::Derecha | Zona::Abajo) {
+            unir(state, window, &otra, Some(eje));
         } else {
-            unir(state, &otra, window, false);
+            unir(state, &otra, window, Some(eje));
         }
         state.enfocar(window);
     }
 }
 
-/// Encaja `window` en la mitad izquierda o derecha y, si aún no quedó
+/// Encaja `window` en una mitad y, si aún no quedó
 /// emparejada con otra ventana opuesta, toma la candidata más reciente para
 /// formar inmediatamente un Split-Screen estilo Android con separador central.
 pub fn emparejar_en_lado(state: &mut BookosComp, window: &Window, zona: ventanas::Zona) {
-    let opuesta = match zona {
-        ventanas::Zona::Izquierda => ventanas::Zona::Derecha,
-        ventanas::Zona::Derecha => ventanas::Zona::Izquierda,
+    let otra = candidata(state, window);
+    emparejar_con(state, window, zona, otra);
+}
+
+/// Igual, con la compañera ya elegida. Una ventana que venga de otra pareja
+/// sale de ella al encajarse.
+// añadido en la 0.2.4
+pub fn emparejar_con(
+    state: &mut BookosComp,
+    window: &Window,
+    zona: ventanas::Zona,
+    otra: Option<Window>,
+) {
+    use ventanas::Zona;
+    let (eje, primera) = match zona {
+        Zona::Izquierda => (Eje::Columnas, true),
+        Zona::Derecha => (Eje::Columnas, false),
+        Zona::Arriba => (Eje::Filas, true),
+        Zona::Abajo => (Eje::Filas, false),
         _ => {
             state.encajar(window, zona);
             return;
         }
     };
-    let candidata_previa = candidata(state, window);
-    state.encajar(window, zona);
-    if !agrupada(state, window)
-        && let Some(otra) = candidata_previa.or_else(|| candidata(state, window))
+    let Some(otra) = otra
+        .map(|o| raiz(state, &o))
+        .filter(|o| o.alive() && *o != *window && state.space.element_location(o).is_some())
+    else {
+        state.encajar(window, zona);
+        state.enfocar(window);
+        return;
+    };
+    // Se unen sin pasar por `encajar`: ese empareja con lo que ya hubiera en la
+    // mitad de enfrente, que puede no ser la elegida.
+    let mut origenes = Vec::new();
+    for w in [window, &otra] {
+        separar(state, w);
+        if ventanas::completa(w) {
+            state.pantalla_completa(w, false);
+        }
+        if let Some(loc) = state.space.element_location(w) {
+            let rect = Rectangle::new(loc, w.geometry().size);
+            ventanas::recordar_flotante(w, rect);
+            origenes.push((w.clone(), rect));
+        }
+    }
+    if primera {
+        unir(state, &otra, window, Some(eje));
+    } else {
+        unir(state, window, &otra, Some(eje));
+    }
+    if state.efecto_escala()
+        && let Some(i) = indice(state, window)
+        && let Disposicion::Lados(eje, p) = state.multitarea.grupos[i].disposicion
     {
-        state.encajar(&otra, opuesta);
+        let grupo = &state.multitarea.grupos[i];
+        for ((w, _), mut destino) in grupo.ventanas.iter().zip(grupo.paneles(eje, p)) {
+            if crate::decoracion::decorada(w) {
+                destino.loc.y += crate::decoracion::ALTO;
+                destino.size.h = (destino.size.h - crate::decoracion::ALTO).max(1);
+            }
+            if let Some((_, origen)) = origenes.iter().find(|(o, _)| o == w) {
+                ventanas::mover_desde_con(w, *origen, destino, bookos_shell::tema::M_RAPIDO);
+            }
+        }
+    }
+    state.enfocar(window);
+}
+
+/// Deshace la pareja y devuelve cada ventana a su tamaño flotante.
+// añadido en la 0.2.4
+pub fn soltar_pareja(state: &mut BookosComp, window: &Window) {
+    let Some(i) = indice(state, window) else {
+        return;
+    };
+    let ventanas: Vec<_> = state.multitarea.grupos[i]
+        .ventanas
+        .iter()
+        .map(|(w, _)| w.clone())
+        .collect();
+    separar(state, window);
+    // Las que abrieron maximizadas recuerdan el mismo tamaño flotante: sin
+    // correr una, la otra desaparecía justo detrás.
+    if let [a, b] = ventanas.as_slice() {
+        ventanas::escalonar(a, b, crate::decoracion::ALTO);
+    }
+    for w in &ventanas {
+        state.desencajar(w);
     }
     state.enfocar(window);
 }
@@ -847,6 +1189,7 @@ pub fn separador_de(
     window: &Window,
 ) -> Option<(
     smithay::backend::renderer::element::Id,
+    Eje,
     Rectangle<i32, Logical>,
 )> {
     let i = indice(state, window)?;
@@ -854,20 +1197,13 @@ pub fn separador_de(
     if g.ventanas[0].0 != *window {
         return None;
     }
-    let Disposicion::Lados(p) = g.disposicion else {
+    let Disposicion::Lados(eje, p) = g.disposicion else {
         return None;
     };
-    let [izq, _] = reparto(
-        g.area,
-        p,
-        [min_ancho(&g.ventanas[0].0), min_ancho(&g.ventanas[1].0)],
-    );
     Some((
         g.separador_id.clone(),
-        Rectangle::new(
-            (izq.loc.x + izq.size.w, izq.loc.y).into(),
-            (SEPARADOR, izq.size.h).into(),
-        ),
+        eje,
+        ranura(eje, g.paneles(eje, p)[0]),
     ))
 }
 
@@ -884,7 +1220,7 @@ mod tests {
     fn ambos_paneles_comparten_el_separador_sin_perder_pixeles() {
         let area = Rectangle::new((-1600, 32).into(), (1599, 900).into());
         for p in [0.0, 0.25, 0.5, 0.8, 1.0] {
-            let [izq, der] = reparto(area, p, [300, 400]);
+            let [izq, der] = reparto(area, Eje::Columnas, p, [300, 400]);
             assert_eq!(izq.size.w + SEPARADOR + der.size.w, area.size.w);
             assert_eq!(izq.loc.x + izq.size.w + SEPARADOR, der.loc.x);
             assert_eq!(der.loc.x + der.size.w, area.loc.x + area.size.w);
@@ -895,8 +1231,33 @@ mod tests {
     #[test]
     fn una_pantalla_estrecha_conserva_dos_paneles_alcanzables() {
         let area = Rectangle::from_size((200, 600).into());
-        let [izq, der] = reparto(area, -10.0, [400, 400]);
+        let [izq, der] = reparto(area, Eje::Columnas, -10.0, [400, 400]);
         assert!(izq.size.w > 0 && der.size.w > 0);
         assert_eq!(izq.size.w + SEPARADOR + der.size.w, area.size.w);
+    }
+
+    // añadido en la 0.2.4
+    #[test]
+    fn apiladas_reparten_el_alto_y_conservan_el_ancho() {
+        let area = Rectangle::new((0, 32).into(), (1280, 685).into());
+        let [arriba, abajo] = reparto(area, Eje::Filas, 0.5, [120, 152]);
+        assert_eq!(arriba.size.w, 1280);
+        assert_eq!(abajo.size.w, 1280);
+        assert_eq!(arriba.size.h + SEPARADOR + abajo.size.h, 685);
+        assert_eq!(
+            ranura(Eje::Filas, arriba).loc.y,
+            arriba.loc.y + arriba.size.h
+        );
+        assert_eq!(abajo.loc.y + abajo.size.h, area.loc.y + area.size.h);
+    }
+
+    // añadido en la 0.2.4
+    #[test]
+    fn el_divisor_se_asienta_cerca_de_tercios_y_mitad_y_respeta_el_resto() {
+        assert_eq!(asentar(0.47), 0.5);
+        assert_eq!(asentar(0.30), 1.0 / 3.0);
+        assert_eq!(asentar(0.70), 2.0 / 3.0);
+        assert_eq!(asentar(0.42), 0.42);
+        assert_eq!(asentar(0.2), 0.2);
     }
 }

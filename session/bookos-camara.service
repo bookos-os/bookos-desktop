@@ -1,5 +1,5 @@
 [Unit]
-Description=Bloqueo hardware de cámara por Fn+F11 de BookOS
+Description=BookOS hardware camera lock (Fn+F11)
 After=systemd-udevd.service dbus-broker.service dbus.service
 Before=graphical.target display-manager.service
 Wants=systemd-udevd.service

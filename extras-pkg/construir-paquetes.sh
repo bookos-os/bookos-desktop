@@ -7,7 +7,7 @@ aqui="$(cd "$(dirname "$0")" && pwd)"
 raiz="$(cd "$aqui/.." && pwd)"
 cd "$raiz"
 
-version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
+version="$(grep -m1 '^version = ' crates/bookos-extras/Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
 arch_rpm="$(uname -m)"
 case "$arch_rpm" in
     x86_64)  arch_deb="amd64" ;;
@@ -67,6 +67,7 @@ Version: ${version}-1
 Section: utils
 Priority: optional
 Architecture: ${arch_deb}
+Depends: bookos-desktop
 Maintainer: BookOS <bookos@localhost>
 Description: Navegación táctil estilo Android y cortina de notificaciones ampliada para BookOS
  Paquete opcional de extras para BookOS Desktop. No se instala por defecto

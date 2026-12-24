@@ -1141,6 +1141,15 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
             let dx = horizontal.unwrap_or(0.0);
             let dy = vertical.unwrap_or(0.0);
             let punto = state.pointer_location;
+            // añadido en la 0.2.4 -- con el bloqueo echado, la rueda solo es de su lista de redes.
+            if let Some(shell) = state.shell.as_mut()
+                && shell.esta_bloqueado()
+            {
+                if shell.bloqueo_desplazar(punto.x, punto.y, dy) {
+                    state.needs_redraw = true;
+                }
+                return;
+            }
             if dx != 0.0
                 && let Some(accion) = state
                     .shell
@@ -1726,6 +1735,7 @@ fn arista_tactil(
 // modificado en la 0.2.0 -- el apoyo resalta; la acción espera únicamente a la liberación del dedo.
 pub fn toque_abajo(state: &mut BookosComp, slot: TouchSlot, punto: Point<f64, Logical>, time: u32) {
     ocultar_cursor_tactil(state);
+    crate::raya::tocar(state, punto);
     if state.contactos.apoyar(slot, punto, time)
         || crate::extras::interceptar_toque_abajo(state, slot, punto, time)
     {
@@ -2002,14 +2012,21 @@ pub(crate) fn toque_mueve_normal(
             return;
         }
         if let ToqueEmulado::Separador { origen, movido, .. } = toque {
-            if movido || (punto.x - origen.x).abs() >= 10.0 {
+            // modificado en la 0.2.4 -- el divisor también puede ir en horizontal
+            let eje = crate::multitarea::separador_en_con_holgura(state, origen, 24.0)
+                .and_then(|w| crate::multitarea::eje_de(state, &w));
+            let (a_favor, cruzado) = match eje {
+                Some(crate::multitarea::Eje::Filas) => (punto.y - origen.y, punto.x - origen.x),
+                _ => (punto.x - origen.x, punto.y - origen.y),
+            };
+            if movido || a_favor.abs() >= 10.0 {
                 state.toque_emulado = Some(ToqueEmulado::Separador {
                     slot,
                     origen,
                     movido: true,
                 });
                 set_pointer(state, punto, time);
-            } else if (punto.y - origen.y).abs() >= 10.0 {
+            } else if cruzado.abs() >= 10.0 {
                 crate::multitarea::soltar(state);
                 state.toque_emulado = Some(ToqueEmulado::Cancelado(slot));
             }
@@ -2114,11 +2131,9 @@ pub(crate) fn toque_arriba_normal(state: &mut BookosComp, slot: TouchSlot, time:
             ToqueEmulado::ArrastreVentana(_) => {
                 let _ = state.soltar_arrastre();
             }
-            ToqueEmulado::Separador { origen, movido, .. } => {
-                crate::multitarea::soltar(state);
-                if !movido
-                    && let Some(w) =
-                        crate::multitarea::separador_en_con_holgura(state, origen, 24.0)
+            ToqueEmulado::Separador { .. } => {
+                if let crate::multitarea::Suelta::Pulsado(w) =
+                    crate::multitarea::soltar_divisor(state)
                 {
                     crate::keybinds::menu_separador(state, w);
                 }
@@ -2690,8 +2705,16 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
     // ver el soltar — sin eso se queda creyendo que sigues pulsando y no
     // vuelve a pedir otro movimiento nunca más.
     if pulsado == ButtonState::Released {
-        if (button == BTN_LEFT || button == BTN_RIGHT) && crate::multitarea::soltar(state) {
-            return;
+        // modificado en la 0.2.4 -- un clic en el divisor, sin moverlo, abre su menú
+        if button == BTN_LEFT || button == BTN_RIGHT {
+            match crate::multitarea::soltar_divisor(state) {
+                crate::multitarea::Suelta::Nada => {}
+                crate::multitarea::Suelta::Consumida => return,
+                crate::multitarea::Suelta::Pulsado(w) => {
+                    crate::keybinds::menu_separador(state, w);
+                    return;
+                }
+            }
         }
         if button == BTN_RIGHT && std::mem::take(&mut state.menu_ventana_suelta) {
             return;
@@ -3253,10 +3276,15 @@ pub fn set_pointer(state: &mut BookosComp, destino: Point<f64, Logical>, time: u
         return;
     }
 
-    if !state.shell_contiene(location) && crate::multitarea::separador_en(state, location).is_some()
+    if !state.shell_contiene(location)
+        && let Some(eje) = crate::multitarea::separador_en(state, location)
+            .and_then(|w| crate::multitarea::eje_de(state, &w))
     {
         use smithay::input::pointer::{CursorIcon, CursorImageStatus};
-        state.cursor_status = CursorImageStatus::Named(CursorIcon::EwResize);
+        state.cursor_status = CursorImageStatus::Named(match eje {
+            crate::multitarea::Eje::Columnas => CursorIcon::EwResize,
+            crate::multitarea::Eje::Filas => CursorIcon::NsResize,
+        });
         let pointer = state.pointer.clone();
         pointer.motion(
             state,

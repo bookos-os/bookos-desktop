@@ -1,7 +1,8 @@
 [package]
 name = "bookos-extras"
 description = "Navegación táctil estilo Android y cortina de notificaciones ampliada para BookOS (paquete opcional)"
-version.workspace = true
+# Propia: se publica aparte, y sin subirla dnf no ofrece la actualización.
+version = "0.2.4"
 edition.workspace = true
 license.workspace = true
 

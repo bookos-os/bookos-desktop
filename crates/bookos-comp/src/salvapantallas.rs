@@ -578,16 +578,26 @@ pub fn previsualizar(state: &mut BookosComp, estilo: Estilo) -> Result<(), Strin
         || !state.dpms_encendido
         || state.shell.as_ref().is_some_and(|s| s.esta_bloqueado())
     {
-        return Err(
-            "la vista previa necesita el escritorio desbloqueado y la pantalla encendida".into(),
-        );
+        return Err(bookos_shell::t(
+            "la vista previa necesita el escritorio desbloqueado y la pantalla encendida",
+            "the preview needs the desktop unlocked and the display on",
+        )
+        .into());
     }
     if state.salvapantallas.activo() {
-        return Err("el salvapantallas ya está activo".into());
+        return Err(bookos_shell::t(
+            "el salvapantallas ya está activo",
+            "the screen saver is already active",
+        )
+        .into());
     }
     activar(state, Origen::VistaPrevia, estilo);
     if !state.salvapantallas.activo() {
-        return Err("no se pudo preparar el salvapantallas".into());
+        return Err(bookos_shell::t(
+            "no se pudo preparar el salvapantallas",
+            "the screen saver couldn't be prepared",
+        )
+        .into());
     }
     Ok(())
 }

@@ -118,6 +118,10 @@ pub enum Accion {
     Proyeccion,
     /// Meta+Alt+F — poner o quitar el panel de diagnóstico de fotogramas.
     Diagnostico,
+    /// Meta+Ctrl+Mayús+B — rehacer la pantalla y, repetido, reiniciar la GPU. El
+    /// mismo atajo que Windows, que es donde se aprende.
+    // añadido en la 0.2.4
+    ReiniciarGraficos,
     /// Abrir la isla de actividades si está compacta, o recogerla. No tiene
     /// atajo propio: llega desde un remapeo de `teclas.conf`.
     Actividades,
@@ -528,6 +532,9 @@ pub fn resolver(
             keysyms::KEY_Left => return Some(Accion::EscritorioRelativo(-1)),
             keysyms::KEY_Right => return Some(Accion::EscritorioRelativo(1)),
             keysyms::KEY_d | keysyms::KEY_D => return Some(Accion::MostrarEscritorio),
+            keysyms::KEY_b | keysyms::KEY_B if modifiers.shift => {
+                return Some(Accion::ReiniciarGraficos);
+            }
             _ => {}
         }
     }
@@ -673,17 +680,89 @@ impl Accion {
     /// inservible hasta apagarla a lo bruto.
     // 0.1.0
     pub fn es_emergencia(&self) -> bool {
-        matches!(self, Accion::CambiarVt(_) | Accion::Salir)
+        matches!(
+            self,
+            Accion::CambiarVt(_) | Accion::Salir | Accion::ReiniciarGraficos
+        )
     }
 }
 
 pub(crate) fn menu_separador(state: &mut BookosComp, ventana: Window) {
+    use bookos_shell::{Accion, OrdenPareja, t};
+    let girar = match crate::multitarea::eje_de(state, &ventana) {
+        Some(crate::multitarea::Eje::Columnas) => t("Una encima de la otra", "Stack them"),
+        Some(crate::multitarea::Eje::Filas) => t("Una al lado de la otra", "Side by side"),
+        None => return,
+    };
     state.menu_ventana = Some(ventana);
     if let Some(shell) = state.shell.as_mut() {
-        shell.menu_ventana(vec![(
-            bookos_shell::t("Separar ventanas", "Separate windows").into(),
-            bookos_shell::Accion::VentanaSeparar,
-        )]);
+        shell.menu_ventana(vec![
+            (
+                t("Partes iguales", "Equal halves").into(),
+                Accion::VentanaPareja(OrdenPareja::Iguales),
+            ),
+            (girar.into(), Accion::VentanaPareja(OrdenPareja::Girar)),
+            (
+                t("Intercambiar", "Swap").into(),
+                Accion::VentanaPareja(OrdenPareja::Intercambiar),
+            ),
+            (
+                t("Separar ventanas", "Separate windows").into(),
+                Accion::VentanaSeparar,
+            ),
+        ]);
+    }
+    state.needs_redraw = true;
+}
+
+/// «Colocar»: los sitios donde puede ir la ventana.
+// añadido en la 0.2.4
+fn menu_sitios(state: &mut BookosComp, ventana: Window) {
+    use bookos_shell::{Accion, SitioVentana};
+    state.menu_ventana = Some(ventana);
+    if let Some(shell) = state.shell.as_mut() {
+        shell.menu_ventana(
+            SitioVentana::TODOS
+                .map(|s| (s.nombre().to_owned(), Accion::VentanaColocar(s)))
+                .into(),
+        );
+    }
+    state.needs_redraw = true;
+}
+
+/// Pone la ventana en `zona` y pregunta con cuál comparte la pantalla. Solo se
+/// pregunta si hay más de una posible: con una, la respuesta es obvia.
+// añadido en la 0.2.4
+pub(crate) fn elegir_companera(
+    state: &mut BookosComp,
+    ventana: Window,
+    zona: crate::ventanas::Zona,
+) {
+    use bookos_shell::t;
+    let ventana = crate::multitarea::raiz(state, &ventana);
+    // Con pareja, su compañera vuelve a contar: se puede elegir la misma.
+    crate::multitarea::separar(state, &ventana);
+    let candidatas = crate::multitarea::candidatas(state, &ventana);
+    if candidatas.len() < 2 {
+        crate::multitarea::emparejar_con(state, &ventana, zona, candidatas.first().cloned());
+        return;
+    }
+    let opciones = candidatas
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let titulo =
+                crate::handlers::titulo(w).unwrap_or_else(|| t("Aplicación", "Application").into());
+            (
+                format!("{} «{titulo}»", t("Junto a", "Next to")),
+                bookos_shell::Accion::VentanaCompanera(i),
+            )
+        })
+        .collect();
+    state.menu_ventana = Some(ventana);
+    state.menu_companeras = Some((zona, candidatas));
+    if let Some(shell) = state.shell.as_mut() {
+        shell.menu_ventana(opciones);
     }
     state.needs_redraw = true;
 }
@@ -694,15 +773,21 @@ pub fn menu_ventana(state: &mut BookosComp, window: Window) {
     use bookos_shell::t;
     crate::escritorios::terminar_todos(state);
     let salida = crate::escritorios::salida_de(state, &window);
-    let mut opciones = vec![(
-        if crate::ventanas::siempre_encima(&window) {
-            t("Dejar de mantener encima", "Remove from top")
-        } else {
-            t("Siempre encima", "Always on top")
-        }
-        .into(),
-        bookos_shell::Accion::VentanaEncima,
-    )];
+    let mut opciones = vec![
+        (
+            t("Colocar…", "Place…").into(),
+            bookos_shell::Accion::VentanaSitios,
+        ),
+        (
+            if crate::ventanas::siempre_encima(&window) {
+                t("Dejar de mantener encima", "Remove from top")
+            } else {
+                t("Siempre encima", "Always on top")
+            }
+            .into(),
+            bookos_shell::Accion::VentanaEncima,
+        ),
+    ];
     for (n, nombre) in state.escritorios.nombres().iter().enumerate() {
         if salida
             .as_ref()
@@ -925,6 +1010,7 @@ pub fn ejecutar(state: &mut BookosComp, accion: Accion) {
         Accion::MenuBookos => alternar_tarjeta_del_panel(state, "menu", "menu"),
         Accion::CentroControl => alternar_tarjeta_del_panel(state, "centro", "control"),
         Accion::Diagnostico => diagnostico(state),
+        Accion::ReiniciarGraficos => crate::vigia::reiniciar_graficos(state),
         Accion::Actividades => {
             if state.shell.as_mut().is_some_and(|s| s.alternar_actividad()) {
                 state.needs_redraw = true;
@@ -1769,6 +1855,10 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
         | bookos_shell::Accion::VentanaMonitor(_)
         | bookos_shell::Accion::VentanaUnir(_)
         | bookos_shell::Accion::VentanaDisposicion(_)
+        | bookos_shell::Accion::VentanaSitios
+        | bookos_shell::Accion::VentanaColocar(_)
+        | bookos_shell::Accion::VentanaCompanera(_)
+        | bookos_shell::Accion::VentanaPareja(_)
         | bookos_shell::Accion::VentanaSeparar => {
             let Some(window) = state.menu_ventana.take().filter(|w| w.alive()) else {
                 return;
@@ -1776,13 +1866,35 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             match accion {
                 bookos_shell::Accion::VentanaUnir(pestanas) => {
                     if let Some(otra) = state.menu_ventana_companera.take().filter(|w| w.alive()) {
-                        crate::multitarea::unir(state, &window, &otra, pestanas);
+                        let eje = (!pestanas).then_some(crate::multitarea::Eje::Columnas);
+                        crate::multitarea::unir(state, &window, &otra, eje);
                     }
                 }
                 bookos_shell::Accion::VentanaDisposicion(pestanas) => {
                     crate::multitarea::cambiar_disposicion(state, &window, pestanas)
                 }
-                bookos_shell::Accion::VentanaSeparar => crate::multitarea::separar(state, &window),
+                bookos_shell::Accion::VentanaSeparar => {
+                    crate::multitarea::soltar_pareja(state, &window)
+                }
+                bookos_shell::Accion::VentanaSitios => menu_sitios(state, window),
+                bookos_shell::Accion::VentanaColocar(sitio) => {
+                    let zona = crate::multitarea::zona_de_sitio(sitio);
+                    if zona == crate::ventanas::Zona::Maxima {
+                        state.encajar(&window, zona);
+                        state.enfocar(&window);
+                    } else {
+                        elegir_companera(state, window, zona);
+                    }
+                }
+                bookos_shell::Accion::VentanaCompanera(i) => {
+                    if let Some((zona, candidatas)) = state.menu_companeras.take() {
+                        let otra = candidatas.get(i).cloned();
+                        crate::multitarea::emparejar_con(state, &window, zona, otra);
+                    }
+                }
+                bookos_shell::Accion::VentanaPareja(orden) => {
+                    crate::multitarea::ordenar(state, &window, orden)
+                }
                 bookos_shell::Accion::VentanaEncima => state.alternar_encima(&window),
                 bookos_shell::Accion::VentanaEscritorio(n) => {
                     crate::escritorios::mover_ventana(state, &window, n)
@@ -1842,6 +1954,41 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             for window in ventanas {
                 cerrar(&window);
             }
+        }
+        bookos_shell::Accion::DividirApp {
+            app_id,
+            exec,
+            sitio,
+        } => {
+            let zona = crate::multitarea::zona_de_sitio(sitio);
+            let delante = state
+                .ventana_con_foco()
+                .or_else(|| state.ventana_delante())
+                .map(|w| crate::multitarea::raiz(state, &w));
+            if crate::ventanas::hay_minimizada(state, &app_id) {
+                crate::ventanas::restaurar_minimizada(state, &app_id);
+            }
+            match state.ventana_de_app(&app_id) {
+                Some(w) => {
+                    let w = crate::multitarea::raiz(state, &w);
+                    let otra = delante
+                        .filter(|d| *d != w)
+                        .or_else(|| crate::multitarea::candidata(state, &w));
+                    crate::multitarea::emparejar_con(state, &w, zona, otra);
+                }
+                None => {
+                    // Con plazo: si no llega a abrir, abrirla más tarde de otra
+                    // forma no debe dividir nada.
+                    state.por_dividir = Some(crate::state::PorDividir {
+                        app_id,
+                        zona,
+                        junto_a: delante,
+                        hasta: std::time::Instant::now() + std::time::Duration::from_secs(20),
+                    });
+                    lanzar(state, &exec);
+                }
+            }
+            state.needs_redraw = true;
         }
         bookos_shell::Accion::Mostrar { app_id, exec } => {
             let delante = state.ventana_de_app(&app_id).is_some_and(|w| {
@@ -2268,8 +2415,17 @@ fn iniciar_grabacion(
                         None => return TimeoutAction::Drop,
                         Some(g) => match g.proceso.try_wait() {
                             Ok(None) => None,
-                            Ok(Some(status)) => Some(format!("wf-recorder terminó ({status})")),
-                            Err(err) => Some(format!("error vigilando wf-recorder: {err}")),
+                            Ok(Some(status)) => Some(format!(
+                                "{} ({status})",
+                                bookos_shell::t("wf-recorder terminó", "wf-recorder exited")
+                            )),
+                            Err(err) => Some(format!(
+                                "{}: {err}",
+                                bookos_shell::t(
+                                    "Error al vigilar wf-recorder",
+                                    "Error monitoring wf-recorder"
+                                )
+                            )),
                         },
                     };
                     if let Some(fallback) = termino {
@@ -2303,7 +2459,13 @@ fn iniciar_grabacion(
             tracing::error!("no se pudo iniciar wf-recorder: {err}");
             crate::backend::recibir_evento_grabacion(
                 state,
-                crate::state::EventoGrabacion::Fallo(format!("No se pudo iniciar wf-recorder: {err}")),
+                crate::state::EventoGrabacion::Fallo(format!(
+                    "{}: {err}",
+                    bookos_shell::t(
+                        "No se pudo iniciar wf-recorder",
+                        "Couldn’t start wf-recorder"
+                    )
+                )),
             );
         }
     }
@@ -2350,7 +2512,13 @@ fn detener_grabacion(state: &mut BookosComp) {
             if valido {
                 let _ = envio.send(EventoGrabacion::Guardada(g.ruta));
             } else {
-                let detalle = resumen_stderr(&g.stderr, "El archivo de grabación quedó vacío");
+                let detalle = resumen_stderr(
+                    &g.stderr,
+                    bookos_shell::t(
+                        "El archivo de grabación quedó vacío",
+                        "The recording file is empty",
+                    ),
+                );
                 let _ = envio.send(EventoGrabacion::Fallo(detalle));
             }
         });
@@ -2821,6 +2989,7 @@ pub fn registrar_hijo(
     state
         .hijos
         .retain_mut(|h| !matches!(h.try_wait(), Ok(Some(_))));
+    crate::vigia::aislar(hijo.id(), cmd_dock);
     state.hijos.push(hijo);
     if let Some(cmd) = cmd_dock {
         if state.shell.as_mut().is_some_and(|s| s.dock_lanzando(cmd)) {
@@ -3214,6 +3383,7 @@ fn echar_bloqueo_con(state: &mut BookosComp, con_huella: bool) -> bool {
         shell.bloquear(hora, fecha, pantalla);
         shell.bloqueo_caps_lock(caps_lock);
     }
+    tintar_bloqueo(state);
     // Sin mover el ratón no hay `motion` que haga el `leave`, y la ventana
     // que estaba señalada conservaría su cursor sobre el bloqueo.
     liberar_puntero_para_capa(state);
@@ -3236,6 +3406,16 @@ fn echar_bloqueo_con(state: &mut BookosComp, con_huella: bool) -> bool {
     tracing::info!("bloqueo echado");
     state.needs_redraw = true;
     true
+}
+
+/// Reloj y fila de estado en blanco o en oscuro, según la foto de detrás.
+// añadido en la 0.2.4
+pub(crate) fn tintar_bloqueo(state: &mut BookosComp) {
+    if let (Some(fondo), Some(shell)) = (state.fondo.as_ref(), state.shell.as_mut())
+        && shell.bloqueo_tintar(fondo)
+    {
+        state.needs_redraw = true;
+    }
 }
 
 /// Cancela el segundero de lectura MPRIS del bloqueo si sigue activo.

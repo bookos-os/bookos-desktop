@@ -37,6 +37,7 @@ mod genio;
 #[cfg(feature = "udev")]
 mod cinco_dedos;
 mod gestos;
+mod gtk;
 mod handlers;
 mod input;
 mod keybinds;
@@ -47,6 +48,7 @@ mod miniatura_captura;
 mod multimedia;
 mod multitarea;
 mod multitarea_tactil;
+mod raya;
 mod notificaciones;
 mod pantallas;
 mod polkit;
@@ -63,6 +65,7 @@ mod teclado;
 mod teclas_accesibles;
 mod teclas;
 mod ventanas;
+mod vigia;
 mod xwayland;
 
 use smithay::reexports::calloop::EventLoop;
@@ -155,6 +158,7 @@ fn main() -> anyhow::Result<()> {
                        arrastrar al borde encaja: los lados dan mitades y las esquinas cuartos\n\n\
                      Solo en sesión real (TTY):\n  \
                        Ctrl+Alt+F1..F12   cambiar de terminal virtual\n  \
+                       Meta+Ctrl+Mayús+B  reiniciar los gráficos\n  \
                        Meta+Alt+Retroceso terminar el compositor\n\n\
                      Salir del modo pantalla completa: cierra la ventana con la tecla\n\
                      de tu compositor anfitrión, o mata el proceso desde otra TTY."

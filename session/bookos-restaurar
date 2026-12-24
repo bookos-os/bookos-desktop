@@ -16,23 +16,31 @@
 # anterior se conserva hasta la siguiente restauración.
 set -eu
 
-fallo() { echo "$1" >&2; exit 1; }
+# modificado en la 0.2.4 -- el motivo se enseña en la recuperación, en el idioma de
+# la sesión: «pkexec» conserva LANG y LC_*.
+fallo() {
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+        es*) echo "$1" >&2 ;;
+        *) echo "$2" >&2 ;;
+    esac
+    exit 1
+}
 
 case "${1:-}" in
 listar)
     exec snapper --machine-readable csv -c root list --columns number,date,description
     ;;
 restaurar) ;;
-*) fallo "Uso: bookos-restaurar listar | restaurar NÚMERO" ;;
+*) fallo "Uso: bookos-restaurar listar | restaurar NÚMERO" "Usage: bookos-restaurar listar | restaurar NUMBER" ;;
 esac
 
 n="${2:-}"
 case "$n" in
-''|*[!0-9]*) fallo "Punto no válido" ;;
+''|*[!0-9]*) fallo "Punto no válido" "Invalid restore point" ;;
 esac
 case ",$(findmnt -no OPTIONS /)," in
 *,subvol=/root,*) ;;
-*) fallo "El sistema no arranca desde el subvolumen root" ;;
+*) fallo "El sistema no arranca desde el subvolumen root" "The system doesn't boot from the root subvolume" ;;
 esac
 
 dev=$(findmnt -no SOURCE / | sed 's/\[.*//')
@@ -41,11 +49,11 @@ mount -o subvolid=5 "$dev" "$mnt"
 trap 'umount "$mnt"; rmdir "$mnt"' EXIT
 
 src="$mnt/root/.snapshots/$n/snapshot"
-[ -d "$src" ] || fallo "No se encuentra ese punto"
+[ -d "$src" ] || fallo "No se encuentra ese punto" "That restore point can't be found"
 kernel=$(ls "$src/usr/lib/modules" | while read -r k; do
     if [ -e "/boot/vmlinuz-$k" ]; then echo "$k"; fi
 done | sort -V | tail -n1)
-[ -n "$kernel" ] || fallo "Ningún kernel instalado es compatible con ese punto"
+[ -n "$kernel" ] || fallo "Ningún kernel instalado es compatible con ese punto" "No installed kernel works with that restore point"
 
 snapper -c root create -c number -d "Antes de restaurar el punto $n"
 if [ -e "$mnt/root.nuevo" ]; then btrfs subvolume delete "$mnt/root.nuevo" >/dev/null; fi
@@ -60,7 +68,7 @@ mv "$mnt/root" "$antes"
 if ! { mv "$mnt/root.nuevo" "$mnt/root" && mv "$antes/.snapshots" "$mnt/root/.snapshots"; }; then
     if [ -e "$mnt/root" ]; then mv "$mnt/root" "$mnt/root.nuevo"; fi
     mv "$antes" "$mnt/root"
-    fallo "No se pudo cambiar el subvolumen; el sistema sigue como estaba"
+    fallo "No se pudo cambiar el subvolumen; el sistema sigue como estaba" "Couldn't switch the subvolume; the system is unchanged"
 fi
 grubby --set-default "/boot/vmlinuz-$kernel" >/dev/null
 sync

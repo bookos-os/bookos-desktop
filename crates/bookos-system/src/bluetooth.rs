@@ -91,7 +91,7 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
             if found {
                 Ok(())
             } else {
-                Err("No hay adaptador Bluetooth".into())
+                Err(bookos_system::t("No hay adaptador Bluetooth", "No Bluetooth adapter").into())
             }
         }
         Operation::BluetoothConnect { address }
@@ -108,8 +108,13 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
                             .is_some_and(|a| a.eq_ignore_ascii_case(address))
                     })
                 })
-                .ok_or("Dispositivo Bluetooth desconocido")?;
-            let path = d["id"].as_str().ok_or("Dispositivo inválido")?;
+                .ok_or(bookos_system::t(
+                    "Dispositivo Bluetooth desconocido",
+                    "Unknown Bluetooth device",
+                ))?;
+            let path = d["id"]
+                .as_str()
+                .ok_or(bookos_system::t("Dispositivo inválido", "Invalid device"))?;
             let p = proxy(c, path, "org.bluez.Device1").await?;
             if matches!(op, Operation::BluetoothForget { .. }) {
                 let adapter: OwnedObjectPath =
@@ -130,6 +135,10 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())
         }
-        _ => Err("Operación Bluetooth no válida".into()),
+        _ => Err(bookos_system::t(
+            "Operación Bluetooth no válida",
+            "Invalid Bluetooth operation",
+        )
+        .into()),
     }
 }

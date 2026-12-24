@@ -1,5 +1,5 @@
 [Unit]
-Description=Control térmico y de silencio adaptativo de BookOS
+Description=BookOS adaptive thermal and quiet control
 After=power-profiles-daemon.service thermald.service
 Wants=power-profiles-daemon.service
 

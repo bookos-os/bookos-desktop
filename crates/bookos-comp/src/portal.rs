@@ -585,22 +585,45 @@ impl ScreenCast {
         #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
         if !del_portal(conexion, &cabecera).await {
-            return Err(zbus::fdo::Error::AccessDenied("Interfaz privada del portal".into()));
+            return Err(zbus::fdo::Error::AccessDenied(
+                bookos_shell::t("Interfaz privada del portal", "Private portal interface").into(),
+            ));
         }
         let ruta: OwnedObjectPath = session_handle.to_owned().into();
-        let sesion = self.estado.sesiones.lock().expect("sesiones del portal")
-            .get(&ruta).and_then(|registrada| registrada.id_de(app_id))
-            .ok_or_else(|| zbus::fdo::Error::AccessDenied("Sesión de captura ajena o ausente".into()))?;
+        let sesion = self
+            .estado
+            .sesiones
+            .lock()
+            .expect("sesiones del portal")
+            .get(&ruta)
+            .and_then(|registrada| registrada.id_de(app_id))
+            .ok_or_else(|| {
+                zbus::fdo::Error::AccessDenied(
+                    bookos_shell::t(
+                        "Sesión de captura ajena o ausente",
+                        "The capture session is missing or belongs to another app",
+                    )
+                    .into(),
+                )
+            })?;
         let (respuesta, espera) = promesa();
         if !self.estado.avisar(Aviso::Descriptor { sesion, respuesta }) {
             return Err(zbus::fdo::Error::Failed(
-                "el compositor se está cerrando".into(),
+                bookos_shell::t(
+                    "el compositor se está cerrando",
+                    "the compositor is shutting down",
+                )
+                .into(),
             ));
         }
         match espera.await {
             Some(fd) => Ok(fd.into()),
             None => Err(zbus::fdo::Error::Failed(
-                "no se pudo abrir una conexión a PipeWire".into(),
+                bookos_shell::t(
+                    "no se pudo abrir una conexión a PipeWire",
+                    "couldn't open a PipeWire connection",
+                )
+                .into(),
             )),
         }
     }
@@ -931,12 +954,17 @@ impl Ajustes {
     // 0.1.0
     fn read_one(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedValue> {
         if namespace != APARIENCIA {
-            return Err(zbus::fdo::Error::UnknownProperty(format!(
-                "BookOS no sirve el espacio «{namespace}»"
+            return Err(zbus::fdo::Error::UnknownProperty(crate::pantallas::segun(
+                format!("BookOS no sirve el espacio «{namespace}»"),
+                format!("BookOS doesn't provide the namespace “{namespace}”"),
             )));
         }
-        Self::uno(key)
-            .ok_or_else(|| zbus::fdo::Error::UnknownProperty(format!("no hay ajuste «{key}»")))
+        Self::uno(key).ok_or_else(|| {
+            zbus::fdo::Error::UnknownProperty(crate::pantallas::segun(
+                format!("no hay ajuste «{key}»"),
+                format!("there is no setting “{key}”"),
+            ))
+        })
     }
 
     // 0.1.0
@@ -960,7 +988,7 @@ impl Ajustes {
 /// señal, una app GTK ya abierta se queda con el tema con el que arrancó.
 // modified 0.2.2 -- avisa también por `org.bookos.Desktop.AppearanceChanged`
 pub fn apariencia_cambiada(state: &crate::state::BookosComp, sincronizar_iconos: bool) {
-    tema_gtk(sincronizar_iconos);
+    tema_gtk(sincronizar_iconos, state.bus_portal.clone());
     crate::ajustes::aspecto_cambiado(state.bus_ajustes.as_ref());
     let Some(conexion) = state.bus_portal.as_ref() else {
         return;
@@ -1015,7 +1043,7 @@ fn elegir_iconos_gtk(claro: bool, actual: Option<String>, sincronizar_iconos: bo
     }
 }
 
-pub fn tema_gtk(sincronizar_iconos: bool) {
+pub fn tema_gtk(sincronizar_iconos: bool, portal: Option<zbus::blocking::Connection>) {
     if std::env::var("XDG_CURRENT_DESKTOP").as_deref() != Ok("BookOS") {
         return;
     }
@@ -1031,7 +1059,7 @@ pub fn tema_gtk(sincronizar_iconos: bool) {
     let cursor = crate::cursor::nombre_tema();
     let _ = std::thread::Builder::new()
         .name("tema-gtk".into())
-        .spawn(move || aplicar_tema_gtk(generacion, claro, acento, reducidos, cursor));
+        .spawn(move || aplicar_tema_gtk(generacion, claro, acento, reducidos, cursor, portal));
 }
 
 fn aplicar_tema_gtk(
@@ -1040,20 +1068,29 @@ fn aplicar_tema_gtk(
     acento: bookos_shell::tema::Acento,
     reducidos: bool,
     cursor: String,
+    portal: Option<zbus::blocking::Connection>,
 ) {
     let _guard = BLOQUEO_GTK.lock().unwrap_or_else(|e| e.into_inner());
     if GENERACION_GTK.load(Ordering::Acquire) != generacion {
         return;
     }
     let sincronizar_iconos = ICONOS_GTK_PENDIENTES.swap(false, Ordering::AcqRel);
-    // Del tema GTK solo hay variantes azul y verde; los acentos que no son
-    // verdosos se quedan con la azul, que es la de serie.
+    let vivo = std::env::var_os("HOME").and_then(|home| {
+        crate::gtk::escribir(std::path::Path::new(&home), claro, acento)
+            .inspect_err(|err| tracing::warn!("no se pudieron escribir los colores de GTK: {err}"))
+            .ok()
+            .flatten()
+    });
+    // Sin el tema instalado en su versión con colores por nombre no hay nada
+    // que teñir: se nombra el de serie más parecido.
     use bookos_shell::tema::Acento;
-    let color = match acento {
-        Acento::Verde | Acento::Turquesa => "Green",
-        _ => "Blue",
-    };
-    let tema = format!("BookOS-{}-{color}", if claro { "Light" } else { "Dark" });
+    let tema = vivo.unwrap_or_else(|| {
+        let color = match acento {
+            Acento::Verde | Acento::Turquesa => "Green",
+            _ => "Blue",
+        };
+        format!("BookOS-{}-{color}", if claro { "Light" } else { "Dark" })
+    });
     // Si cambió el tema claro/oscuro sincronizamos el pack por defecto salvo que
     // estén puestos los tintados; en cambios solo de acento/efectos conservamos
     // el pack que el usuario tuviera puesto en Ajustes.
@@ -1134,6 +1171,35 @@ fn aplicar_tema_gtk(
     }
     for mut hijo in hijos {
         let _ = hijo.wait();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        crate::gtk::limpiar(std::path::Path::new(&home), &tema);
+    }
+    if let Some(portal) = portal {
+        releer_css(&portal);
+    }
+}
+
+/// Hace que las apps libadwaita abiertas relean sus colores.
+///
+/// GTK 4 lee el CSS del usuario una vez, y solo vuelve a abrir lo que importa
+/// cuando cambia una preferencia de las que consulta `@media`. Cambiar solo la
+/// paleta no toca ninguna, así que se manda un ida y vuelta de contraste. Los
+/// dos avisos llegan juntos y se atienden antes de pintar: medido con GTK
+/// 4.22.5, ningún fotograma sale con el contraste cambiado. El otro candidato,
+/// `reduced-motion`, no le llega a GTK fuera de un Flatpak.
+fn releer_css(portal: &zbus::blocking::Connection) {
+    let contraste = u32::from(bookos_shell::tema::alto_contraste());
+    for valor in [1 - contraste, contraste] {
+        if let Err(err) = portal.emit_signal(
+            None::<&str>,
+            RUTA,
+            "org.freedesktop.impl.portal.Settings",
+            "SettingChanged",
+            &(APARIENCIA, "contrast", Value::from(valor)),
+        ) {
+            tracing::warn!("no se pudo pedir a GTK que relea los colores: {err}");
+        }
     }
 }
 

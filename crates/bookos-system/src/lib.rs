@@ -8,6 +8,20 @@ use tokio::sync::Notify;
 pub const NAME: &str = "org.bookos.System1";
 pub const PATH: &str = "/org/bookos/System1";
 
+/// Los errores acaban en pantalla (Ajustes, las tarjetas), así que salen en el
+/// idioma de la sesión con la misma regla que `bookos_shell::t`.
+// añadido en la 0.2.4
+pub fn t(es: &'static str, en: &'static str) -> &'static str {
+    static ES: OnceLock<bool> = OnceLock::new();
+    let es_sesion = *ES.get_or_init(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .is_some_and(|l| l.starts_with("es"))
+    });
+    if es_sesion { es } else { en }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub version: u32,
@@ -299,7 +313,9 @@ async fn subscribe_on(conn: zbus::Connection, wake: &(dyn Fn() + Sync)) -> Resul
             _ = owners.next() => break,
         }
     }
-    Err(zbus::Error::Failure("Servicio desconectado".into()))
+    Err(zbus::Error::Failure(
+        t("Servicio desconectado", "Service disconnected").into(),
+    ))
 }
 // 0.1.0
 fn update(data: &str, wake: &dyn Fn()) {
@@ -330,7 +346,13 @@ pub async fn call(op: &Operation) -> Result<(), String> {
     };
     tokio::time::timeout(std::time::Duration::from_secs(110), work)
         .await
-        .map_err(|_| "La operación no respondió a tiempo".to_owned())?
+        .map_err(|_| {
+            t(
+                "La operación no respondió a tiempo",
+                "The operation timed out",
+            )
+            .to_owned()
+        })?
 }
 
 // 0.1.0

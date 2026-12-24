@@ -20,7 +20,8 @@
 
 use iced_core::mouse::Cursor;
 use iced_core::renderer::Style;
-use iced_core::{Color, Font, Pixels, Rectangle, Size, Theme};
+use iced_core::{Font, Pixels, Rectangle, Size, Theme};
+pub use iced_core::Color;
 use iced_graphics::Viewport;
 use iced_runtime::user_interface::{Cache, UserInterface};
 use iced_tiny_skia::Renderer;
@@ -204,6 +205,46 @@ pub use widgets::bateria_sobre_fondo;
 /// Alto del panel en píxeles lógicos.
 pub const PANEL_HEIGHT: u32 = 32;
 
+/// Los sitios que ofrece «Colocar».
+// añadido en la 0.2.4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitioVentana {
+    Completa,
+    Izquierda,
+    Derecha,
+    Arriba,
+    Abajo,
+}
+
+impl SitioVentana {
+    pub const TODOS: [Self; 5] = [
+        Self::Completa,
+        Self::Izquierda,
+        Self::Derecha,
+        Self::Arriba,
+        Self::Abajo,
+    ];
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Completa => t("Completa", "Full"),
+            Self::Izquierda => t("Izquierda", "Left"),
+            Self::Derecha => t("Derecha", "Right"),
+            Self::Arriba => t("Arriba", "Top"),
+            Self::Abajo => t("Abajo", "Bottom"),
+        }
+    }
+}
+
+/// Lo que ofrece el divisor de una pareja.
+// añadido en la 0.2.4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrdenPareja {
+    Iguales,
+    Intercambiar,
+    Girar,
+}
+
 /// Lo que el shell le pide al compositor tras una interacción.
 ///
 /// El shell no lanza el programa él mismo aunque podría: el entorno correcto
@@ -226,6 +267,19 @@ pub enum Accion {
     VentanaUnir(bool),
     VentanaDisposicion(bool),
     VentanaSeparar,
+    /// Abre los sitios donde puede ir la ventana.
+    // añadido en la 0.2.4
+    VentanaSitios,
+    VentanaColocar(SitioVentana),
+    /// Con quién comparte pantalla, por su puesto en la lista ofrecida.
+    VentanaCompanera(usize),
+    VentanaPareja(OrdenPareja),
+    /// Un icono del dock soltado sobre un borde.
+    DividirApp {
+        app_id: String,
+        exec: String,
+        sitio: SitioVentana,
+    },
     VentanaEscritorio(usize),
     VentanaMonitor(String),
     Lanzar(String),
@@ -4548,6 +4602,7 @@ impl Shell {
         let canvas = Canvas::new(Size::new(pantalla.0, pantalla.1), self.escala);
         let mut bloqueo =
             bloqueo::Bloqueo::new(hora, fecha, self.avatar.as_deref(), self.bloqueo_config);
+        bloqueo.poner_pantalla((canvas.size.width, canvas.size.height));
         bloqueo.poner_avisos(avisos_bloqueo(self.notificaciones.lista()));
         self.toasts.clear();
         self.bloqueo_capas.clear();
@@ -4840,45 +4895,27 @@ impl Shell {
     }
 
     /// Un clic sobre la pantalla de bloqueo, en lógicos. Devuelve lo que haya
-    /// que hacer —apagar, reiniciar, suspender— y si hay que repintar.
+    /// elegido y si cambió algo de lo que se ve.
     // 0.1.0
     pub fn bloqueo_pulsado(&mut self, x: f32, y: f32) -> (Option<bloqueo::Peticion>, bool) {
-        let (peticion, cambio, _) = self.bloqueo_pulsado_capas(x, y);
-        (peticion, cambio)
+        self.bloqueo
+            .as_mut()
+            .map_or((None, false), |(b, _)| b.pulsar(x, y))
     }
 
-    /// Igual que [`Self::bloqueo_pulsado`], devolviendo también las capas cuyo
-    /// contenido cambió y deben repintarse en CPU.
-    // añadido en la 0.2.4
-    pub fn bloqueo_pulsado_capas(
-        &mut self,
-        x: f32,
-        y: f32,
-    ) -> (Option<bloqueo::Peticion>, bool, Vec<bloqueo::Capa>) {
-        let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
-            return (None, false, Vec::new());
-        };
-        let pantalla = (canvas.size.width, canvas.size.height);
-        let menu_antes = bloqueo.menu;
-        let (peticion, cambio_interno, mut capas) = bloqueo.pulsar_capas(x, y, pantalla);
-        if bloqueo.menu != menu_antes && !capas.contains(&bloqueo::Capa::Energia) {
-            capas.push(bloqueo::Capa::Energia);
-        }
-        (
-            peticion,
-            cambio_interno || peticion.is_some() || bloqueo.menu != menu_antes,
-            capas,
-        )
-    }
-
-    /// El puntero se mueve sobre el bloqueo. `true` si cambia la barra de la
-    /// música: agarrada la arrastra, y bajo el cursor engorda.
+    /// El puntero se mueve sobre el bloqueo. `true` si cambia lo que se ve: la
+    /// barra de la música o la fila señalada de un menú.
     // añadido en la 0.2.4
     pub fn bloqueo_mover(&mut self, x: f32, y: f32) -> bool {
-        let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
-            return false;
-        };
-        bloqueo.mover(x, y, (canvas.size.width, canvas.size.height))
+        self.bloqueo.as_mut().is_some_and(|(b, _)| b.mover(x, y))
+    }
+
+    /// Rueda sobre la lista de redes del bloqueo.
+    // añadido en la 0.2.4
+    pub fn bloqueo_desplazar(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        self.bloqueo
+            .as_mut()
+            .is_some_and(|(b, _)| b.desplazar(x, y, dy))
     }
 
     /// Ver [`bloqueo::Bloqueo::toque_directo`].
@@ -4886,7 +4923,7 @@ impl Shell {
     pub fn bloqueo_toque_directo(&self, x: f32, y: f32) -> bool {
         self.bloqueo
             .as_ref()
-            .is_some_and(|(b, c)| b.toque_directo(x, y, (c.size.width, c.size.height)))
+            .is_some_and(|(b, _)| b.toque_directo(x, y))
     }
 
     /// Se suelta el botón: si se arrastraba la barra, salta ahí.
@@ -4905,14 +4942,9 @@ impl Shell {
 
     // 0.1.0
     pub fn bloqueo_estado(&mut self, escritos: usize, estado: bloqueo::Estado) -> bool {
-        let Some((b, canvas)) = self.bloqueo.as_mut() else {
-            return false;
-        };
-        if !b.actualizar_estado(escritos, estado) {
-            return false;
-        }
-        canvas.painted_once = false;
-        true
+        self.bloqueo
+            .as_mut()
+            .is_some_and(|(b, _)| b.actualizar_estado(escritos, estado))
     }
 
     // 0.1.0
@@ -4920,41 +4952,29 @@ impl Shell {
         &mut self,
         tecla: TeclaPulsada,
     ) -> (bool, Option<bloqueo::Peticion>) {
-        let Some((b, canvas)) = self.bloqueo.as_mut() else {
-            return (false, None);
-        };
-        let resultado = b.confirmar_tecla(tecla);
-        if resultado.0 {
-            canvas.painted_once = false;
-        }
-        resultado
+        self.bloqueo
+            .as_mut()
+            .map_or((false, None), |(b, _)| b.confirmar_tecla(tecla))
     }
 
     // 0.1.0
     pub fn bloqueo_huella(&mut self, huella: bloqueo::Huella) {
-        if let Some((b, canvas)) = self.bloqueo.as_mut()
-            && b.actualizar_huella(huella)
-        {
-            canvas.painted_once = false;
+        if let Some((b, _)) = self.bloqueo.as_mut() {
+            b.actualizar_huella(huella);
         }
     }
 
     // 0.1.0
     pub fn bloqueo_caps_lock(&mut self, activo: bool) -> bool {
-        let Some((b, canvas)) = self.bloqueo.as_mut() else {
-            return false;
-        };
-        if !b.actualizar_caps_lock(activo) {
-            return false;
-        }
-        canvas.painted_once = false;
-        true
+        self.bloqueo
+            .as_mut()
+            .is_some_and(|(b, _)| b.actualizar_caps_lock(activo))
     }
 
     pub fn bloqueo_en_boton_enviar(&self, x: f32, y: f32) -> bool {
         self.bloqueo
             .as_ref()
-            .is_some_and(|(b, c)| b.en_boton_enviar(x, y, (c.size.width, c.size.height)))
+            .is_some_and(|(b, _)| b.en_boton_enviar(x, y))
     }
 
     /// Entrega al bloqueo la lectura de MPRIS hecha fuera del hilo de dibujo.
@@ -4965,32 +4985,33 @@ impl Shell {
         sonando: Option<medios::Sonando>,
         modos: (Option<bool>, Option<medios::Repetir>),
     ) -> bool {
-        let Some((b, canvas)) = self.bloqueo.as_mut() else {
-            return false;
-        };
         // Los dos, sin cortocircuito: si cambian los modos y no la canción
         // también hay que repintar.
-        let cambio = b.poner_medio(sonando) | b.poner_modos(modos);
-        if !cambio {
-            return false;
-        }
-        canvas.painted_once = false;
-        true
+        self.bloqueo
+            .as_mut()
+            .is_some_and(|(b, _)| b.poner_medio(sonando) | b.poner_modos(modos))
+    }
+
+    /// Relee el menú abierto en el bloqueo, si lo hay.
+    // añadido en la 0.2.4
+    pub fn bloqueo_refrescar_menu(&mut self) -> bool {
+        self.bloqueo
+            .as_mut()
+            .is_some_and(|(b, _)| b.refrescar_menu())
     }
 
     /// Sustituye la composición del bloqueo sin reiniciar la sesión.
     ///
     /// Siempre se conserva para el próximo bloqueo; si ya está visible se
-    /// invalida también su canvas para que BookOS Settings funcione como un
-    /// editor en vivo.
+    /// aplica también a él para que BookOS Settings funcione como un editor en
+    /// vivo.
     // 0.1.0
     pub fn aplicar_bloqueo_config(&mut self, config: ConfigBloqueo) -> bool {
         self.bloqueo_config = config;
-        let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
+        let Some((bloqueo, _)) = self.bloqueo.as_mut() else {
             return false;
         };
         bloqueo.aplicar_config(config);
-        canvas.painted_once = false;
         true
     }
 
@@ -4999,37 +5020,28 @@ impl Shell {
         self.bloqueo.as_ref().map(|(_, c)| c.buffer_size())
     }
 
-    // añadido en la 0.2.0
-    pub fn bloqueo_capas(&self) -> Vec<(bloqueo::Capa, (f32, f32, f32, f32))> {
-        let Some((bloqueo, canvas)) = &self.bloqueo else {
-            return Vec::new();
-        };
-        let pantalla = (canvas.size.width, canvas.size.height);
-        bloqueo::Capa::TODAS
-            .into_iter()
-            .filter_map(|capa| bloqueo.geometria_capa(capa, pantalla).map(|g| (capa, g)))
-            .collect()
+    /// El tamaño de la textura de una capa; `None` si no existe o es un fondo.
+    // añadido en la 0.2.4
+    pub fn bloqueo_tamano_capa(&self, capa: bloqueo::Capa) -> Option<(f32, f32)> {
+        self.bloqueo.as_ref()?.0.tamano_capa(capa)
     }
 
-    // añadido en la 0.2.0
-    pub fn bloqueo_entradas(&self) -> [f32; 4] {
-        self.bloqueo
-            .as_ref()
-            .map_or([1.0; 4], |(b, _)| b.entradas())
+    /// Ver [`bloqueo::Bloqueo::trazo`].
+    // añadido en la 0.2.4
+    pub fn bloqueo_trazo(&self, capa: bloqueo::Capa) -> Option<bloqueo::Trazo> {
+        self.bloqueo.as_ref()?.0.trazo(capa)
     }
 
     // añadido en la 0.2.4
-    pub fn bloqueo_transformacion_capa(&self, capa: bloqueo::Capa) -> (f32, f32, f32, f32) {
-        self.bloqueo
-            .as_ref()
-            .map_or((0.0, 1.0, 0.0, 0.0), |(b, _)| b.transformacion_capa(capa))
+    pub fn bloqueo_color_fondo(&self, capa: bloqueo::Capa) -> Option<Color> {
+        self.bloqueo.as_ref()?.0.color_fondo(capa)
     }
 
-    // añadido en la 0.2.4
-    pub fn bloqueo_avisos_animando(&self) -> bool {
+    // añadido en la 0.2.0
+    pub fn bloqueo_entradas(&self) -> [f32; 5] {
         self.bloqueo
             .as_ref()
-            .is_some_and(|(b, _)| b.avisos_animando())
+            .map_or([1.0; 5], |(b, _)| b.entradas())
     }
 
     // añadido en la 0.2.0
@@ -5039,59 +5051,21 @@ impl Shell {
             .is_some_and(|(b, _)| b.avanzar_entrada(ahora))
     }
 
-    pub fn bloqueo_acceso_animando(&self) -> bool {
-        self.bloqueo
-            .as_ref()
-            .is_some_and(|(b, _)| b.acceso_animando())
-    }
-
-    pub fn bloqueo_energia_animando(&self) -> bool {
-        self.bloqueo
-            .as_ref()
-            .is_some_and(|(b, _)| b.energia_animando())
-    }
-
     pub fn bloqueo_medios_activos(&self) -> bool {
         self.bloqueo
             .as_ref()
             .is_some_and(|(b, _)| b.medios_activos())
     }
 
-    // añadido en la 0.2.0
-    pub fn bloqueo_contenido_animando(&self) -> bool {
-        self.bloqueo
-            .as_ref()
-            .is_some_and(|(b, _)| b.contenido_animando())
-    }
-
-    /// La tarjeta de música del bloqueo moviéndose: la barra o un mando.
-    // added 0.2.3
-    pub fn bloqueo_tarjeta_animando(&self) -> bool {
-        self.bloqueo
-            .as_ref()
-            .is_some_and(|(b, _)| b.tarjeta_animando())
-    }
-
-    // añadido en la 0.2.0
-    pub fn bloqueo_medios_avance(&self) -> f32 {
-        self.bloqueo.as_ref().map_or(1.0, |(b, _)| {
-            if b.medios.is_empty() {
-                1.0
-            } else {
-                b.medio_avance()
-            }
-        })
-    }
-
     // añadido en la 0.2.0 -- los cambios de contenido reutilizan el lienzo de la capa, nunca el de pantalla completa.
     pub fn draw_bloqueo_capa(&mut self, capa: bloqueo::Capa, buf: &mut [u8]) -> Vec<Damage> {
-        let Some((bloqueo, pantalla)) = &self.bloqueo else {
+        let Some((bloqueo, _)) = &self.bloqueo else {
             return Vec::new();
         };
-        let pantalla = (pantalla.size.width, pantalla.size.height);
-        let Some((_, _, w, h)) = bloqueo.geometria_capa(capa, pantalla) else {
+        let Some((w, h)) = bloqueo.tamano_capa(capa) else {
             return Vec::new();
         };
+        let nuevo = Canvas::new(Size::new(w, h), self.escala);
         let indice = match self.bloqueo_capas.iter().position(|(c, _)| *c == capa) {
             Some(i) => i,
             None => {
@@ -5101,39 +5075,43 @@ impl Shell {
             }
         };
         let canvas = &mut self.bloqueo_capas[indice].1;
-        if canvas.size != Size::new(w, h) {
-            *canvas = Canvas::new(Size::new(w, h), self.escala);
+        if canvas.size != nuevo.size {
+            *canvas = nuevo;
         }
-        let vista = bloqueo.view_capa(pantalla, capa);
-        Self::paint(
+        tema::pintando_bloqueo(true);
+        let danos = Self::paint(
             canvas,
             &mut self.renderer_modal,
             &mut self.mask,
             &self.theme,
-            vista,
+            bloqueo.view_capa(capa),
             buf,
-        )
+        );
+        tema::pintando_bloqueo(false);
+        danos
     }
 
-    /// Pinta el bloqueo. El buffer sale **transparente** donde no hay nada: el
-    /// fondo lo pone el compositor con la imagen del escritorio.
+    /// Pinta el bloqueo entero en un solo buffer, para ejemplos y tests: el
+    /// compositor dibuja las capas sueltas. Sale **transparente** donde no hay
+    /// nada: el fondo lo pone el compositor con la imagen del escritorio.
     // 0.1.0
     // modified 0.1.1 -- pinta con el renderer modal y la máscara reutilizable
     pub fn draw_bloqueo(&mut self, buf: &mut [u8]) -> Vec<Damage> {
         let Some((bloqueo, canvas)) = self.bloqueo.as_mut() else {
             return Vec::new();
         };
-        // modificado en la 0.2.0 -- compatibilidad de los ejemplos que piden una imagen completa animada.
         bloqueo.avanzar_entrada(std::time::Instant::now());
-        let vista = bloqueo.view((canvas.size.width, canvas.size.height));
-        Self::paint(
+        tema::pintando_bloqueo(true);
+        let danos = Self::paint(
             canvas,
             &mut self.renderer_modal,
             &mut self.mask,
             &self.theme,
-            vista,
+            bloqueo.view(),
             buf,
-        )
+        );
+        tema::pintando_bloqueo(false);
+        danos
     }
 
     /// Qué aplicación hay en ese punto del dock: `(app_id, exec, icono)`.
@@ -5358,6 +5336,11 @@ impl Shell {
     // añadido en la 0.2.4
     pub fn dock_enfocada(&mut self, app_id: Option<&str>) -> bool {
         self.dock_items.set_enfocada(app_id)
+    }
+
+    // añadido en la 0.2.4
+    pub fn dock_companera(&mut self, app_id: Option<&str>) -> bool {
+        self.dock_items.set_companera(app_id)
     }
 
     /// Marca en el dock qué aplicaciones tienen ventana, a partir de los
@@ -5894,15 +5877,30 @@ mod pruebas_actividades {
     }
 }
 
-/// Lo que el bloqueo enseña de cada notificación: aplicación, icono y hora.
+/// Lo que el bloqueo enseña de las notificaciones: una entrada por aplicación,
+/// con cuántas son y cuándo llegó la última. Las que tienen algo urgente van
+/// primero; el resto, en el orden de la lista, de más nueva a más vieja.
 // añadido en la 0.2.4
 fn avisos_bloqueo(lista: &[notificaciones::Notificacion]) -> Vec<bloqueo::AvisoBloqueo> {
-    lista
-        .iter()
-        .map(|n| bloqueo::AvisoBloqueo {
-            app: n.app.clone(),
-            icono: n.icono.clone(),
-            llegada: n.llegada,
-        })
-        .collect()
+    let mut grupos: Vec<(bool, bloqueo::AvisoBloqueo)> = Vec::new();
+    for n in lista {
+        if let Some((urgente, g)) = grupos.iter_mut().find(|(_, g)| g.app == n.app) {
+            *urgente |= n.critica;
+            g.cuantos += 1;
+            g.llegada = g.llegada.max(n.llegada);
+            continue;
+        }
+        grupos.push((
+            n.critica,
+            bloqueo::AvisoBloqueo {
+                app: n.app.clone(),
+                icono: n.icono.clone(),
+                llegada: n.llegada,
+                cuantos: 1,
+            },
+        ));
+    }
+    // Estable: dentro de cada grupo se conserva el orden.
+    grupos.sort_by_key(|(urgente, _)| !urgente);
+    grupos.into_iter().map(|(_, g)| g).collect()
 }

@@ -6,6 +6,7 @@
 //! de la canción, que en la sesión pone el compositor, para juzgar la tarjeta
 //! contra lo que de verdad tiene detrás.
 
+use bookos_shell::bloqueo::{Capa, Estado};
 use bookos_shell::tema::Tema;
 use bookos_shell::{Config, Shell};
 
@@ -21,7 +22,12 @@ fn main() {
     ] {
         for (variante, sonando) in [
             ("sin-musica", None),
-            ("menu", None),
+            ("bateria", None),
+            ("wifi", None),
+            ("apagar", None),
+            ("confirmar", None),
+            ("fallo", None),
+            ("comprobando", None),
             ("musica", Some(cancion(None))),
             // añadido en la 0.2.4 -- la isla plegada con avisos debajo, y desplegados.
             ("avisos", Some(cancion(None))),
@@ -41,6 +47,8 @@ fn main() {
             let pantalla = (2880.0 / ESCALA, 1800.0 / ESCALA);
             let mut shell = Shell::con_config(pantalla.0 as u32, ESCALA, config);
             shell.bloquear("10:42".into(), "lunes, 29 de septiembre".into(), pantalla);
+            // La primera pasada asienta la entrada; sin ella no hay nada que pulsar.
+            shell.bloqueo_avanzar_entrada(std::time::Instant::now());
             // Con carátula hace de BookOS Player: aleatorio puesto y repetir
             // la canción, para ver los cinco mandos. Sin ella, otro
             // reproductor con los tres de siempre.
@@ -62,46 +70,57 @@ fn main() {
                             app: (*app).into(),
                             icono: bookos_shell::icono::propio("notificaciones"),
                             llegada: ahora - std::time::Duration::from_secs(i as u64 * 700),
+                            cuantos: i + 1,
                         })
                         .collect(),
                 );
                 if variante == "avisos-abiertos" {
-                    let (x, y, _, _) = shell
-                        .bloqueo_capas()
-                        .into_iter()
-                        .find(|(c, _)| *c == bookos_shell::bloqueo::Capa::Medios)
-                        .expect("hay música")
-                        .1;
-                    // Bajo la isla plegada: 52 de alto y 16 de aire.
-                    shell.bloqueo_pulsado(x + 10.0, y + 52.0 + 16.0 + 10.0);
+                    pulsar(&mut shell, Capa::FondoAvisos, 20.0, 20.0);
                 }
             }
-            // añadido en la 0.2.0 -- el menú de apagado desplegado, que es donde se ven sus iconos.
-            if variante == "menu" {
-                let b = shell.bloqueo_mut().expect("bloqueo puesto");
-                let (x, y, lado, _) = b.boton_energia(pantalla);
-                shell.bloqueo_pulsado(x + lado / 2.0, y + lado / 2.0);
-                // El menú se abre con muelle aunque las animaciones del bloqueo
-                // estén apagadas: se espera a que asiente.
-                std::thread::sleep(std::time::Duration::from_millis(600));
+            // modificado en la 0.2.4 -- los tres menús, contando desde la derecha.
+            let boton = match variante {
+                "bateria" => Some(120.0),
+                "wifi" => Some(66.0),
+                "apagar" | "confirmar" => Some(22.0),
+                _ => None,
+            };
+            if let Some(desde_la_derecha) = boton {
+                let ancho = shell
+                    .bloqueo_trazo(Capa::Energia)
+                    .expect("la fila se ve")
+                    .rect
+                    .2;
+                pulsar(&mut shell, Capa::Energia, ancho - desde_la_derecha, 22.0);
+            }
+            if variante == "confirmar" {
+                pulsar(&mut shell, Capa::FondoMenu, 80.0, 28.0);
+            }
+            match variante {
+                "fallo" => {
+                    shell.bloqueo_estado(0, Estado::Fallo);
+                }
+                "comprobando" => {
+                    shell.bloqueo_estado(8, Estado::Comprobando);
+                }
+                _ => {}
             }
             // añadido en la 0.2.3 -- la barra agarrada al 60 %: engorda y los
-            // tiempos siguen al dedo. 64 y 244 son `MEDIOS_BARRA_X` y
-            // `MEDIOS_BARRA_W`; 140, el centro de la fila de la barra.
+            // tiempos siguen al dedo. 16 y 308 son sus márgenes y su ancho.
+            if matches!(variante, "caratula" | "agarrada") {
+                pulsar(&mut shell, Capa::FondoMedios, 100.0, 30.0);
+            }
             if variante == "agarrada" {
-                let (x, y, _, _) = shell
-                    .bloqueo_capas()
-                    .into_iter()
-                    .find(|(c, _)| *c == bookos_shell::bloqueo::Capa::Medios)
-                    .expect("hay música")
-                    .1;
-                shell.bloqueo_pulsado(x + 64.0 + 244.0 * 0.6, y + 140.0);
+                pulsar(&mut shell, Capa::FondoMedios, 16.0 + 308.0 * 0.6, 110.0);
             }
             let (w, h) = shell.bloqueo_buffer_size().expect("bloqueo puesto");
             let mut buf = vec![0u8; (w * h * 4) as usize];
             shell.draw_bloqueo(&mut buf);
             // añadido en la 0.2.0 -- los PNG de cada capa permiten detectar recortes sin arrancar una sesión.
-            for (capa, (_, _, cw, ch)) in shell.bloqueo_capas() {
+            for capa in Capa::TODAS {
+                let Some((cw, ch)) = shell.bloqueo_tamano_capa(capa) else {
+                    continue;
+                };
                 let cw = (bookos_shell::a_pixel_entero(cw, ESCALA) * ESCALA) as u32;
                 let ch = (bookos_shell::a_pixel_entero(ch, ESCALA) * ESCALA) as u32;
                 let mut capa_buf = vec![0u8; (cw * ch * 4) as usize];
@@ -123,6 +142,12 @@ fn main() {
             );
         }
     }
+}
+
+/// Un clic en `(dx, dy)` desde la esquina de una capa.
+fn pulsar(shell: &mut Shell, capa: Capa, dx: f32, dy: f32) {
+    let (x, y, _, _) = shell.bloqueo_trazo(capa).expect("la capa se ve").rect;
+    shell.bloqueo_pulsado(x + dx, y + dy);
 }
 
 fn cancion(caratula: Option<&str>) -> bookos_shell::medios::Sonando {

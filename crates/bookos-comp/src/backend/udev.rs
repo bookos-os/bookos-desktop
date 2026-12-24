@@ -83,6 +83,9 @@ struct SalidaKms {
     gamma_atomica: bool,
     /// Último tinte RGB enviado, para reintentos o respaldo legado.
     gamma_rgb: Option<[f32; 3]>,
+    /// Veces seguidas que ha habido que rescatarla sin que llegara un vblank.
+    // añadido en la 0.2.4
+    rescates: u32,
     /// Instante del último `SETGAMMA` legado para no bloquear 120 Hz.
     gamma_legado_ultimo: Option<std::time::Instant>,
 }
@@ -431,9 +434,13 @@ pub fn run(
     {
         let udev = udev.clone();
         state.aplicar_dpms = Some(Box::new(move |encendido| {
-            let mut u = udev
-                .try_borrow_mut()
-                .map_err(|_| "el backend está ocupado dibujando".to_string())?;
+            let mut u = udev.try_borrow_mut().map_err(|_| {
+                bookos_shell::t(
+                    "el backend está ocupado dibujando",
+                    "the display backend is busy",
+                )
+                .to_string()
+            })?;
             for salida in &mut u.salidas {
                 let nombre = salida.output.name();
                 if encendido {
@@ -444,13 +451,27 @@ pub fn run(
                     salida
                         .surface
                         .with_compositor(|compositor| compositor.clear())
-                        .map_err(|err| format!("no se pudo apagar {nombre}: {err}"))?;
+                        .map_err(|err| {
+                            pantallas::segun(
+                                format!("no se pudo apagar {nombre}: {err}"),
+                                format!("couldn’t turn off {nombre}: {err}"),
+                            )
+                        })?;
                     salida.en_vuelo = false;
                     salida.gamma_en_vuelo = false;
                     salida.pendiente = false;
                 }
             }
             Ok(())
+        }));
+    }
+
+    {
+        let udev = udev.clone();
+        state.rehacer_pantallas = Some(Box::new(move |state| {
+            if let Ok(mut u) = udev.try_borrow_mut() {
+                rehacer_pantallas(state, &mut u);
+            }
         }));
     }
 
@@ -475,9 +496,13 @@ pub fn run(
         let udev = udev.clone();
         let lazo = state.loop_handle.clone();
         state.aplicar_pantallas = Some(Box::new(move |peticion| {
-            let mut u = udev
-                .try_borrow_mut()
-                .map_err(|_| "el backend está ocupado dibujando".to_string())?;
+            let mut u = udev.try_borrow_mut().map_err(|_| {
+                bookos_shell::t(
+                    "el backend está ocupado dibujando",
+                    "the display backend is busy",
+                )
+                .to_string()
+            })?;
             aplicar_en_kms(&mut u, &lazo, peticion)
         }));
     }
@@ -521,6 +546,15 @@ pub fn run(
                 } else {
                     smithay::reexports::input::SendEventsMode::DISABLED
                 });
+            }
+        }));
+    }
+
+    {
+        let touchpads = touchpads.clone();
+        state.aplicar_dwt = Some(Box::new(move |activo| {
+            for device in touchpads.borrow().iter() {
+                ajustar_dwt(device, activo);
             }
         }));
     }
@@ -584,6 +618,16 @@ pub fn run(
                             teclados.borrow_mut().push(device.clone());
                         }
                         if device.config_tap_finger_count() > 0 {
+                            let foco = state.ventana_con_foco();
+                            let app = foco.as_ref().and_then(crate::handlers::app_id);
+                            let titulo = foco.as_ref().and_then(crate::handlers::titulo);
+                            ajustar_dwt(
+                                &device,
+                                !crate::handlers::es_rocket_league(
+                                    app.as_deref(),
+                                    titulo.as_deref(),
+                                ),
+                            );
                             touchpads.borrow_mut().push(device);
                         }
                     }
@@ -610,6 +654,7 @@ pub fn run(
                     // Cerrar el frame anterior antes de plantearse otro: si no,
                     // el swapchain se queda sin buffers libres.
                     if let Some(salida) = u.salidas.iter_mut().find(|s| s.surface.crtc() == crtc) {
+                        salida.rescates = 0;
                         if salida.gamma_en_vuelo {
                             salida.gamma_en_vuelo = false;
                             salida.en_vuelo = false;
@@ -747,7 +792,7 @@ pub fn run(
     // El botón de encendido se inhibe para que lo atienda el diálogo del
     // shell; sin shell quedaría muerto, así que en el kiosko lo lleva logind.
     if !kiosko {
-        crate::portal::tema_gtk(true);
+        crate::portal::tema_gtk(true, state.bus_portal.clone());
         crate::keybinds::inhibir_boton_de_encendido();
     }
     crate::backend::escuchar_reanudacion(state);
@@ -777,7 +822,12 @@ pub fn run(
         None => {}
     }
 
+    if !kiosko {
+        crate::vigia::arrancar(state)?;
+    }
+
     let udev_loop = udev.clone();
+    let vigia_vblank = Rc::new(std::cell::Cell::new(false));
     event_loop.run(None, state, move |state| {
         // Si hay trabajo pendiente y no hay frame en el aire, se dibuja al
         // cerrar la vuelta del bucle. El resto del tiempo el proceso duerme en
@@ -806,6 +856,32 @@ pub fn run(
                     }
                 }
             }
+        }
+        // Un solo temporizador mientras haya algo en el aire, no uno por
+        // fotograma: a 120 Hz serían 120 altas y bajas por segundo para un caso
+        // que casi nunca se da. En reposo no queda ninguno.
+        if !vigia_vblank.get()
+            && udev_loop
+                .try_borrow()
+                .is_ok_and(|u| u.salidas.iter().any(|s| s.en_vuelo))
+        {
+            let udev = udev_loop.clone();
+            let puesto = vigia_vblank.clone();
+            let r = state.loop_handle.insert_source(
+                Timer::from_duration(PLAZO_VBLANK),
+                move |_, _, state| {
+                    let sigue = udev
+                        .try_borrow_mut()
+                        .is_ok_and(|mut u| rescatar_atascadas(state, &mut u));
+                    if sigue {
+                        TimeoutAction::ToDuration(PLAZO_VBLANK)
+                    } else {
+                        puesto.set(false);
+                        TimeoutAction::Drop
+                    }
+                },
+            );
+            vigia_vblank.set(r.is_ok());
         }
         state.post_dispatch();
     })?;
@@ -1044,6 +1120,7 @@ fn crear_salidas(
             gamma_en_vuelo: false,
             gamma_atomica: true,
             gamma_rgb: None,
+            rescates: 0,
             gamma_legado_ultimo: None,
         });
     }
@@ -1333,11 +1410,12 @@ fn aplicar_en_kms(
     lazo: &LoopHandle<'static, BookosComp>,
     peticion: &[Peticion],
 ) -> Result<Aplicado, String> {
-    let recursos = u
-        .manager
-        .device()
-        .resource_handles()
-        .map_err(|err| format!("no se pudieron enumerar los recursos DRM: {err}"))?;
+    let recursos = u.manager.device().resource_handles().map_err(|err| {
+        crate::pantallas::segun(
+            format!("no se pudieron enumerar los recursos DRM: {err}"),
+            format!("couldn't list the DRM resources: {err}"),
+        )
+    })?;
     // Preflight completo antes de soltar una salida viva. Los modos y la
     // asignación de CRTC se comprueban primero para que una petición inválida
     // no deje la sesión negra a mitad de la reconstrucción.
@@ -1351,22 +1429,37 @@ fn aplicar_en_kms(
                 c.state() == connector::State::Connected
                     && identificador(u.manager.device(), c) == pedido.id
             })
-            .ok_or_else(|| format!("la pantalla «{}» ya no está conectada", pedido.id))?;
+            .ok_or_else(|| {
+                pantallas::segun(
+                    format!("la pantalla «{}» ya no está conectada", pedido.id),
+                    format!("display “{}” is no longer connected", pedido.id),
+                )
+            })?;
         if !conector.modes().iter().any(|m| {
             let (w, h) = m.size();
             w as u32 == pedido.ancho
                 && h as u32 == pedido.alto
                 && m.vrefresh() * 1000 == pedido.refresco_mhz
         }) {
-            return Err(format!(
-                "«{}» no tiene el modo {}x{}@{}",
-                pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+            return Err(pantallas::segun(
+                format!(
+                    "«{}» no tiene el modo {}x{}@{}",
+                    pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+                ),
+                format!(
+                    "“{}” has no {}x{}@{} mode",
+                    pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+                ),
             ));
         }
         opciones_crtc.push(crtcs_compatibles(&u.manager, &recursos, &conector));
     }
     let asignados = asignar_crtcs(&opciones_crtc).ok_or_else(|| {
-        "no existe una asignación de CRTC compatible para esta combinación".to_string()
+        bookos_shell::t(
+            "no existe una asignación de CRTC compatible para esta combinación",
+            "the graphics card can’t drive this combination of displays",
+        )
+        .to_string()
     })?;
 
     // Si siguen encendidas exactamente las mismas salidas, en los mismos
@@ -1404,8 +1497,12 @@ fn aplicar_en_kms(
     if mismo_conector && puede_actualizar_en_vivo(&actuales_ref, &activas) {
         let mut transformaciones = Vec::with_capacity(activas.len());
         for pedido in &activas {
-            let t = pantallas::transformacion(&pedido.transformacion)
-                .ok_or_else(|| format!("rotación «{}» desconocida", pedido.transformacion))?;
+            let t = pantallas::transformacion(&pedido.transformacion).ok_or_else(|| {
+                pantallas::segun(
+                    format!("rotación «{}» desconocida", pedido.transformacion),
+                    format!("unknown rotation “{}”", pedido.transformacion),
+                )
+            })?;
             transformaciones.push(t);
         }
         let mut vrr_cambiadas: Vec<(usize, bool)> = Vec::new();
@@ -1424,8 +1521,15 @@ fn aplicar_en_kms(
                             .surface
                             .with_compositor(|c| c.use_vrr(old_vrr));
                     }
-                    let verbo = if pedido.vrr { "activar" } else { "desactivar" };
-                    return Err(format!("no se pudo {verbo} VRR en «{}»: {err}", pedido.id));
+                    let (es, en) = if pedido.vrr {
+                        ("activar", "on")
+                    } else {
+                        ("desactivar", "off")
+                    };
+                    return Err(pantallas::segun(
+                        format!("no se pudo {es} VRR en «{}»: {err}", pedido.id),
+                        format!("couldn’t turn {en} VRR on “{}”: {err}", pedido.id),
+                    ));
                 }
                 vrr_cambiadas.push((idx, prev));
             }
@@ -1504,7 +1608,12 @@ fn aplicar_en_kms(
                 c.state() == connector::State::Connected
                     && identificador(u.manager.device(), c) == pedido.id
             })
-            .ok_or_else(|| format!("la pantalla «{}» ya no está conectada", pedido.id))?;
+            .ok_or_else(|| {
+                pantallas::segun(
+                    format!("la pantalla «{}» ya no está conectada", pedido.id),
+                    format!("display “{}” is no longer connected", pedido.id),
+                )
+            })?;
         let modo = conector
             .modes()
             .iter()
@@ -1516,13 +1625,24 @@ fn aplicar_en_kms(
             })
             .copied()
             .ok_or_else(|| {
-                format!(
-                    "«{}» no tiene el modo {}x{}@{}",
-                    pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+                pantallas::segun(
+                    format!(
+                        "«{}» no tiene el modo {}x{}@{}",
+                        pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+                    ),
+                    format!(
+                        "“{}” has no {}x{}@{} mode",
+                        pedido.id, pedido.ancho, pedido.alto, pedido.refresco_mhz
+                    ),
                 )
             })?;
-        let transformacion = pantallas::transformacion(&pedido.transformacion)
-            .ok_or_else(|| format!("rotación «{}» desconocida", pedido.transformacion))?;
+        let transformacion =
+            pantallas::transformacion(&pedido.transformacion).ok_or_else(|| {
+                pantallas::segun(
+                    format!("rotación «{}» desconocida", pedido.transformacion),
+                    format!("unknown rotation “{}”", pedido.transformacion),
+                )
+            })?;
         let nombre = format!("{:?}-{}", conector.interface(), conector.interface_id());
         let (mm_w, mm_h) = conector.size().unwrap_or((0, 0));
         let (fabricante, modelo, _) = datos_edid(u.manager.device(), &conector);
@@ -1565,11 +1685,21 @@ fn aplicar_en_kms(
                 &mut u.renderer,
                 &DrmOutputRenderElements::<GlesRenderer, OverlayElement>::default(),
             )
-            .map_err(|err| format!("KMS rechazó «{}»: {err}", pedido.id))?;
+            .map_err(|err| {
+                pantallas::segun(
+                    format!("KMS rechazó «{}»: {err}", pedido.id),
+                    format!("KMS rejected “{}”: {err}", pedido.id),
+                )
+            })?;
         if pedido.vrr {
             surface
                 .with_compositor(|c| c.use_vrr(true))
-                .map_err(|err| format!("no se pudo activar VRR en «{}»: {err}", pedido.id))?;
+                .map_err(|err| {
+                    pantallas::segun(
+                        format!("no se pudo activar VRR en «{}»: {err}", pedido.id),
+                        format!("couldn’t turn on VRR on “{}”: {err}", pedido.id),
+                    )
+                })?;
         }
         let global = output.create_global::<BookosComp>(&u.display_handle);
         u.salidas.push(SalidaKms {
@@ -1586,6 +1716,7 @@ fn aplicar_en_kms(
             gamma_en_vuelo: false,
             gamma_atomica: true,
             gamma_rgb: None,
+            rescates: 0,
             gamma_legado_ultimo: None,
         });
     }
@@ -1737,6 +1868,81 @@ fn necesita_despertar_animacion(
     alguna_activa: bool,
 ) -> bool {
     animando && hay_salidas && !alguna_activa
+}
+
+/// Un fotograma que tarda más que esto en salir ya no va a salir. Por encima de
+/// los 5 s que `xe` da a un trabajo colgado (`job_timeout_ms`): antes de eso, el
+/// propio kernel lo desatasca.
+// añadido en la 0.2.4
+const PLAZO_VBLANK: Duration = Duration::from_secs(8);
+/// Reinicios de la GPU que se piden por una pantalla atascada antes de dejar de
+/// insistir: cada uno puede cerrar lo que esté usando la GPU.
+const RESCATES_CON_REINICIO: u32 = 2;
+
+fn atascada(salida: &SalidaKms) -> bool {
+    salida.en_vuelo && salida.ultimo_envio.is_some_and(|t| t.elapsed() >= PLAZO_VBLANK)
+}
+
+/// Olvida lo que KMS tuviera a medias y pinta todo desde cero.
+///
+/// Un fotograma recién enviado se respeta: su vblank está al llegar y darlo por
+/// presentado liberaría el buffer que la pantalla está leyendo.
+// añadido en la 0.2.4
+fn rehacer_pantallas(state: &mut BookosComp, u: &mut Udev) {
+    if !u.activa || !state.dpms_encendido {
+        return;
+    }
+    for salida in &mut u.salidas {
+        if atascada(salida) {
+            // Sin esto Smithay sigue esperando ese vblank y deja en cola todo
+            // lo que se le mande después.
+            if let Err(err) = salida.surface.frame_submitted() {
+                tracing::warn!("frame_submitted: {err}");
+            }
+            salida.en_vuelo = false;
+            salida.gamma_en_vuelo = false;
+        }
+        salida.surface.reset_buffers();
+        if let Err(err) = salida.surface.with_compositor(|c| c.reset_state()) {
+            tracing::warn!(pantalla = %salida.output.name(), "reset_state: {err}");
+        }
+        salida.esperando_ritmo = false;
+        salida.pendiente = true;
+    }
+    state.needs_redraw = true;
+}
+
+/// Mira si alguna pantalla lleva demasiado esperando su vblank. Sin esto,
+/// `en_vuelo` se quedaba puesto y esa pantalla no volvía a pintarse nunca.
+/// Devuelve si hay que volver a mirar.
+// añadido en la 0.2.4
+fn rescatar_atascadas(state: &mut BookosComp, u: &mut Udev) -> bool {
+    if !u.activa {
+        return false;
+    }
+    let mut hay = false;
+    let mut reiniciar = false;
+    for salida in u.salidas.iter_mut().filter(|s| atascada(s)) {
+        hay = true;
+        salida.rescates += 1;
+        reiniciar |= salida.rescates <= RESCATES_CON_REINICIO;
+        tracing::error!(
+            pantalla = %salida.output.name(),
+            veces = salida.rescates,
+            "el fotograma enviado no llegó a la pantalla; se rehace"
+        );
+    }
+    if hay {
+        rehacer_pantallas(state, u);
+    }
+    if reiniciar && crate::vigia::alcance() == crate::vigia::Alcance::Conserva {
+        crate::vigia::pedir_reinicio(|resultado| {
+            if let Err(err) = resultado {
+                tracing::warn!("no se pudo reiniciar la GPU: {err}");
+            }
+        });
+    }
+    hay || u.salidas.iter().any(|s| s.en_vuelo)
 }
 
 /// Dibuja cada salida que esté libre. Los vblank son independientes: una
@@ -2339,11 +2545,6 @@ fn configurar_dispositivo(
         // repartir la mitad inferior en zonas se come sitio útil y hace que un
         // clic normal abajo a la derecha salga como botón derecho sin querer.
         let _ = device.config_click_set_method(ClickMethod::Clickfinger);
-        // El puntero se congela mientras se escribe. Sin esto, la palma roza
-        // el touchpad a mitad de una frase y el cursor se va a otra línea.
-        if device.config_dwt_is_available() {
-            let _ = device.config_dwt_set_enabled(true);
-        }
     }
 
     if device.has_capability(smithay::reexports::input::DeviceCapability::Touch) {
@@ -2357,12 +2558,17 @@ fn configurar_dispositivo(
         }
     }
 
+    let natural = if touchpad {
+        cfg.scroll_natural
+    } else {
+        cfg.scroll_natural_raton
+    };
     if device.config_scroll_has_natural_scroll()
         && device
-            .config_scroll_set_natural_scroll_enabled(cfg.scroll_natural)
+            .config_scroll_set_natural_scroll_enabled(natural)
             .is_ok()
     {
-        aplicado.push(format!("scroll_natural={}", cfg.scroll_natural));
+        aplicado.push(format!("scroll_natural={natural}"));
     }
 
     if !aplicado.is_empty() {
@@ -2445,5 +2651,18 @@ mod tests {
         assert!(!super::necesita_despertar_animacion(false, true, false));
         assert!(!super::necesita_despertar_animacion(true, false, false));
         assert!(!super::necesita_despertar_animacion(true, true, true));
+    }
+}
+
+// Al mantener W para acelerar, libinput interpreta que se está escribiendo.
+fn ajustar_dwt(device: &InputDevice, activo: bool) {
+    if device.config_dwt_is_available()
+        && device.config_dwt_enabled() != activo
+        && let Err(error) = device.config_dwt_set_enabled(activo)
+    {
+        tracing::warn!(
+            ?error,
+            "no se pudo ajustar el bloqueo del touchpad al escribir"
+        );
     }
 }

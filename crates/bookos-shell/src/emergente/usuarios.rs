@@ -514,7 +514,7 @@ impl Usuarios {
     }
 
     pub fn view(&self) -> PanelElement<'_> {
-        let cabecera = lista::cabecera(t("Cambiar de usuario", "Fast User Switching"), None, false);
+        let cabecera = lista::cabecera(t("Cambiar de usuario", "Switch user"), None, false);
 
         let cuerpo: PanelElement<'_> = if self.cuentas.is_empty() {
             lista::vacia(t("No hay cuentas", "No accounts"))

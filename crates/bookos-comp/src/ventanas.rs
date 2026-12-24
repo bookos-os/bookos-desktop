@@ -683,6 +683,26 @@ pub fn guardar_restaurar(window: &Window, geo: Rectangle<i32, Logical>) {
     estado(window).restaurar.set(Some(geo));
 }
 
+/// Guarda a dónde volver solo si no hay nada guardado: con la ventana ya
+/// encajada, lo de ahora no es su tamaño flotante.
+// añadido en la 0.2.4
+pub fn recordar_flotante(window: &Window, geo: Rectangle<i32, Logical>) {
+    if estado(window).restaurar.get().is_none() {
+        guardar_restaurar(window, geo);
+    }
+}
+
+/// Si las dos van a volver al mismo sitio, corre la segunda en diagonal.
+// añadido en la 0.2.4
+pub fn escalonar(a: &Window, b: &Window, paso: i32) {
+    if let (Some(ra), Some(mut rb)) = (estado(a).restaurar.get(), estado(b).restaurar.get())
+        && ra.loc == rb.loc
+    {
+        rb.loc += Point::from((paso, paso));
+        guardar_restaurar(b, rb);
+    }
+}
+
 // 0.1.0
 pub fn tomar_restaurar(window: &Window) -> Option<Rectangle<i32, Logical>> {
     estado(window).restaurar.take()
@@ -1043,6 +1063,10 @@ pub enum Zona {
     Maxima,
     Izquierda,
     Derecha,
+    // añadido en la 0.2.4 -- solo desde «Colocar» y recientes: arrastrando con
+    // el ratón, el borde de arriba maximiza y el de abajo es del dock.
+    Arriba,
+    Abajo,
     SupIzq,
     SupDer,
     InfIzq,
@@ -1064,6 +1088,8 @@ impl Zona {
             Zona::Maxima => ((x, y), (w, h)),
             Zona::Izquierda => ((x, y), (mitad_w, h)),
             Zona::Derecha => ((x + mitad_w, y), (resto_w, h)),
+            Zona::Arriba => ((x, y), (w, mitad_h)),
+            Zona::Abajo => ((x, y + mitad_h), (w, resto_h)),
             Zona::SupIzq => ((x, y), (mitad_w, mitad_h)),
             Zona::SupDer => ((x + mitad_w, y), (resto_w, mitad_h)),
             Zona::InfIzq => ((x, y + mitad_h), (mitad_w, resto_h)),
@@ -1920,10 +1946,37 @@ impl BookosComp {
     /// momento en que hay un tamaño real que centrar.
     // 0.1.0
     // modified 0.1.1 -- respeta menús X11, kiosko a pantalla completa, diálogos sobre su dueña y «siempre encima» recordado
+    // modificado en la 0.2.4 -- lo que se soltó del dock en un borde se divide al abrir
     pub fn colocar_si_es_nueva(&mut self, window: &Window) {
         if colocada(window) {
             return;
         }
+        self.colocar_nueva(window);
+        if !colocada(window)
+            || window
+                .x11_surface()
+                .is_some_and(|x| x.is_override_redirect())
+        {
+            return;
+        }
+        crate::raya::recordar(self);
+        let Some(p) = self.por_dividir.take() else {
+            return;
+        };
+        if p.hasta < Instant::now() {
+            return;
+        }
+        let suya = crate::multitarea::raiz(self, window) == *window
+            && crate::handlers::app_id(window)
+                .is_some_and(|id| bookos_shell::mismo_programa(&p.app_id, &id));
+        if suya {
+            crate::multitarea::emparejar_con(self, window, p.zona, p.junto_a);
+        } else {
+            self.por_dividir = Some(p);
+        }
+    }
+
+    fn colocar_nueva(&mut self, window: &Window) {
         let tam = window.geometry().size;
         if tam.w <= 0 || tam.h <= 0 {
             return;
@@ -1955,13 +2008,20 @@ impl BookosComp {
         // añadido en la 0.2.4 -- modo de apertura configurable (`normal`,
         // `maximizada`, `pantalla_completa`) para ventanas principales nuevas
         // (también 2.ª ventana independiente del mismo proceso o pre-maximizada).
+        let maximizar = maximizada(window)
+            || (!es_dialogo
+                && self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada);
+        // Proton arranca maximizado aunque el juego esté configurado a pantalla completa.
+        let juego = !es_dialogo
+            && window.x11_surface().is_some_and(|x| {
+                (maximizar || x.is_maximized())
+                    && crate::handlers::es_rocket_league(Some(&x.class()), None)
+            });
         let quiere_completa = completa(window)
+            || juego
             || (!es_dialogo
                 && self.apertura_ventanas == bookos_shell::AperturaVentanas::PantallaCompleta);
-        let quiere_maximizada = !quiere_completa
-            && (maximizada(window)
-                || (!es_dialogo
-                    && self.apertura_ventanas == bookos_shell::AperturaVentanas::Maximizada));
+        let quiere_maximizada = !quiere_completa && maximizar;
         if quiere_completa {
             let pantalla = self.pantalla_de_ventana(window);
             if puede_maximizarse(window, pantalla.size) {
@@ -3005,7 +3065,35 @@ impl BookosComp {
                 })
             })
             .collect();
-        let mut repintar = false;
+        // Ajustada al área útil, no solo solapada: una flotante que se arrastra
+        // por encima cambiaría el dock a cada paso.
+        let apoyada = self
+            .space
+            .outputs()
+            .find(|o| o.current_location() == (0, 0).into())
+            .is_some_and(|o| {
+                self.space.elements().any(|w| {
+                    self.ventana_cuenta_para_barras(w)
+                        && (maximizada(w)
+                            || matches!(
+                                zona_de(w),
+                                Some(
+                                    Zona::Maxima
+                                        | Zona::Izquierda
+                                        | Zona::Derecha
+                                        | Zona::Abajo
+                                        | Zona::InfIzq
+                                        | Zona::InfDer
+                                )
+                            )
+                            || crate::multitarea::agrupada(self, w))
+                        && crate::escritorios::salida_de(self, w).as_deref() == Some(&o.name())
+                })
+            });
+        let mut repintar = self
+            .shell
+            .as_mut()
+            .is_some_and(|s| s.dock_barra_completa(apoyada));
         for (cual, zona) in zonas {
             let estorba = geometrias.iter().any(|g| g.overlaps(zona));
             if let Some(shell) = self.shell.as_mut() {
@@ -3015,6 +3103,23 @@ impl BookosComp {
         if repintar {
             self.needs_redraw = true;
         }
+    }
+
+    /// La ventana de más arriba de las que se ven.
+    // añadido en la 0.2.4
+    pub fn ventana_delante(&self) -> Option<Window> {
+        self.space
+            .elements()
+            .rev()
+            .find(|w| self.ventana_cuenta_para_barras(w))
+            .cloned()
+    }
+
+    // añadido en la 0.2.4
+    pub fn hay_ventana_delante(&self) -> bool {
+        self.space
+            .elements()
+            .any(|w| self.ventana_cuenta_para_barras(w))
     }
 
     fn ventana_cuenta_para_barras(&self, window: &Window) -> bool {
@@ -3027,6 +3132,14 @@ impl BookosComp {
             && !window
                 .x11_surface()
                 .is_some_and(|x11| x11.is_override_redirect())
+    }
+
+    // Proton anuncia Rocket League como maximizada incluso en modo de juego.
+    // Al cambiar de aplicación, las barras deben volver en la misma salida.
+    fn oculta_barras(&self, ventana: &Window) -> bool {
+        completa(ventana)
+            || (self.juego_enfocado.as_ref() == Some(ventana)
+                && (maximizada(ventana) || ventana.x11_surface().is_some_and(|x| x.is_maximized())))
     }
 
     /// ¿Hay alguna ventana a pantalla completa activa arriba del todo en alguna salida?
@@ -3044,7 +3157,7 @@ impl BookosComp {
                 .elements()
                 .rev()
                 .find(|w| self.ventana_cuenta_para_barras(w))
-                .is_some_and(completa)
+                .is_some_and(|w| self.oculta_barras(w))
         }
     }
 
@@ -3067,7 +3180,7 @@ impl BookosComp {
                     .element_location(window)
                     .is_some_and(|loc| Rectangle::new(loc, window.geometry().size).overlaps(salida))
             })
-            .is_some_and(completa)
+            .is_some_and(|w| self.oculta_barras(w))
     }
 }
 

@@ -4,4 +4,7 @@
 #
 # Sin esto, una perturbación en xHCI, Thunderbolt/USB4 o en el puerto raíz NVMe
 # puede despertar el equipo con la tapa cerrada.
-SUBSYSTEM=="pci", ACTION=="add|change", ATTR{vendor}=="0x8086", KERNEL=="0000:00:07.0|0000:00:07.1|0000:00:0d.0|0000:00:0d.2|0000:00:14.0|0000:00:1c.0", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"
+#
+# Solo en Samsung: las direcciones son comunes a cualquier Intel, y en un sobremesa
+# esto dejaría de despertarlo con el teclado USB.
+SUBSYSTEM=="pci", ACTION=="add|change", ATTR{[dmi/id]sys_vendor}=="SAMSUNG*", ATTR{vendor}=="0x8086", KERNEL=="0000:00:07.0|0000:00:07.1|0000:00:0d.0|0000:00:0d.2|0000:00:14.0|0000:00:1c.0", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"

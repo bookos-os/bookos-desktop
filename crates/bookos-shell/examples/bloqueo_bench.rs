@@ -17,10 +17,8 @@ fn main() {
         let mut shell = Shell::con_config(pantalla.0 as u32, escala, Config::cargar());
         shell.bloquear("10:42".into(), "lunes, 29 de septiembre".into(), pantalla);
         // modificado en la 0.2.0 -- escribir ya solo repinta acceso; se mide el mismo camino que usa el compositor.
-        let (_, (_, _, w, h)) = shell
-            .bloqueo_capas()
-            .into_iter()
-            .find(|(c, _)| *c == Capa::Acceso)
+        let (w, h) = shell
+            .bloqueo_tamano_capa(Capa::Acceso)
             .expect("el bloqueo tiene acceso");
         let w = (bookos_shell::a_pixel_entero(w, escala) * escala) as u32;
         let h = (bookos_shell::a_pixel_entero(h, escala) * escala) as u32;

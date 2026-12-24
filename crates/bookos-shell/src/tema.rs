@@ -469,6 +469,17 @@ pub fn pintando_isla_clara(activo: bool) {
     ISLA_CLARA.store(activo, Ordering::Relaxed);
 }
 
+/// Se está pintando el bloqueo. Su cristal es más fino que el de las tarjetas
+/// del escritorio (ver `bloqueo::fondo_superficie`) y el texto secundario de
+/// los menús de batería y Wi-Fi, que son los mismos, necesita más cuerpo.
+// añadido en la 0.2.4
+static BLOQUEO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// añadido en la 0.2.4
+pub(crate) fn pintando_bloqueo(activo: bool) {
+    BLOQUEO.store(activo, Ordering::Relaxed);
+}
+
 fn isla_clara() -> bool {
     ISLA_CLARA.load(Ordering::Relaxed)
 }
@@ -717,6 +728,12 @@ impl Acento {
     // 0.1.0
     // modified 0.1.1 -- el acento automático sale del fondo
     pub fn color(self) -> Color {
+        self.color_en(es_claro())
+    }
+
+    /// Su color en un tema concreto, sea o no el puesto: las hojas de GTK 4
+    /// llevan los dos a la vez.
+    pub fn color_en(self, tema_claro: bool) -> Color {
         let (claro, oscuro) = match self {
             // El par calibrado del que salen todos los demás: ver el histórico
             // de este fichero.
@@ -740,10 +757,13 @@ impl Acento {
             // primario se leyera como deshabilitado.
             Acento::Grafito => (0x6e6e73, 0xa1a1a6),
             Acento::Automatico => {
-                return color_automatico(hex(PALETA_FONDO[0].load(Ordering::Relaxed)), es_claro());
+                return color_automatico(
+                    hex(PALETA_FONDO[0].load(Ordering::Relaxed)),
+                    tema_claro,
+                );
             }
         };
-        hex(if es_claro() { claro } else { oscuro })
+        hex(if tema_claro { claro } else { oscuro })
     }
 }
 
@@ -986,7 +1006,9 @@ pub const TEXTO2: Color = hex(0x8e8e93);
 pub fn texto2() -> Color {
     // `#8e8e93` sobre `#D8D8DD` da 2,6:1; la maqueta baja un paso, a `#545458`.
     if cristal() {
-        return if es_claro() {
+        return if es_claro() && BLOQUEO.load(Ordering::Relaxed) {
+            hex(0x1c1c1e)
+        } else if es_claro() {
             hex(0x424248)
         } else {
             hex(0xd5d5dd)
@@ -1003,7 +1025,8 @@ pub fn texto2() -> Color {
     }
 }
 
-fn resolver_tinta_en(base: Color, fondo: Color, minimo: f32) -> Color {
+/// `base`, oscurecida o aclarada lo justo para contrastar `minimo` con `fondo`.
+pub fn resolver_tinta_en(base: Color, fondo: Color, minimo: f32) -> Color {
     let objetivo = if luminancia(fondo) > 0.179 {
         Color::BLACK
     } else {
@@ -2006,6 +2029,18 @@ impl Transicion {
         self.inicio = std::time::Instant::now();
         self.tolerancia = 0.0005 * (destino - valor).abs().max(1.0);
         true
+    }
+
+    /// Cambia el muelle a mitad de camino sin que se note: sigue desde donde
+    /// está y a la velocidad que lleva.
+    // añadido en la 0.2.4
+    pub fn poner_parametros(&mut self, parametros: ParametrosMuelle) {
+        let (valor, velocidad) = self.ahora();
+        self.origen = valor;
+        self.velocidad = velocidad;
+        self.inicio = std::time::Instant::now();
+        self.frecuencia = parametros.rigidez.sqrt();
+        self.amortiguacion = parametros.amortiguacion / (2.0 * parametros.rigidez.sqrt());
     }
 
     /// La planta en `valor` sin animar. Para cuando el cambio no es del

@@ -67,6 +67,9 @@ pub struct Estado {
     /// de un vistazo dónde van a ir las teclas.
     pub activa: bool,
     pub maximizada: bool,
+    /// Comparte pantalla: llega a los bordes, pero su botón aún maximiza.
+    // añadido en la 0.2.4
+    pub dividida: bool,
     /// El botón bajo el cursor, y el que se está pulsando.
     pub señalado: Option<Boton>,
     pub pulsado: Option<Boton>,
@@ -126,20 +129,26 @@ pub fn pestana_en(ancho: f32, cantidad: usize, x: f32) -> Option<usize> {
 /// rasterizar de nuevo por cada cambio de tinta.
 // 0.1.0
 fn glifo(boton: Boton, maximizada: bool) -> String {
-    const TRAZO: &str = r##"fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round""##;
+    // Los mismos dibujos que llevan las ventanas de las apps (Icons/propio).
     let dibujo = match boton {
         // La referencia usa una raya horizontal, no el chevron anterior.
-        Boton::Minimizar => format!(r#"<path d="M3.5 8 H12.5" {TRAZO}/>"#),
+        Boton::Minimizar => {
+            r##"<g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M5 12h14" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>"##
+        }
         // Maximizar es un cuadrado. Cuando ya está maximizada se enseñan dos
         // cuadrados superpuestos para comunicar que el botón restaura.
         Boton::Maximizar if maximizada => {
-            r##"<path d="M5.5 3.5 H12.5 V10.5 H5.5 Z M3.5 5.5 V12.5 H10.5" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"##.to_string()
+            r##"<g transform="translate(-1.620 -1.620) scale(1.135)"><rect x="4" y="8" width="12" height="12" rx="3" fill="none" stroke="#ffffff" stroke-width="2.4"/><path d="M8 4.500h8.500a3 3 0 0 1 3 3V16" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>"##
         }
-        Boton::Maximizar => format!(r#"<path d="M3.5 3.5 H12.5 V12.5 H3.5 Z" {TRAZO}/>"#),
-        Boton::Cerrar => format!(r#"<path d="M4.6 4.6 L11.4 11.4 M11.4 4.6 L4.6 11.4" {TRAZO}/>"#),
+        Boton::Maximizar => {
+            r##"<g transform="translate(-1.620 -1.620) scale(1.135)"><rect x="5" y="5" width="14" height="14" rx="3.5" fill="none" stroke="#ffffff" stroke-width="2.4"/></g>"##
+        }
+        Boton::Cerrar => {
+            r##"<g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>"##
+        }
     };
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">{dibujo}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24">{dibujo}</svg>"#
     )
 }
 
@@ -279,7 +288,7 @@ pub fn vista(estado: &Estado, ancho: f32) -> PanelElement<'static> {
     // Restaurada, la barra forma las dos esquinas superiores de la ventana.
     // Maximizada toca los bordes de la salida y debe volver a ser rectangular:
     // un radio ahí dejaría ver dos cuñas del fondo en las esquinas.
-    let radio = if estado.maximizada {
+    let radio = if estado.maximizada || estado.dividida {
         iced_core::border::Radius::default()
     } else {
         iced_core::border::Radius::default()

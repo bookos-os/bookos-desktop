@@ -137,14 +137,21 @@ fn el_reloj_central_se_dibuja_y_recibe_el_clic_en_el_centro() {
 /// Con `BOOKOS_SONIDO_PNG=/ruta.png` guarda lo que pinta, para poder mirarlo.
 #[test]
 fn el_sonido_se_abre_y_su_deslizador_arrastra() {
-    let mut shell = shell(1.0);
+    let mut shell = Shell::con_config(
+        ANCHO,
+        1.0,
+        Config {
+            derecha: vec!["volumen".into()],
+            ..Config::default()
+        },
+    );
     // El centro del icono del volumen, sacado de las mismas zonas que usa el
     // compositor para repartir los clics.
     let (_, x0, x1) = shell
         .zonas_panel()
         .into_iter()
         .find(|(n, _, _)| *n == "volumen")
-        .expect("el volumen está en el panel de serie");
+        .expect("el volumen está en el panel");
     shell.panel_pulsado((x0 + x1) / 2.0, 8.0);
     assert!(shell.hay_emergente(), "el volumen no abrió su emergente");
 
@@ -1225,7 +1232,7 @@ fn el_bloqueo_enseña_la_foto_de_la_configuracion() {
 /// mitad, el reloj y el avatar ocupan el doble de lo que les toca.
 #[test]
 fn el_bloqueo_se_pinta_con_reloj_avatar_y_campo() {
-    use bookos_shell::bloqueo::{Estado, Medio};
+    use bookos_shell::bloqueo::Estado;
 
     let pantalla = (1645.0, 1029.0);
     // Igual que el de la foto: un solo fotograma, y con la entrada animada ese
@@ -1264,19 +1271,19 @@ fn el_bloqueo_se_pinta_con_reloj_avatar_y_campo() {
     // Y con algo sonando, la tarjeta se añade sin cambiar el tamaño.
     if let Some(b) = shell.bloqueo_mut() {
         b.estado = Estado::Fallo;
-        b.medios.push(Medio {
-            fuente: None,
-            caratula: None,
+        b.poner_medio(Some(bookos_shell::medios::Sonando {
             bus: "org.mpris.MediaPlayer2.prueba".into(),
+            aplicacion: "Prueba".into(),
+            caratula: None,
             titulo: "Recording".into(),
-            detalle: "0:37".into(),
-            color: iced_core::Color::from_rgb(0.9, 0.2, 0.2),
-            progreso: Some(0.2),
+            artista: "0:37".into(),
+            reproduciendo: true,
             posicion: Some(37),
             duracion: Some(185),
-            reproduciendo: true,
+            posicion_ms: Some(37_000),
+            duracion_ms: Some(185_000),
             calidad: None,
-        });
+        }));
     }
     let mut buf2 = vec![0u8; (w * h * 4) as usize];
     shell.draw_bloqueo(&mut buf2);
@@ -1288,9 +1295,8 @@ fn el_bloqueo_se_pinta_con_reloj_avatar_y_campo() {
     );
 
     // Y con el menú de apagado desplegado, que es la otra variante del diseño.
-    if let Some(b) = shell.bloqueo_mut() {
-        b.menu = true;
-    }
+    // El de apagar es el último botón de la fila de arriba a la derecha.
+    shell.bloqueo_pulsado(pantalla.0 - 33.0, 34.0);
     let mut buf3 = vec![0u8; (w * h * 4) as usize];
     shell.draw_bloqueo(&mut buf3);
     volcar("BOOKOS_BLOQUEO_MENU_PNG", &buf3, w, h);
@@ -1563,33 +1569,21 @@ fn el_menu_del_bloqueo_se_despliega() {
         .bloqueo_buffer_size()
         .expect("hay superficie de bloqueo");
 
-    // El centro del botón de los tres puntos, arriba a la derecha como en el
-    // greeter (0.2.0).
-    shell.bloqueo_pulsado(pantalla.0 - 50.0, 50.0);
+    // Asentada la entrada, el de apagar: el último de la fila de arriba.
+    shell.draw_bloqueo(&mut vec![0u8; (w * h * 4) as usize]);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    shell.draw_bloqueo(&mut vec![0u8; (w * h * 4) as usize]);
+    shell.bloqueo_pulsado(pantalla.0 - 33.0, 34.0);
 
-    let alto_menu = |shell: &mut Shell| -> u32 {
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        shell.draw_bloqueo(&mut buf);
-        let alfa = |y: u32| buf[((y * w + w - 60) * 4 + 3) as usize];
-        // Solo por debajo del botón: es donde cuelga el menú.
-        let filas: Vec<u32> = (90..h / 2).filter(|y| alfa(*y) > 30).collect();
-        match (filas.first(), filas.last()) {
-            (Some(a), Some(b)) => b - a,
-            _ => 0,
-        }
-    };
-
-    let inicial = alto_menu(&mut shell);
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let final_ = alto_menu(&mut shell);
-    assert!(
-        inicial < final_,
-        "el menú no se desplegó: {inicial} → {final_}"
-    );
-    assert!(
-        final_ > 100,
-        "el menú no acabó de desplegarse: {final_} px de alto"
-    );
+    // modificado en la 0.2.4 -- el menú ya no crece repintándose: la GPU lo
+    // funde y lo baja a su sitio, y eso es lo que se mide.
+    let menu = |shell: &Shell| shell.bloqueo_trazo(bookos_shell::bloqueo::Capa::FondoMenu);
+    let inicial = menu(&shell).map_or(0.0, |t| t.alfa);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let final_ = menu(&shell).expect("el menú está abierto");
+    assert!(inicial < 0.9, "el menú salió de golpe: {inicial}");
+    assert!(final_.alfa > 0.99, "el menú no acabó de salir: {final_:?}");
+    assert!(final_.rect.3 > 100.0, "el menú está vacío: {final_:?}");
 }
 
 /// El diálogo del botón de encendido se pinta y sus cinco opciones responden.
@@ -2036,6 +2030,7 @@ fn la_barra_de_titulo_pinta_sus_botones() {
         titulo: "Konsole — bash".into(),
         activa: true,
         maximizada: false,
+        dividida: false,
         señalado: Some(Boton::Cerrar),
         pulsado: None,
     };
@@ -2086,6 +2081,7 @@ fn la_barra_de_titulo_pinta_sus_botones() {
         titulo: "Konsole — bash".into(),
         activa: true,
         maximizada: false,
+        dividida: false,
         señalado: Some(Boton::Cerrar),
         pulsado: None,
     };
@@ -2102,6 +2098,7 @@ fn la_barra_de_titulo_pinta_sus_botones() {
         titulo: "Konsole — bash".into(),
         activa: true,
         maximizada: true,
+        dividida: false,
         señalado: None,
         pulsado: None,
     };
@@ -2346,7 +2343,7 @@ fn la_entrada_del_bloqueo_se_anima() {
 /// 1,75). Con `BOOKOS_BLOQUEO_1280_PNG=/ruta.png` se puede mirar el PNG.
 #[test]
 fn el_bloqueo_no_se_solapa_a_1280x800() {
-    use bookos_shell::bloqueo::{Estado, Medio};
+    use bookos_shell::bloqueo::Estado;
 
     let pantalla = (1280.0, 800.0);
     let mut config = Config::default();
@@ -2354,19 +2351,19 @@ fn el_bloqueo_no_se_solapa_a_1280x800() {
     let mut shell = Shell::con_config(ANCHO, 1.0, config);
     shell.bloquear("23:50".into(), "jueves, 17 de septiembre".into(), pantalla);
     if let Some(b) = shell.bloqueo_mut() {
-        b.medios.push(Medio {
-            fuente: None,
-            caratula: None,
+        b.poner_medio(Some(bookos_shell::medios::Sonando {
             bus: "org.mpris.MediaPlayer2.prueba".into(),
+            aplicacion: "Prueba".into(),
+            caratula: None,
             titulo: "Surface of a Glass Lake".into(),
-            detalle: "_1_975".into(),
-            color: iced_core::Color::from_rgb(0.35, 0.4, 0.9),
-            progreso: Some(0.25),
+            artista: "_1_975".into(),
+            reproduciendo: false,
             posicion: Some(13),
             duracion: Some(52),
-            reproduciendo: false,
+            posicion_ms: Some(13_000),
+            duracion_ms: Some(52_000),
             calidad: None,
-        });
+        }));
     }
     assert_eq!(
         shell.bloqueo_mut().map(|b| {

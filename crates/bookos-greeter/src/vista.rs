@@ -33,10 +33,7 @@ const GRUPO_PANEL: f32 = 6.0;
 const BALDOSA_PANEL: f32 = INTERIOR_PANEL - GRUPO_PANEL * 2.0;
 const CAPSULA_PAD: f32 = 6.0;
 
-const RAYO_BATERIA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z"/></svg>"##;
-const AVISO_BATERIA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z"/></svg>"##;
-
-pub const TECLADO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9.25h.5m3.25 0h.5m3.25 0h.5m3.25 0h.5M6 12.25h.5m3.25 0h.5m3.25 0h.5m3.25 0h.5M8 15.25h8"/></svg>"##;
+pub const TECLADO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-0.960 -0.960) scale(1.08)"><mask id="bp-teclado-13" maskUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="28"><rect x="-2" y="-2" width="28" height="28" fill="#fff"/><path d="M6.500 10h.01M10 10h.01M14 10h.01M17.500 10h.01M6.500 14h.01M17.500 14h.01" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.500 14h5" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></mask><g mask="url(#bp-teclado-13)"><rect x="2" y="5.5" width="20" height="13" rx="3.2" fill="#ffffff"/></g></g></svg>"##;
 
 type Elemento<'a> = Element<'a, Mensaje>;
 
@@ -930,22 +927,20 @@ impl Acceso {
         let pastilla = match &detalle.dato {
             None => Some((
                 self.idioma.t("Corriente", "AC power"),
-                RAYO_BATERIA,
+                "rayo",
                 tema::verde(),
             )),
-            Some(b) if b.charging => Some((
-                self.idioma.t("Cargando", "Charging"),
-                RAYO_BATERIA,
-                tema::verde(),
-            )),
+            Some(b) if b.charging => {
+                Some((self.idioma.t("Cargando", "Charging"), "rayo", tema::verde()))
+            }
             Some(b) if b.plugged => Some((
                 self.idioma.t("Enchufado", "Plugged in"),
-                RAYO_BATERIA,
+                "rayo",
                 tema::verde(),
             )),
             Some(_) if baja => Some((
                 self.idioma.t("Batería baja", "Low battery"),
-                AVISO_BATERIA,
+                "aviso",
                 tema::rojo(),
             )),
             Some(_) => None,
@@ -960,12 +955,11 @@ impl Acceso {
         .spacing(8.0 * u)
         .height(22.0 * u)
         .align_y(Center);
-        if let Some((rotulo, svg_icono, color_icono)) = pastilla {
-            let ic = icono::desde_svg(svg_icono);
+        if let Some((rotulo, nombre_icono, color_icono)) = pastilla {
             titulo_fila = titulo_fila.push(
                 container(
                     row![
-                        pictograma(&ic, 12.0 * u, 12.0 * u, Some(tema::alfa(color_icono, alfa))),
+                        propio(nombre_icono, 12.0 * u, tema::alfa(color_icono, alfa)),
                         text(rotulo)
                             .size(11.0 * u)
                             .font(peso(Weight::Semibold))
@@ -1316,6 +1310,11 @@ impl Acceso {
             );
         }
         if let Some(err) = self.wifi_error.as_deref().or(wifi.error.as_deref()) {
+            let err = if err == crate::sistema::SIN_NETWORKMANAGER {
+                self.idioma.t(err, "NetworkManager is unavailable")
+            } else {
+                err
+            };
             cuerpo = cuerpo.push(
                 container(
                     text(err)
@@ -1459,7 +1458,7 @@ impl Acceso {
             ));
         } else if !wifi.encendida {
             cuerpo = cuerpo.push(vacia(
-                self.idioma.t("Wi-Fi apagado", "Wi-Fi is off").into(),
+                self.idioma.t("Wi-Fi apagado", "Wi-Fi off").into(),
             ));
         } else if wifi.redes.is_empty() {
             cuerpo = cuerpo.push(vacia(
@@ -1643,7 +1642,7 @@ impl Acceso {
         let mut filas = column![];
         for (i, (etiqueta, icono, peticion)) in entradas.iter().enumerate() {
             let etiqueta_traducida = match peticion {
-                Peticion::Apagar => self.idioma.t("Apagar", "Shut Down"),
+                Peticion::Apagar => self.idioma.t("Apagar", "Shut down"),
                 Peticion::Reiniciar => self.idioma.t("Reiniciar", "Restart"),
                 Peticion::Suspender => self.idioma.t("Suspender", "Sleep"),
                 Peticion::Hibernar => self.idioma.t("Hibernar", "Hibernate"),
@@ -2376,7 +2375,7 @@ impl Acceso {
             (None, Estado::Pregunta { texto, .. }) => (texto.as_str(), None),
             (None, Estado::Aviso(aviso)) => (aviso.as_str(), None),
             (None, Estado::Ocupado(Operacion::Autenticar)) => {
-                (self.idioma.t("Comprobando…", "Verifying…"), None)
+                (self.idioma.t("Comprobando…", "Checking…"), None)
             }
             (None, Estado::Ocupado(Operacion::Iniciar)) => (
                 self.idioma.t("Entrando en BookOS…", "Signing in…"),

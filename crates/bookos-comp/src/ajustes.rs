@@ -197,6 +197,7 @@ fn config_json(config: &bookos_shell::Config) -> serde_json::Value {
         "toque_para_clic": config.entrada.toque_para_clic,
         "scroll_natural": config.entrada.scroll_natural,
     });
+    json["scroll_natural_raton"] = config.entrada.scroll_natural_raton.into();
     json["salvapantallas_inactividad"] = config.salvapantallas_inactividad.into();
     json["atenuacion_inactividad"] = config.atenuacion_inactividad.into();
     json["salvapantallas_estilo"] = config.salvapantallas_estilo.nombre().into();
@@ -292,21 +293,36 @@ fn config_json(config: &bookos_shell::Config) -> serde_json::Value {
 // 0.1.0
 // modified 0.1.1 -- valida las claves nuevas de salvapantallas, atenuación, apagado y táctil
 fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
-    let valor: serde_json::Value =
-        serde_json::from_str(json).map_err(|err| format!("JSON no válido: {err}"))?;
-    let objeto = valor
-        .as_object()
-        .ok_or_else(|| "la configuración debe ser un objeto JSON".to_string())?;
+    let valor: serde_json::Value = serde_json::from_str(json).map_err(|err| {
+        crate::pantallas::segun(
+            format!("JSON no válido: {err}"),
+            format!("Invalid JSON: {err}"),
+        )
+    })?;
+    let objeto = valor.as_object().ok_or_else(|| {
+        bookos_shell::t(
+            "la configuración debe ser un objeto JSON",
+            "the configuration must be a JSON object",
+        )
+        .to_string()
+    })?;
     if let Some(version) = objeto.get("version")
         && version.as_u64() != Some(1)
     {
-        return Err("versión de configuración no compatible".into());
+        return Err(bookos_shell::t(
+            "versión de configuración no compatible",
+            "unsupported configuration version",
+        )
+        .into());
     }
 
     let texto = |v: &serde_json::Value, clave: &str| {
-        v.as_str()
-            .map(str::to_string)
-            .ok_or_else(|| format!("«{clave}» debe ser texto"))
+        v.as_str().map(str::to_string).ok_or_else(|| {
+            crate::pantallas::segun(
+                format!("«{clave}» debe ser texto"),
+                format!("“{clave}” must be text"),
+            )
+        })
     };
     let booleano = |v: &serde_json::Value, clave: &str| {
         v.as_bool()
@@ -317,25 +333,43 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                     "no".to_string()
                 }
             })
-            .ok_or_else(|| format!("«{clave}» debe ser booleano"))
+            .ok_or_else(|| {
+                crate::pantallas::segun(
+                    format!("«{clave}» debe ser booleano"),
+                    format!("“{clave}” must be a boolean"),
+                )
+            })
     };
     let numero = |v: &serde_json::Value, clave: &str, min: f64, max: f64| {
         let n = v
             .as_f64()
             .filter(|n| n.is_finite() && (min..=max).contains(n))
-            .ok_or_else(|| format!("«{clave}» debe estar entre {min} y {max}"))?;
+            .ok_or_else(|| {
+                crate::pantallas::segun(
+                    format!("«{clave}» debe estar entre {min} y {max}"),
+                    format!("“{clave}” must be between {min} and {max}"),
+                )
+            })?;
         Ok::<_, String>(n.to_string())
     };
     let entero = |v: &serde_json::Value, clave: &str, min: u64, max: u64| {
         let n = v
             .as_u64()
             .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| format!("«{clave}» debe ser un entero entre {min} y {max}"))?;
+            .ok_or_else(|| {
+                crate::pantallas::segun(
+                    format!("«{clave}» debe ser un entero entre {min} y {max}"),
+                    format!("“{clave}” must be an integer between {min} and {max}"),
+                )
+            })?;
         Ok::<_, String>(n.to_string())
     };
     let seguro = |s: &str, clave: &str, separadores: &[char]| {
         if s.len() > 1024 || s.contains(['\n', '\r']) || s.contains(separadores) {
-            Err(format!("«{clave}» contiene separadores no permitidos"))
+            Err(crate::pantallas::segun(
+                format!("«{clave}» contiene separadores no permitidos"),
+                format!("“{clave}” contains separators that aren't allowed"),
+            ))
         } else {
             Ok(s.to_string())
         }
@@ -347,7 +381,10 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
         if bookos_shell::WIDGETS_DISPONIBLES.contains(&s.as_str()) {
             Ok(s)
         } else {
-            Err(format!("«{clave}» lleva un widget desconocido: «{s}»"))
+            Err(crate::pantallas::segun(
+                format!("«{clave}» lleva un widget desconocido: «{s}»"),
+                format!("“{clave}” has an unknown widget: “{s}”"),
+            ))
         }
     };
 
@@ -381,22 +418,32 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || "_-+,".contains(c))
                     {
-                        return Err("«teclado» contiene caracteres no permitidos".into());
+                        return Err(bookos_shell::t(
+                            "«teclado» contiene caracteres no permitidos",
+                            "“teclado” contains characters that aren't allowed",
+                        )
+                        .into());
                     }
                     v
                 }
             }
             "derecha" | "nombres_escritorios" => {
-                let items = valor
-                    .as_array()
-                    .ok_or_else(|| format!("«{clave}» debe ser una lista"))?;
+                let items = valor.as_array().ok_or_else(|| {
+                    crate::pantallas::segun(
+                        format!("«{clave}» debe ser una lista"),
+                        format!("“{clave}” must be a list"),
+                    )
+                })?;
                 let max = if clave == "nombres_escritorios" {
                     5
                 } else {
                     32
                 };
                 if items.len() > max {
-                    return Err(format!("«{clave}» tiene demasiados elementos"));
+                    return Err(crate::pantallas::segun(
+                        format!("«{clave}» tiene demasiados elementos"),
+                        format!("“{clave}” has too many items"),
+                    ));
                 }
                 let nombres = items
                     .iter()
@@ -408,14 +455,17 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                         // El panel busca el widget por nombre para el clic: con
                         // dos iguales, uno de ellos no respondería.
                         if nombres[..n].contains(nombre) {
-                            return Err(format!("«derecha» repite el widget «{nombre}»"));
+                            return Err(crate::pantallas::segun(
+                                format!("«derecha» repite el widget «{nombre}»"),
+                                format!("“derecha” repeats the widget “{nombre}”"),
+                            ));
                         }
                     }
                     let en_centro =
                         objeto.get("centro").and_then(|v| v.as_str()) == Some("privacidad");
                     if !en_centro && !nombres.iter().any(|n| n == "privacidad") {
                         return Err(
-                            "«derecha» debe incluir «privacidad»: los puntos de privacidad no se pueden quitar"
+                            bookos_shell::t("«derecha» debe incluir «privacidad»: los puntos de privacidad no se pueden quitar", "“derecha” must include “privacidad”: the privacy dots can't be removed")
                                 .into(),
                         );
                     }
@@ -423,21 +473,35 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 nombres.join(", ")
             }
             "dock" => {
-                let items = valor
-                    .as_array()
-                    .ok_or_else(|| "«dock» debe ser una lista".to_string())?;
+                let items = valor.as_array().ok_or_else(|| {
+                    bookos_shell::t("«dock» debe ser una lista", "“dock” must be a list")
+                        .to_string()
+                })?;
                 if items.len() > 64 {
-                    return Err("«dock» tiene demasiados lanzadores".into());
+                    return Err(bookos_shell::t(
+                        "«dock» tiene demasiados lanzadores",
+                        "“dock” has too many launchers",
+                    )
+                    .into());
                 }
                 items
                     .iter()
                     .map(|item| {
-                        let o = item
-                            .as_object()
-                            .ok_or_else(|| "cada lanzador debe ser un objeto".to_string())?;
+                        let o = item.as_object().ok_or_else(|| {
+                            bookos_shell::t(
+                                "cada lanzador debe ser un objeto",
+                                "each launcher must be an object",
+                            )
+                            .to_string()
+                        })?;
                         let campo = |n: &str| {
                             o.get(n)
-                                .ok_or_else(|| format!("falta dock.{n}"))
+                                .ok_or_else(|| {
+                                    crate::pantallas::segun(
+                                        format!("falta dock.{n}"),
+                                        format!("dock.{n} is missing"),
+                                    )
+                                })
                                 .and_then(|v| texto(v, n))
                                 .and_then(|s| seguro(&s, n, &[':', ',']))
                         };
@@ -485,52 +549,77 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             "bloqueo_reloj_grosor" => {
                 let v = entero(valor, clave, 100, 900)?;
                 if v.parse::<u16>().is_ok_and(|n| n % 100 != 0) {
-                    return Err("«bloqueo_reloj_grosor» va de 100 en 100".into());
+                    return Err(bookos_shell::t(
+                        "«bloqueo_reloj_grosor» va de 100 en 100",
+                        "“bloqueo_reloj_grosor” goes in steps of 100",
+                    )
+                    .into());
                 }
                 v
             }
             "fondo_encaje" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::EncajeFondo::desde_nombre(&v).is_none() {
-                    return Err(
-                        "«fondo_encaje» debe ser rellenar, ajustar, ancho, estirar o centrar"
-                            .into(),
-                    );
+                    return Err(bookos_shell::t(
+                        "«fondo_encaje» debe ser rellenar, ajustar, ancho, estirar o centrar",
+                        "“fondo_encaje” must be rellenar, ajustar, ancho, estirar or centrar",
+                    )
+                    .into());
                 }
                 v
             }
             "salvapantallas_estilo" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::EstiloSalvapantallas::desde_nombre(&v).is_none() {
-                    return Err("«salvapantallas_estilo» debe ser estela o rebote".into());
+                    return Err(bookos_shell::t(
+                        "«salvapantallas_estilo» debe ser estela o rebote",
+                        "“salvapantallas_estilo” must be estela or rebote",
+                    )
+                    .into());
                 }
                 v
             }
             "bloqueo_reloj_formato" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::FormatoReloj::desde_nombre(&v).is_none() {
-                    return Err("«bloqueo_reloj_formato» debe ser 12h o 24h".into());
+                    return Err(bookos_shell::t(
+                        "«bloqueo_reloj_formato» debe ser 12h o 24h",
+                        "“bloqueo_reloj_formato” must be 12h or 24h",
+                    )
+                    .into());
                 }
                 v
             }
             "bloqueo_reloj_color" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::ColorReloj::desde_nombre(&v).is_none() {
-                    return Err("«bloqueo_reloj_color» debe ser blanco o tono".into());
+                    return Err(bookos_shell::t(
+                        "«bloqueo_reloj_color» debe ser blanco o tono",
+                        "“bloqueo_reloj_color” must be blanco or tono",
+                    )
+                    .into());
                 }
                 v
             }
             "bloqueo_reloj_diseno" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::DisenoReloj::desde_nombre(&v).is_none() {
-                    return Err("«bloqueo_reloj_diseno» debe ser linea, apilado, texto, digital o compacto".into());
+                    return Err(bookos_shell::t(
+                        "«bloqueo_reloj_diseno» debe ser linea, apilado, texto, digital o compacto",
+                        "“bloqueo_reloj_diseno” must be linea, apilado, texto, digital or compacto",
+                    )
+                    .into());
                 }
                 v
             }
             "bloqueo_reloj_fuente" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::FuenteReloj::desde_nombre(&v).is_none() {
-                    return Err("«bloqueo_reloj_fuente» no es un estilo de reloj conocido".into());
+                    return Err(bookos_shell::t(
+                        "«bloqueo_reloj_fuente» no es un estilo de reloj conocido",
+                        "“bloqueo_reloj_fuente” isn't a known clock style",
+                    )
+                    .into());
                 }
                 v
             }
@@ -549,19 +638,28 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             | "panel_esquiva"
             | "toque_para_clic"
             | "scroll_natural"
+            | "scroll_natural_raton"
             | "pantalla_tactil"
             | "teclado_pantalla" => booleano(valor, clave)?,
             "tema" => {
                 let v = texto(valor, clave)?;
                 if !matches!(v.as_str(), "claro" | "oscuro" | "automatico") {
-                    return Err("«tema» debe ser claro, oscuro o automatico".into());
+                    return Err(bookos_shell::t(
+                        "«tema» debe ser claro, oscuro o automatico",
+                        "“tema” must be claro, oscuro or automatico",
+                    )
+                    .into());
                 }
                 v
             }
             "efectos" => {
                 let v = texto(valor, clave)?;
                 if !matches!(v.as_str(), "completos" | "reducidos") {
-                    return Err("«efectos» debe ser completos o reducidos".into());
+                    return Err(bookos_shell::t(
+                        "«efectos» debe ser completos o reducidos",
+                        "“efectos” must be completos or reducidos",
+                    )
+                    .into());
                 }
                 v
             }
@@ -570,13 +668,22 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 match v.as_str() {
                     "opaco" | "opaque" => "opaco".to_string(),
                     "cristal" | "frosted" => "cristal".to_string(),
-                    _ => return Err("«superficies» debe ser opaco o cristal".into()),
+                    _ => {
+                        return Err(bookos_shell::t(
+                            "«superficies» debe ser opaco o cristal",
+                            "“superficies” must be opaco or cristal",
+                        )
+                        .into());
+                    }
                 }
             }
             "cristal_transparencia" => valor
                 .as_u64()
                 .filter(|&n| n <= 100)
-                .ok_or("«cristal_transparencia» debe ser un entero entre 0 y 100")?
+                .ok_or(bookos_shell::t(
+                    "«cristal_transparencia» debe ser un entero entre 0 y 100",
+                    "“cristal_transparencia” must be an integer between 0 and 100",
+                ))?
                 .to_string(),
             "alto_contraste"
             | "bateria_porcentaje"
@@ -593,7 +700,11 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             "modo_concentracion" => {
                 let v = texto(valor, clave)?.trim().to_lowercase();
                 if v.contains('\n') || v.contains('=') {
-                    return Err("«modo_concentracion» contiene caracteres no válidos".into());
+                    return Err(bookos_shell::t(
+                        "«modo_concentracion» contiene caracteres no válidos",
+                        "“modo_concentracion” contains invalid characters",
+                    )
+                    .into());
                 }
                 v
             }
@@ -605,24 +716,32 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                             .iter()
                             .any(|r| u64::from(*r) == *n)
                     })
-                    .ok_or("«captura_retardo» debe ser 0, 3, 5 o 10")?;
+                    .ok_or(bookos_shell::t(
+                        "«captura_retardo» debe ser 0, 3, 5 o 10",
+                        "“captura_retardo” must be 0, 3, 5 or 10",
+                    ))?;
                 n.to_string()
             }
             "dock_tamano" => entero(valor, clave, 32, 80)?,
             "panel_tamano" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::TamanoPanel::desde_nombre(&v).is_none() {
-                    return Err("«panel_tamano» debe ser pequeno, mediano o grande".into());
+                    return Err(bookos_shell::t(
+                        "«panel_tamano» debe ser pequeno, mediano o grande",
+                        "“panel_tamano” must be pequeno, mediano or grande",
+                    )
+                    .into());
                 }
                 v
             }
             "apertura_ventanas" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::AperturaVentanas::desde_nombre(&v).is_none() {
-                    return Err(
-                        "«apertura_ventanas» debe ser normal, maximizada o pantalla_completa"
-                            .into(),
-                    );
+                    return Err(bookos_shell::t(
+                        "«apertura_ventanas» debe ser normal, maximizada o pantalla_completa",
+                        "“apertura_ventanas” must be normal, maximizada or pantalla_completa",
+                    )
+                    .into());
                 }
                 v
             }
@@ -630,13 +749,17 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                 let n = valor
                     .as_u64()
                     .filter(|n| *n == 0 || (24..=360).contains(n))
-                    .ok_or("«vrr_refresco_max» debe ser 0 (sin límite) o entre 24 y 360 Hz")?;
+                    .ok_or(bookos_shell::t(
+                        "«vrr_refresco_max» debe ser 0 (sin límite) o entre 24 y 360 Hz",
+                        "“vrr_refresco_max” must be 0 (no limit) or between 24 and 360 Hz",
+                    ))?;
                 n.to_string()
             }
             "notificaciones_silenciadas" => {
-                let lista = valor
-                    .as_array()
-                    .ok_or("«notificaciones_silenciadas» debe ser una lista de aplicaciones")?;
+                let lista = valor.as_array().ok_or(bookos_shell::t(
+                    "«notificaciones_silenciadas» debe ser una lista de aplicaciones",
+                    "“notificaciones_silenciadas” must be a list of apps",
+                ))?;
                 let mut limpias = Vec::with_capacity(lista.len());
                 for item in lista {
                     let s = item
@@ -644,7 +767,7 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.contains(',') && !s.contains('\n'))
                         .ok_or(
-                            "cada entrada de «notificaciones_silenciadas» debe ser texto sin comas",
+                            bookos_shell::t("cada entrada de «notificaciones_silenciadas» debe ser texto sin comas", "each entry in “notificaciones_silenciadas” must be text without commas"),
                         )?;
                     if !limpias.iter().any(|x: &String| x.eq_ignore_ascii_case(s)) {
                         limpias.push(s.to_string());
@@ -667,14 +790,22 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             "acento" => {
                 let v = texto(valor, clave)?;
                 if bookos_shell::tema::Acento::desde_nombre(&v).is_none() {
-                    return Err("«acento» no pertenece a la paleta de BookOS".into());
+                    return Err(bookos_shell::t(
+                        "«acento» no pertenece a la paleta de BookOS",
+                        "“acento” isn't in the BookOS palette",
+                    )
+                    .into());
                 }
                 v
             }
             "luz_nocturna" => {
                 let v = texto(valor, clave)?;
                 if !matches!(v.as_str(), "no" | "si" | "programada") {
-                    return Err("«luz_nocturna» debe ser no, si o programada".into());
+                    return Err(bookos_shell::t(
+                        "«luz_nocturna» debe ser no, si o programada",
+                        "“luz_nocturna” must be no, si or programada",
+                    )
+                    .into());
                 }
                 v
             }
@@ -692,14 +823,18 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                     .and_then(|(h, m)| h.parse::<u8>().ok().zip(m.parse::<u8>().ok()))
                     .is_some_and(|(h, m)| h < 24 && m < 60);
                 if !valida {
-                    return Err(format!("«{clave}» debe tener formato HH:MM"));
+                    return Err(crate::pantallas::segun(
+                        format!("«{clave}» debe tener formato HH:MM"),
+                        format!("“{clave}” must use the HH:MM format"),
+                    ));
                 }
                 v
             }
             "concentracion_permitidas" => {
-                let mapa = valor
-                    .as_object()
-                    .ok_or("«concentracion_permitidas» debe ser un objeto { modo: [apps...] }")?;
+                let mapa = valor.as_object().ok_or(bookos_shell::t(
+                    "«concentracion_permitidas» debe ser un objeto { modo: [apps...] }",
+                    "“concentracion_permitidas” must be an object { mode: [apps...] }",
+                ))?;
                 for (modo, apps_val) in mapa {
                     let m = modo.trim().to_lowercase();
                     if m.is_empty()
@@ -707,10 +842,16 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                     {
-                        return Err(format!("modo de concentración no válido: «{modo}»"));
+                        return Err(crate::pantallas::segun(
+                            format!("modo de concentración no válido: «{modo}»"),
+                            format!("invalid focus mode: “{modo}”"),
+                        ));
                     }
                     let lista = apps_val.as_array().ok_or_else(|| {
-                        format!("las apps de «{modo}» deben ser una lista de cadenas")
+                        crate::pantallas::segun(
+                            format!("las apps de «{modo}» deben ser una lista de cadenas"),
+                            format!("the apps for “{modo}” must be a list of strings"),
+                        )
                     })?;
                     let mut limpias = Vec::with_capacity(lista.len());
                     for item in lista {
@@ -718,7 +859,10 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty() && !s.contains(',') && !s.contains('\n'))
-                            .ok_or("cada app de concentración debe ser texto no vacío sin comas")?;
+                            .ok_or(bookos_shell::t(
+                                "cada app de concentración debe ser texto no vacío sin comas",
+                                "each focus app must be non-empty text without commas",
+                            ))?;
                         if !limpias.iter().any(|x: &String| x.eq_ignore_ascii_case(s)) {
                             limpias.push(s.to_string());
                         }
@@ -738,7 +882,12 @@ fn validar_config_json(json: &str) -> Result<Vec<(String, String)>, String> {
             | "widgets_disponibles" => {
                 continue;
             }
-            otro => return Err(format!("clave de configuración desconocida: «{otro}»")),
+            otro => {
+                return Err(crate::pantallas::segun(
+                    format!("clave de configuración desconocida: «{otro}»"),
+                    format!("unknown configuration key: “{otro}”"),
+                ));
+            }
         };
         salida.push((clave.clone(), guardado));
     }
@@ -899,7 +1048,13 @@ impl Servidor {
     // 0.1.1
     fn get_screensaver_preview(&self, estilo: &str) -> zbus::fdo::Result<String> {
         let estilo = bookos_shell::EstiloSalvapantallas::desde_nombre(estilo).ok_or_else(|| {
-            zbus::fdo::Error::InvalidArgs("el estilo debe ser estela o rebote".into())
+            zbus::fdo::Error::InvalidArgs(
+                bookos_shell::t(
+                    "el estilo debe ser estela o rebote",
+                    "the style must be estela or rebote",
+                )
+                .into(),
+            )
         })?;
         let reducidos = bookos_shell::Config::cargar().efectos == bookos_shell::Efectos::Reducidos;
         crate::salvapantallas::miniatura(estilo, reducidos)
@@ -909,7 +1064,14 @@ impl Servidor {
     // 0.1.1
     fn preview_screensaver(&self, estilo: &str) -> (bool, String) {
         let Some(estilo) = bookos_shell::EstiloSalvapantallas::desde_nombre(estilo) else {
-            return (false, "el estilo debe ser estela o rebote".into());
+            return (
+                false,
+                bookos_shell::t(
+                    "el estilo debe ser estela o rebote",
+                    "the style must be estela or rebote",
+                )
+                .into(),
+            );
         };
         let (tx, rx) = mpsc::channel();
         if self
@@ -919,7 +1081,11 @@ impl Servidor {
         {
             return (
                 false,
-                "el compositor no pudo recibir la vista previa".into(),
+                bookos_shell::t(
+                    "el compositor no pudo recibir la vista previa",
+                    "the compositor couldn’t receive the preview",
+                )
+                .into(),
             );
         }
         match rx.recv_timeout(ESPERA) {
@@ -927,7 +1093,10 @@ impl Servidor {
             Ok(Err(err)) => (false, err),
             Err(err) => (
                 false,
-                format!("el compositor no respondió a la vista previa: {err}"),
+                crate::pantallas::segun(
+                    format!("el compositor no respondió a la vista previa: {err}"),
+                    format!("the compositor didn’t respond to the preview: {err}"),
+                ),
             ),
         }
     }
@@ -963,14 +1132,27 @@ impl Servidor {
         json: String,
     ) -> (bool, String) {
         if !autorizado(conexion, &cabecera, "ApplyConfig", CONFIGURAN).await {
-            return (false, "solo Ajustes puede cambiar la configuración".into());
+            return (
+                false,
+                bookos_shell::t(
+                    "solo Ajustes puede cambiar la configuración",
+                    "only Settings can change the configuration",
+                )
+                .into(),
+            );
         }
         let valores = match validar_config_json(&json) {
             Ok(valores) => valores,
             Err(err) => return (false, err),
         };
         if let Err(err) = bookos_shell::guardar_configuracion(&valores) {
-            return (false, format!("no se pudo guardar la configuración: {err}"));
+            return (
+                false,
+                crate::pantallas::segun(
+                    format!("no se pudo guardar la configuración: {err}"),
+                    format!("couldn’t save the settings: {err}"),
+                ),
+            );
         }
         let seccion = if !valores.is_empty()
             && valores
@@ -1002,7 +1184,11 @@ impl Servidor {
         if self.canal.send(Aviso::Recargar(seccion.into())).is_err() {
             return (
                 false,
-                "se guardó, pero el compositor no pudo aplicarla en vivo".into(),
+                bookos_shell::t(
+                    "se guardó, pero el compositor no pudo aplicarla en vivo",
+                    "saved, but the compositor couldn’t apply it live",
+                )
+                .into(),
             );
         }
         (true, String::new())
@@ -1018,7 +1204,11 @@ impl Servidor {
         if !autorizado(conexion, &cabecera, "SetAppearance", APARIENCIA_PERMITIDOS).await {
             return (
                 false,
-                "solo Ajustes y Zenith pueden cambiar la apariencia".into(),
+                bookos_shell::t(
+                    "solo Ajustes y Zenith pueden cambiar la apariencia",
+                    "only Settings and Zenith can change the appearance",
+                )
+                .into(),
             );
         }
         let valores = match validar_config_json(&json) {
@@ -1029,15 +1219,31 @@ impl Servidor {
             .iter()
             .find(|(c, _)| !APARIENCIA.contains(&c.as_str()))
         {
-            return (false, format!("«{clave}» no es una clave de apariencia"));
+            return (
+                false,
+                crate::pantallas::segun(
+                    format!("«{clave}» no es una clave de apariencia"),
+                    format!("“{clave}” isn't an appearance key"),
+                ),
+            );
         }
         if let Err(err) = bookos_shell::guardar_configuracion(&valores) {
-            return (false, format!("no se pudo guardar la configuración: {err}"));
+            return (
+                false,
+                crate::pantallas::segun(
+                    format!("no se pudo guardar la configuración: {err}"),
+                    format!("couldn’t save the settings: {err}"),
+                ),
+            );
         }
         if self.canal.send(Aviso::Recargar("all".into())).is_err() {
             return (
                 false,
-                "se guardó, pero el compositor no pudo aplicarla en vivo".into(),
+                bookos_shell::t(
+                    "se guardó, pero el compositor no pudo aplicarla en vivo",
+                    "saved, but the compositor couldn’t apply it live",
+                )
+                .into(),
             );
         }
         (true, String::new())
@@ -1080,7 +1286,11 @@ impl Servidor {
         if !autorizado(conexion, &cabecera, "ApplyKeyRemaps", TECLEAN).await {
             return (
                 false,
-                "solo la app de teclas puede cambiar los remapeos".into(),
+                bookos_shell::t(
+                    "solo la app de teclas puede cambiar los remapeos",
+                    "only the keys app can change the key remaps",
+                )
+                .into(),
             );
         }
         let remapeos = match crate::teclas::Remapeos::desde_json(&json) {
@@ -1088,12 +1298,22 @@ impl Servidor {
             Err(err) => return (false, err),
         };
         if let Err(err) = crate::teclas::guardar(&remapeos) {
-            return (false, format!("no se pudieron guardar los remapeos: {err}"));
+            return (
+                false,
+                crate::pantallas::segun(
+                    format!("no se pudieron guardar los remapeos: {err}"),
+                    format!("couldn’t save the key remaps: {err}"),
+                ),
+            );
         }
         if self.canal.send(Aviso::Recargar("teclas".into())).is_err() {
             return (
                 false,
-                "se guardaron, pero el compositor no pudo aplicarlos en vivo".into(),
+                bookos_shell::t(
+                    "se guardaron, pero el compositor no pudo aplicarlos en vivo",
+                    "saved, but the compositor couldn’t apply them live",
+                )
+                .into(),
             );
         }
         (true, String::new())
@@ -1132,18 +1352,39 @@ impl Servidor {
         config: Vec<Peticion>,
     ) -> (bool, String) {
         if !autorizado(conexion, &cabecera, "ApplyOutputConfig", CONFIGURAN).await {
-            return (false, "solo Ajustes puede cambiar las pantallas".into());
+            return (
+                false,
+                bookos_shell::t(
+                    "solo Ajustes puede cambiar las pantallas",
+                    "only Settings can change the displays",
+                )
+                .into(),
+            );
         }
         let (respuesta, espera) = mpsc::channel();
         if self.canal.send(Aviso::Salidas(config, respuesta)).is_err() {
-            return (false, "el compositor no está escuchando".into());
+            return (
+                false,
+                bookos_shell::t(
+                    bookos_shell::t(
+                        "el compositor no está escuchando",
+                        "the compositor isn't listening",
+                    ),
+                    "the compositor isn’t listening",
+                )
+                .into(),
+            );
         }
         match espera.recv_timeout(ESPERA) {
             Ok(Ok(())) => (true, String::new()),
             Ok(Err(err)) => (false, err),
             Err(_) => (
                 false,
-                "el compositor no contestó a tiempo; no se ha cambiado nada".into(),
+                bookos_shell::t(
+                    "el compositor no contestó a tiempo; no se ha cambiado nada",
+                    "the compositor didn’t answer in time; nothing was changed",
+                )
+                .into(),
             ),
         }
     }
@@ -1173,9 +1414,15 @@ impl Servidor {
         }
         let Some(clase) = clase_permitida(&app_id, &kind) else {
             return Err(rechazo(if clase_permitida(&app_id, "").is_some() {
-                format!("«{app_id}» no puede publicar actividades de tipo «{kind}»")
+                crate::pantallas::segun(
+                    format!("«{app_id}» no puede publicar actividades de tipo «{kind}»"),
+                    format!("“{app_id}” can't publish activities of type “{kind}”"),
+                )
             } else {
-                format!("«{app_id}» no está en la lista de apps que pueden usar la isla")
+                crate::pantallas::segun(
+                    format!("«{app_id}» no está en la lista de apps que pueden usar la isla"),
+                    format!("“{app_id}” isn't on the list of apps that can use the island"),
+                )
             }));
         };
         if !autorizado(
@@ -1186,21 +1433,29 @@ impl Servidor {
         )
         .await
         {
-            return Err(rechazo(format!(
-                "el programa que llama no es el de «{app_id}»"
+            return Err(rechazo(crate::pantallas::segun(
+                format!("el programa que llama no es el de «{app_id}»"),
+                format!("the calling program isn't the one for “{app_id}”"),
             )));
         }
         if state_json.len() > 8 * 1024 * 1024 {
-            return Err(rechazo(format!("«{app_id}»: el estado pasa de 8 MB")));
+            return Err(rechazo(crate::pantallas::segun(
+                format!("«{app_id}»: el estado pasa de 8 MB"),
+                format!("“{app_id}”: the state is over 8 MB"),
+            )));
         }
-        let json = serde_json::from_str::<ActividadJson>(&state_json)
-            .map_err(|e| rechazo(format!("«{app_id}»: estado no válido: {e}")))?;
+        let json = serde_json::from_str::<ActividadJson>(&state_json).map_err(|e| {
+            rechazo(crate::pantallas::segun(
+                format!("«{app_id}»: estado no válido: {e}"),
+                format!("“{app_id}”: invalid state: {e}"),
+            ))
+        })?;
         let clase = match clase {
             bookos_shell::actividad::Clase::Asistente(_) => {
                 let Some(fase) = bookos_shell::actividad::Fase::desde(&json.fase) else {
-                    return Err(rechazo(format!(
-                        "fase del asistente desconocida: «{}»",
-                        json.fase
+                    return Err(rechazo(crate::pantallas::segun(
+                        format!("fase del asistente desconocida: «{}»", json.fase),
+                        format!("unknown assistant phase: “{}”", json.fase),
                     )));
                 };
                 bookos_shell::actividad::Clase::Asistente(fase)
@@ -1260,7 +1515,15 @@ impl Servidor {
         self.canal
             .send(Aviso::Actividad(estado, remitente))
             .map(|_| true)
-            .map_err(|_| rechazo("el compositor no está escuchando".into()))
+            .map_err(|_| {
+                rechazo(
+                    bookos_shell::t(
+                        "el compositor no está escuchando",
+                        "the compositor isn't listening",
+                    )
+                    .into(),
+                )
+            })
     }
 
     // modified 0.2.2 -- el app_id tiene que corresponder al programa que llama
@@ -1272,20 +1535,30 @@ impl Servidor {
         app_id: String,
     ) -> zbus::fdo::Result<bool> {
         if clase_permitida(&app_id, "").is_none() {
-            return Err(zbus::fdo::Error::Failed(format!(
-                "«{app_id}» no está en la lista de apps que pueden usar la isla"
+            return Err(zbus::fdo::Error::Failed(crate::pantallas::segun(
+                format!("«{app_id}» no está en la lista de apps que pueden usar la isla"),
+                format!("“{app_id}” isn't on the list of apps that can use the island"),
             )));
         }
         if !autorizado(conexion, &cabecera, "CloseActivity", programas_de(&app_id)).await {
-            return Err(zbus::fdo::Error::Failed(format!(
-                "el programa que llama no es el de «{app_id}»"
+            return Err(zbus::fdo::Error::Failed(crate::pantallas::segun(
+                format!("el programa que llama no es el de «{app_id}»"),
+                format!("the calling program isn't the one for “{app_id}”"),
             )));
         }
         let remitente = cabecera.sender().map(|u| u.to_string());
         self.canal
             .send(Aviso::CerrarActividad(app_id, remitente))
             .map(|_| true)
-            .map_err(|_| zbus::fdo::Error::Failed("el compositor no está escuchando".into()))
+            .map_err(|_| {
+                zbus::fdo::Error::Failed(
+                    bookos_shell::t(
+                        "el compositor no está escuchando",
+                        "the compositor isn't listening",
+                    )
+                    .into(),
+                )
+            })
     }
 
     /// Abre una actividad ya publicada para inspeccionarla durante el
@@ -1613,7 +1886,9 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
     // el foco.
     if matches!(seccion, "palette" | "paleta") {
         state.needs_redraw = true;
-        aspecto_cambiado(state.bus_ajustes.as_ref());
+        // Incluye `aspecto_cambiado`, y además rehace los colores de GTK, que
+        // no lee `palette.json`.
+        crate::portal::apariencia_cambiada(state, false);
         return;
     }
     const CONOCIDAS: &[&str] = &[
@@ -1830,6 +2105,10 @@ fn recargar(state: &mut crate::state::BookosComp, seccion: &str) {
     if let Some(shell) = state.shell.as_mut() {
         if matches!(seccion, "lockscreen" | "bloqueo" | "all") {
             shell.aplicar_bloqueo_config(config.bloqueo);
+            // El reloj puede haberse ido a otra parte de la foto.
+            if let Some(fondo) = state.fondo.as_ref() {
+                shell.bloqueo_tintar(fondo);
+            }
         }
         if matches!(seccion, "activities" | "actividades" | "all") {
             shell.aplicar_actividades_config(config.actividades);
@@ -2625,10 +2904,16 @@ mod pruebas {
             )
             .expect("ApplyOutputConfig");
         assert!(!ok);
-        assert!(error.contains("Ajustes"), "{error}");
+        assert!(
+            error.contains(bookos_shell::t("Ajustes", "Settings")),
+            "{error}"
+        );
         let (ok, error): (bool, String) = proxy.call("ApplyConfig", &("{}",)).expect("ApplyConfig");
         assert!(!ok);
-        assert!(error.contains("Ajustes"), "{error}");
+        assert!(
+            error.contains(bookos_shell::t("Ajustes", "Settings")),
+            "{error}"
+        );
         let (ok, _): (bool, String) = proxy
             .call("ApplyKeyRemaps", &("[]",))
             .expect("ApplyKeyRemaps");

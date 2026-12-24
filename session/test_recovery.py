@@ -25,7 +25,7 @@ class RecoveryTests(unittest.TestCase):
                               f"sys.exit({reply})\n")
             script = Path(__file__).with_name("bookos-session").read_text()
             body = "sesion_tmp=" + script.split("\nsesion_tmp=", 1)[1]
-            header = 'set -u\numask 077\nbinario="$TEST_ROOT/compositor"\nrecuperacion="$TEST_ROOT/recovery.py"\nregistro="$TEST_ROOT/session.log"\nlanzar_autostart() { :; }\n'
+            header = 'set -u\numask 077\nbinario="$TEST_ROOT/compositor"\nrecuperacion="$TEST_ROOT/recovery.py"\nregistro="$TEST_ROOT/session.log"\nestado_dir="$XDG_STATE_HOME/bookos"\nlanzar_autostart() { :; }\n'
             env = os.environ | {"TEST_ROOT": str(root), "XDG_RUNTIME_DIR": str(root), "XDG_STATE_HOME": str(root / "state")}
             result = subprocess.run(["bash", "-c", header + body], env=env, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr.decode())

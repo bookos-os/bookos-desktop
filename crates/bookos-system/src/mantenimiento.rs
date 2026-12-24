@@ -42,7 +42,7 @@ static ESCANEANDO: AtomicBool = AtomicBool::new(false);
 fn inicio() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
-        .ok_or_else(|| "Sin HOME".to_owned())
+        .ok_or_else(|| bookos_system::t("Sin HOME", "HOME isn't set").to_owned())
 }
 fn cache_de(inicio: &Path) -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
@@ -158,7 +158,7 @@ pub async fn resumen() -> Result<Value, String> {
     let mut numeros = df
         .lines()
         .nth(1)
-        .ok_or("df sin datos")?
+        .ok_or(bookos_system::t("df sin datos", "df returned no data"))?
         .split_whitespace()
         .filter_map(|n| n.parse::<u64>().ok());
     let (total, libre) = (numeros.next().unwrap_or(0), numeros.next().unwrap_or(0));
@@ -418,7 +418,11 @@ fn escanear_inicio(inicio: &Path, descargas: Option<&Path>) -> Result<Value, Str
 /// solo admite uno a la vez.
 pub async fn escanear() -> Result<Value, String> {
     if ESCANEANDO.swap(true, Ordering::AcqRel) {
-        return Err("Ya hay una búsqueda en curso".into());
+        return Err(bookos_system::t(
+            "Ya hay una búsqueda en curso",
+            "A search is already running",
+        )
+        .into());
     }
     let resultado = async {
         let inicio = inicio()?;
@@ -496,7 +500,11 @@ fn proyecto_valido(ruta: &str, inicio: &Path) -> Result<PathBuf, String> {
     if real.starts_with(inicio) && real != inicio && es_compilado(&real) {
         Ok(real)
     } else {
-        Err("Esa carpeta no es de compilación".into())
+        Err(bookos_system::t(
+            "Esa carpeta no es de compilación",
+            "That isn’t a build folder",
+        )
+        .into())
     }
 }
 
@@ -513,7 +521,9 @@ fn limpiar_en(limpieza: &Limpieza, inicio: &Path) -> Result<Borrado, String> {
         }
         Limpieza::CacheApp { nombre } => {
             if !nombre_valido(nombre) {
-                return Err("Nombre de caché no válido".into());
+                return Err(
+                    bookos_system::t("Nombre de caché no válido", "Invalid cache name").into(),
+                );
             }
             borrar(&cache_de(inicio).join(nombre), &mut cuenta);
         }

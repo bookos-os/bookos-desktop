@@ -190,7 +190,11 @@ lanzar_autostart() {
             [ -n "$orden" ] || continue
             orden=$(printf '%s' "$orden" | sed 's/%[fFuUdDnNickvm]//g')
             echo "autostart: $nombre" >>"$registro"
-            setsid sh -c "$orden" >>"$registro" 2>&1 &
+            # En su propio grupo de app.slice, por lo mismo que las que abre el
+            # compositor (vigia.rs, `aislar`).
+            setsid systemd-run --user --scope --quiet --collect --slice=app.slice \
+                -p OOMPolicy=continue --unit="app-${nombre%.desktop}-$$$RANDOM" \
+                sh -c "$orden" >>"$registro" 2>&1 &
         done
     done
 }
@@ -278,6 +282,12 @@ while true; do
         # compartir pantalla no funcionaba. Ver `bookos-session.target`.
         [ -n "${sys_pid:-}" ] && { wait "$sys_pid" 2>/dev/null || true; sys_pid=""; }
         systemctl --user start bookos-session.target >/dev/null 2>&1 || true
+        # Tope común para las aplicaciones. Sin él, una desbocada agotaba la RAM
+        # y congelaba también al compositor: 20,8 s el 22/12/2026, con un
+        # proceso de 11 GB. El 20 % que queda fuera es para la sesión, el
+        # sistema y lo que ocupa zram, que el kernel no le cuenta a la app.
+        # `--runtime`: es cosa de esta sesión, no de un Plasma en el equipo.
+        systemctl --user set-property --runtime app.slice MemoryMax=80% >/dev/null 2>&1 || true
         # Si el portal venía vivo de otra sesión, que relea el escritorio y
         # la selección de backend. `try-restart` no arranca nada si aún no se
         # había usado; el arranque de verdad lo hace el target de arriba.

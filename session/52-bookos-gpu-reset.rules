@@ -1,0 +1,12 @@
+// Reiniciar los gráficos: quien está sentado delante (sesión local y activa)
+// puede hacerlo sin contraseña. Con la pantalla colgada no hay dónde escribirla.
+// Solo `start` y solo esa unidad, que no acepta argumentos.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units"
+        && subject.local && subject.active
+        && action.lookup("unit") == "bookos-gpu-reset.service"
+        && action.lookup("verb") == "start") {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

@@ -3830,7 +3830,7 @@ pub(crate) const PNG_BUDS: [&[u8]; 5] = [
 ];
 const FOTO_FILA: f32 = 28.0;
 /// Heroicons 2.1.5 `16/solid/speaker-wave` (BookOS-HIG).
-const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 9.2c0-.7.5-1.2 1.2-1.2H7l4.4-3.9c.6-.5 1.6-.1 1.6.7v14.4c0 .8-1 1.2-1.6.7L7 16H4.2c-.7 0-1.2-.5-1.2-1.2z" fill="#ffffff"/><path d="M15.6 9.6a3.4 3.4 0 0 1 0 4.8" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M18.1 7.2a6.8 6.8 0 0 1 0 9.6" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M20.6 4.8a10.2 10.2 0 0 1 0 14.4" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/></svg>"##;
+const VOLUMEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.8 0)"><path d="M3 9.2c0-.7.5-1.2 1.2-1.2H7l4.4-3.9c.6-.5 1.6-.1 1.6.7v14.4c0 .8-1 1.2-1.6.7L7 16H4.2c-.7 0-1.2-.5-1.2-1.2z" fill="#ffffff"/><path d="M15.6 9.6a3.4 3.4 0 0 1 0 4.8" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M18.1 7.2a6.8 6.8 0 0 1 0 9.6" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M20.6 4.8a10.2 10.2 0 0 1 0 14.4" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/></g></svg>"##;
 /// Heroicons 2.1.5 `16/solid` play, pause, backward y forward: los controles
 /// del reproductor rellenos, como el resto de botones redondos de la isla.
 pub(crate) const PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g transform="translate(-1.620 -1.620) scale(1.135)"><path d="M7.500 5v14c0 .900 1 1.500 1.800 1l10.600-7c.700-.500.700-1.500 0-2L9.300 4C8.500 3.500 7.500 4.100 7.500 5z" fill="#ffffff"/></g></svg>"##;

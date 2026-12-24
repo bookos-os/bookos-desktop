@@ -1,5 +1,5 @@
 [Unit]
-Description=Socket de relevo DRM/KMS de BookOS
+Description=BookOS DRM/KMS handover socket
 
 [Socket]
 ListenStream=/run/bookos-relevo/socket

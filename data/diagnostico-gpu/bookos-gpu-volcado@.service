@@ -1,0 +1,11 @@
+[Unit]
+Description=Guardar el volcado de un cuelgue de GPU (%i)
+
+[Service]
+Type=oneshot
+# El volcado contiene texturas, es decir, trozos de pantalla: solo wheel puede leerlo.
+Group=wheel
+UMask=0027
+StateDirectory=bookos-gpu
+StateDirectoryMode=0750
+ExecStart=/usr/local/libexec/bookos-gpu-diag.py capturar /sys/class/devcoredump/%i

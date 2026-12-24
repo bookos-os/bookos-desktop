@@ -717,6 +717,52 @@ impl From<ConnectionError> for PrimaryOutputError {
 }
 
 impl X11Wm {
+    /// X11 mantiene el grab de Wine incluso cuando el teclado ya está en otra ventana.
+    pub fn liberar_captura_wine(&mut self, pid: u32) -> Result<(), ReplyError> {
+        use x11rb::protocol::xproto::MapState;
+
+        fn prefijo(pid: u32) -> Option<Vec<u8>> {
+            let entorno = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+            entorno
+                .split(|&b| b == 0)
+                .find_map(|v| v.strip_prefix(b"WINEPREFIX="))
+                .filter(|v| !v.is_empty())
+                .map(<[u8]>::to_vec)
+        }
+
+        let Some(juego) = prefijo(pid) else {
+            return Ok(());
+        };
+        for ventana in self.windows.iter().filter(|w| w.is_override_redirect()) {
+            let id = ventana.window_id();
+            let Some(datos) = self.conn.get_window_attributes(id)?.reply_unchecked()? else {
+                continue;
+            };
+            if datos.class != WindowClass::INPUT_ONLY || datos.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Ok(dueno) = ventana.get_client_pid() else {
+                continue;
+            };
+            if !std::fs::read_to_string(format!("/proc/{dueno}/comm"))
+                .is_ok_and(|nombre| nombre.trim() == "explorer.exe")
+                || prefijo(dueno).as_ref() != Some(&juego)
+            {
+                continue;
+            }
+
+            // Desmapear rompe el grab. Al restaurar la ventana invisible debe
+            // quedar debajo de los clientes y no provocar otro cambio de foco.
+            let ocultar = self.conn.unmap_window(id)?;
+            self.sequences_to_ignore.push(Reverse(ocultar.sequence_number() as u16));
+            self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW))?;
+            let mostrar = self.conn.map_window(id)?;
+            self.sequences_to_ignore.push(Reverse(mostrar.sequence_number() as u16));
+            self.conn.flush()?;
+        }
+        Ok(())
+    }
+
     /// Start a new window manager for a given Xwayland connection
     ///
     /// ## Arguments

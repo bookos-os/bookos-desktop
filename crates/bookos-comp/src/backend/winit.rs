@@ -661,21 +661,33 @@ fn instalar_pantallas(state: &mut BookosComp, output: &Output) {
     {
         let output = output.clone();
         state.aplicar_pantallas = Some(Box::new(move |peticion| {
-            let mia = peticion
-                .iter()
-                .find(|p| p.id == "winit")
-                .ok_or_else(|| "la configuración no dice nada de la ventana anidada".to_string())?;
+            let mia = peticion.iter().find(|p| p.id == "winit").ok_or_else(|| {
+                bookos_shell::t(
+                    "la configuración no dice nada de la ventana anidada",
+                    "the configuration doesn't mention the nested window",
+                )
+                .to_string()
+            })?;
             if !mia.activa {
-                return Err("no se puede apagar la ventana del compositor anidado".into());
+                return Err(bookos_shell::t(
+                    "no se puede apagar la ventana del compositor anidado",
+                    "the nested compositor window can't be turned off",
+                )
+                .into());
             }
-            let modo = output
-                .current_mode()
-                .ok_or_else(|| "la ventana anidada todavía no tiene tamaño".to_string())?;
+            let modo = output.current_mode().ok_or_else(|| {
+                bookos_shell::t(
+                    "la ventana anidada todavía no tiene tamaño",
+                    "the nested window has no size yet",
+                )
+                .to_string()
+            })?;
             if mia.ancho as i32 != modo.size.w || mia.alto as i32 != modo.size.h {
-                return Err(
-                    "anidado, el tamaño lo decide el compositor de debajo: redimensiona la ventana"
-                        .into(),
-                );
+                return Err(bookos_shell::t(
+                    "anidado, el tamaño lo decide el compositor de debajo: redimensiona la ventana",
+                    "when nested, the host compositor sets the size: resize the window",
+                )
+                .into());
             }
             // La salida anidada nace en `Flipped180` porque el framebuffer de
             // GL tiene el eje Y al revés que el de la ventana; componer una
@@ -685,9 +697,11 @@ fn instalar_pantallas(state: &mut BookosComp, output: &Output) {
             // false con este backend).
             let actual = pantallas::nombre_transformacion(output.current_transform());
             if mia.transformacion != actual {
-                return Err(
-                    "anidado no se puede rotar la pantalla: pruébalo en la sesión real".into(),
-                );
+                return Err(bookos_shell::t(
+                    "anidado no se puede rotar la pantalla: pruébalo en la sesión real",
+                    "the display can't be rotated when nested: try it in the real session",
+                )
+                .into());
             }
             output.change_current_state(
                 None,

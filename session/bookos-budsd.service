@@ -1,5 +1,5 @@
 [Unit]
-Description=Canal de control de los Galaxy Buds de BookOS
+Description=BookOS Galaxy Buds control channel
 # Lo arranca bookos-session.target, y no la activación por D-Bus, porque nadie
 # lo llama al empezar: tiene que estar ya escuchando a BlueZ cuando se saquen
 # los Buds del estuche.

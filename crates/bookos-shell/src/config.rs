@@ -69,6 +69,7 @@
 //! velocidad_touchpad = 0.3
 //! toque_para_clic = si
 //! scroll_natural = si
+//! scroll_natural_raton = no
 //! pantalla_tactil = si
 //! teclado_pantalla = si
 //! ```
@@ -874,6 +875,7 @@ pub struct Entrada {
     pub velocidad_raton: f64,
     pub toque_para_clic: bool,
     pub scroll_natural: bool,
+    pub scroll_natural_raton: bool,
     /// La pantalla táctil. Apagada, libinput no manda ni un toque: la palma
     /// sobre la pantalla de un convertible deja de pulsar cosas.
     pub pantalla_tactil: bool,
@@ -898,6 +900,7 @@ impl Default for Entrada {
             velocidad_raton: 0.3,
             toque_para_clic: true,
             scroll_natural: true,
+            scroll_natural_raton: false,
             pantalla_tactil: true,
             teclado_pantalla: true,
         }
@@ -947,12 +950,11 @@ impl Default for Config {
                 // borde izquierdo del grupo.
                 "escritorios".into(),
                 "privacidad".into(),
+                // modificado en la 0.2.4 -- Bluetooth, volumen, brillo y
+                // usuarios ya están en el centro de control; se añaden desde
+                // Ajustes si se quieren a mano.
                 "bateria".into(),
-                "bluetooth".into(),
                 "red".into(),
-                "volumen".into(),
-                "brillo".into(),
-                "usuarios".into(),
                 "notificaciones".into(),
                 "control".into(),
                 "reloj".into(),
@@ -1628,6 +1630,11 @@ impl Config {
                 "scroll_natural" => {
                     if let Some(v) = booleano(valor, ruta, n + 1) {
                         config.entrada.scroll_natural = v;
+                    }
+                }
+                "scroll_natural_raton" => {
+                    if let Some(v) = booleano(valor, ruta, n + 1) {
+                        config.entrada.scroll_natural_raton = v;
                     }
                 }
                 "pantalla_tactil" => {
@@ -2380,6 +2387,16 @@ mod tests {
         let c = parsear("panel_esquiva = si\ndock_esquiva = no");
         assert!(c.panel_esquiva);
         assert!(!c.dock_esquiva);
+    }
+
+    #[test]
+    fn el_raton_y_el_touchpad_conservan_sentidos_independientes() {
+        let anterior = parsear("scroll_natural = si");
+        assert!(anterior.entrada.scroll_natural);
+        assert!(!anterior.entrada.scroll_natural_raton);
+        let inverso = parsear("scroll_natural_raton = si\nscroll_natural = no");
+        assert!(!inverso.entrada.scroll_natural);
+        assert!(inverso.entrada.scroll_natural_raton);
     }
 
     #[test]

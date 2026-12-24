@@ -39,7 +39,7 @@ pub(crate) mod control;
 pub mod dialogo;
 mod elegir_app;
 mod emojis;
-mod energia;
+pub(crate) mod energia;
 mod escritorios;
 pub mod launchpad;
 pub(crate) mod lista;
@@ -51,7 +51,7 @@ mod portapapeles;
 mod privacidad;
 pub use privacidad::UsoPrivacidad;
 mod proyeccion;
-mod red;
+pub(crate) mod red;
 mod respuesta;
 mod sonido;
 mod usuarios;
@@ -247,7 +247,7 @@ impl Emergente {
             Self::Polkit(_) => t("Autenticación requerida", "Authentication required"),
             Self::Acceso(_) => t("Permiso", "Permission"),
             Self::ElegirApp(_) => t("Abrir con", "Open with"),
-            Self::Usuarios(_) => t("Cambiar de usuario", "Fast User Switching"),
+            Self::Usuarios(_) => t("Cambiar de usuario", "Switch user"),
             Self::Privacidad(_) => t("Privacidad", "Privacy"),
         }
     }

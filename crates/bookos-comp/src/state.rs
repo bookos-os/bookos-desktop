@@ -288,6 +288,18 @@ pub enum DestinoCaptura {
 /// Apaga (`false`) o reactiva las superficies KMS.
 pub type AplicarDpms = Box<dyn FnMut(bool) -> Result<(), String>>;
 
+/// Rehace las superficies KMS y vuelve a pintar todo.
+// añadido en la 0.2.4
+pub type RehacerPantallas = Box<dyn Fn(&mut BookosComp)>;
+
+// añadido en la 0.2.4
+pub struct PorDividir {
+    pub app_id: String,
+    pub zona: crate::ventanas::Zona,
+    pub junto_a: Option<smithay::desktop::Window>,
+    pub hasta: std::time::Instant,
+}
+
 pub struct BookosComp {
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, BookosComp>,
@@ -345,6 +357,16 @@ pub struct BookosComp {
     /// Backend real: apagar o reactivar las superficies KMS. Anidado queda en
     /// `None`, porque la energía de la pantalla pertenece al anfitrión.
     pub aplicar_dpms: Option<AplicarDpms>,
+    /// Lo que acompaña a un reinicio de la GPU. `None` anidado.
+    // añadido en la 0.2.4
+    pub rehacer_pantallas: Option<RehacerPantallas>,
+    /// Cuándo se pulsó Meta+Ctrl+Mayús+B por primera vez; la segunda reinicia
+    /// la GPU.
+    // añadido en la 0.2.4
+    pub reinicio_gpu_armado: Option<std::time::Instant>,
+    /// Cuándo se lanzó XWayland por última vez, para no relanzarlo en bucle.
+    // añadido en la 0.2.4
+    pub xwayland_lanzado: Option<std::time::Instant>,
     /// El ritmo de dibujo: qué cuesta cada fotograma y cuántos se pierden.
     pub metricas: crate::metricas::Metricas,
     /// Un despertar por segundo mientras el panel de diagnóstico esté puesto.
@@ -409,7 +431,17 @@ pub struct BookosComp {
     /// índice y el compositor lo traduce. Es lo que permite que una celda sea
     /// una ventana concreta sin que el shell sepa qué es una ventana.
     pub menu_ventana_companera: Option<smithay::desktop::Window>,
+    /// Lo que se está eligiendo en «¿Con cuál?»: el sitio de `menu_ventana` y
+    /// las candidatas en el orden en que se ofrecieron.
+    // añadido en la 0.2.4
+    pub menu_companeras: Option<(crate::ventanas::Zona, Vec<smithay::desktop::Window>)>,
     pub multitarea: crate::multitarea::Multitarea,
+    // añadido en la 0.2.4
+    pub raya: crate::raya::Raya,
+    /// Una aplicación soltada del dock sobre un borde y que aún no ha abierto:
+    /// dónde va, junto a quién y hasta cuándo se la espera.
+    // añadido en la 0.2.4
+    pub por_dividir: Option<PorDividir>,
     pub conmutador_destinos: Vec<smithay::desktop::Window>,
     pub menu_ventana: Option<smithay::desktop::Window>,
     pub menu_ventana_suelta: bool,
@@ -634,6 +666,7 @@ pub struct BookosComp {
     /// el backend de sesión real; anidado se queda en `None` porque ahí la
     /// entrada la da el compositor de debajo.
     pub aplicar_touchpad: Option<Box<dyn Fn(bool)>>,
+    pub aplicar_dwt: Option<Box<dyn Fn(bool)>>,
     /// Reaplica velocidad, toque y scroll a todos los dispositivos abiertos.
     /// Sin esto los ajustes de entrada solo llegaban a los que aparecían
     /// después del cambio, o sea, al volver a iniciar sesión.
@@ -763,6 +796,8 @@ pub struct BookosComp {
     /// El gestor de ventanas X11, cuando XWayland ya está en pie. `None`
     /// mientras arranca, y para siempre si `Xwayland` no está instalado.
     pub xwm: Option<smithay::xwayland::X11Wm>,
+    pub foco_x11: Option<smithay::xwayland::X11Surface>,
+    pub juego_enfocado: Option<Window>,
     /// El número de pantalla de XWayland, para el `DISPLAY` de los hijos.
     pub display_x11: Option<u32>,
     /// El cliente Wayland que es XWayland, para fijarle la escala.
@@ -1100,6 +1135,7 @@ impl BookosComp {
                 .conmutador_entrada
                 .is_some_and(|muelle| self.exposicion_gesto.is_none() && !muelle.quieto())
             || self.vista_tactil.as_ref().is_some_and(crate::multitarea_tactil::Vista::animando)
+            || self.raya.animando()
             || !self.exposicion_desplazamiento_x.quieto()
             || self
                 .exposicion_salida_escritorio
@@ -1523,6 +1559,9 @@ impl BookosComp {
             dpms_encendido: true,
             dpms_sordo_hasta: None,
             aplicar_dpms: None,
+            rehacer_pantallas: None,
+            reinicio_gpu_armado: None,
+            xwayland_lanzado: None,
             metricas: crate::metricas::Metricas::new(),
             tick_diagnostico: None,
             space: Space::default(),
@@ -1552,7 +1591,10 @@ impl BookosComp {
                 config.nombres_escritorios.clone(),
             ),
             menu_ventana_companera: None,
+            menu_companeras: None,
             multitarea: crate::multitarea::Multitarea::default(),
+            raya: crate::raya::Raya::default(),
+            por_dividir: None,
             conmutador_destinos: Vec::new(),
             menu_ventana: None,
             menu_ventana_suelta: false,
@@ -1644,6 +1686,7 @@ impl BookosComp {
             entrada,
             touchpad_activo: true,
             aplicar_touchpad: None,
+            aplicar_dwt: None,
             aplicar_entrada: None,
             teclado_activo: teclado_config.clone(),
             teclado_repeticion,
@@ -1678,6 +1721,8 @@ impl BookosComp {
             hijos: Vec::new(),
             modo,
             xwm: None,
+            foco_x11: None,
+            juego_enfocado: None,
             display_x11: None,
             cliente_x11: None,
             compositor_state,

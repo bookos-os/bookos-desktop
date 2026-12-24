@@ -85,7 +85,7 @@ impl Service {
     async fn perform(&self, payload: &str) -> zbus::fdo::Result<()> {
         if payload.len() > 65536 {
             return Err(zbus::fdo::Error::InvalidArgs(
-                "Petición demasiado grande".into(),
+                bookos_system::t("Petición demasiado grande", "Request too large").into(),
             ));
         }
         let op: Operation = serde_json::from_str(payload)
@@ -127,7 +127,7 @@ impl Service {
         };
         let result = tokio::time::timeout(Duration::from_secs(90), work)
             .await
-            .map_err(|_| "Tiempo de espera agotado".to_owned())
+            .map_err(|_| bookos_system::t("Tiempo de espera agotado", "Timed out").to_owned())
             .and_then(|r| r);
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -145,7 +145,11 @@ impl Service {
             && result.is_ok()
         {
             return Err(zbus::fdo::Error::Failed(
-                "Operación ejecutada; no se pudo confirmar el estado actualizado".into(),
+                bookos_system::t(
+                    "Operación ejecutada; no se pudo confirmar el estado actualizado",
+                    "Done, but the updated state couldn’t be confirmed",
+                )
+                .into(),
             ));
         }
         if result.is_ok() {
@@ -160,7 +164,11 @@ impl Service {
             };
             if let Some(error) = error {
                 return Err(zbus::fdo::Error::Failed(format!(
-                    "No se pudo confirmar el estado: {error}"
+                    "{}: {error}",
+                    bookos_system::t(
+                        "No se pudo confirmar el estado",
+                        "Couldn’t confirm the state"
+                    )
                 )));
             }
         }
@@ -257,7 +265,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 })
                 .await
-                .map_err(|_| "Servicio sin respuesta".to_owned())
+                .map_err(|_| {
+                    bookos_system::t("Servicio sin respuesta", "Service not responding").to_owned()
+                })
                 .and_then(|r| r);
                 Some((d, result))
             }

@@ -34,7 +34,7 @@ async fn wifi_device(c: &Connection) -> Result<OwnedObjectPath, String> {
             return Ok(d);
         }
     }
-    Err("No hay adaptador Wi-Fi".into())
+    Err(bookos_system::t("No hay adaptador Wi-Fi", "No Wi-Fi adapter").into())
 }
 /// Prioriza Ethernet (cable o módem USB) sobre Wi-Fi: mientras haya una
 /// interfaz Ethernet conectada (`State == 100`), desconecta cualquier Wi-Fi
@@ -267,7 +267,7 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
         }
         Operation::NetworkDisconnect { device } => {
             if !devices(c).await?.iter().any(|d| d.as_str() == device) {
-                return Err("Dispositivo desconocido".into());
+                return Err(bookos_system::t("Dispositivo desconocido", "Unknown device").into());
             }
             proxy(c, device, "org.freedesktop.NetworkManager.Device")
                 .await?
@@ -299,7 +299,11 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
                 .filter(|(s, _, _)| s == ssid.as_bytes())
                 .collect();
             if perfiles.is_empty() {
-                return Err("No hay perfil guardado para esa red".into());
+                return Err(bookos_system::t(
+                    "No hay perfil guardado para esa red",
+                    "No saved profile for that network",
+                )
+                .into());
             }
             for (_, path, mut settings) in perfiles {
                 settings.entry("connection".into()).or_default().insert(
@@ -317,16 +321,31 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
         Operation::WifiConnect { ssid, password } => {
             let s = state(c).await?;
             if s["ethernet"]["connected"] == true {
-                return Err("Ethernet conectado: desconecta el cable para usar Wi-Fi".into());
+                return Err(bookos_system::t(
+                    "Ethernet conectado: desconecta el cable para usar Wi-Fi",
+                    "Ethernet connected: unplug the cable to use Wi-Fi",
+                )
+                .into());
             }
             let ap = s["networks"]
                 .as_array()
                 .and_then(|ns| ns.iter().find(|n| n["ssid"] == ssid.as_str()))
-                .ok_or("Red fuera de alcance")?;
-            let d = OwnedObjectPath::try_from(ap["device"].as_str().ok_or("Dispositivo inválido")?)
-                .map_err(|e| e.to_string())?;
-            let a = OwnedObjectPath::try_from(ap["id"].as_str().ok_or("Red inválida")?)
-                .map_err(|e| e.to_string())?;
+                .ok_or(bookos_system::t(
+                    "Red fuera de alcance",
+                    "Network out of range",
+                ))?;
+            let d = OwnedObjectPath::try_from(
+                ap["device"]
+                    .as_str()
+                    .ok_or(bookos_system::t("Dispositivo inválido", "Invalid device"))?,
+            )
+            .map_err(|e| e.to_string())?;
+            let a = OwnedObjectPath::try_from(
+                ap["id"]
+                    .as_str()
+                    .ok_or(bookos_system::t("Red inválida", "Invalid network"))?,
+            )
+            .map_err(|e| e.to_string())?;
             let saved = profiles(c, ssid).await?;
             // El perfil que crea esta orden. Si no llega a conectar se borra:
             // con una clave mal escrita quedaba guardado, la red pasaba a
@@ -405,7 +424,13 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     match status {
                         2 => return Ok(()),
-                        3 | 4 => return Err("No se pudo conectar a la red".to_owned()),
+                        3 | 4 => {
+                            return Err(bookos_system::t(
+                                "No se pudo conectar a la red",
+                                "Couldn’t connect to the network",
+                            )
+                            .to_owned());
+                        }
                         _ => {}
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -418,7 +443,11 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
                     let _ = manager
                         .call::<_, _, ()>("DeactivateConnection", &(&active,))
                         .await;
-                    Err("La conexión Wi-Fi no respondió a tiempo".into())
+                    Err(bookos_system::t(
+                        "La conexión Wi-Fi no respondió a tiempo",
+                        "The Wi-Fi connection timed out",
+                    )
+                    .into())
                 }
             };
             if result.is_err()
@@ -436,7 +465,9 @@ pub async fn perform(c: &Connection, op: &Operation) -> Result<(), String> {
             }
             result
         }
-        _ => Err("Operación de red no válida".into()),
+        _ => {
+            Err(bookos_system::t("Operación de red no válida", "Invalid network operation").into())
+        }
     }
 }
 
@@ -445,8 +476,11 @@ pub async fn details(c: &Connection, kind: &str) -> Result<Json, String> {
     let wanted = match kind {
         "wifi" => 2,
         "ethernet" => 1,
-        _ => return Err("Tipo de red inválido".into()),
+        _ => return Err(bookos_system::t("Tipo de red inválido", "Invalid network type").into()),
     };
+    // Con varias interfaces (dock sin cable y móvil por USB) valen los datos de
+    // la conectada, la misma que da `state`; si no hay ninguna, los de la primera.
+    let mut elegida = None;
     for d in devices(c).await? {
         let p = proxy(c, d.as_str(), "org.freedesktop.NetworkManager.Device").await?;
         if p.get_property::<u32>("DeviceType")
@@ -456,6 +490,16 @@ pub async fn details(c: &Connection, kind: &str) -> Result<Json, String> {
         {
             continue;
         }
+        let conectada = p.get_property::<u32>("State").await.map_err(|e| e.to_string())? == 100;
+        if conectada || elegida.is_none() {
+            elegida = Some(d);
+        }
+        if conectada {
+            break;
+        }
+    }
+    if let Some(d) = elegida {
+        let p = proxy(c, d.as_str(), "org.freedesktop.NetworkManager.Device").await?;
         let iface: String = p
             .get_property("Interface")
             .await
@@ -524,12 +568,15 @@ pub async fn details(c: &Connection, kind: &str) -> Result<Json, String> {
         }
         return Ok(result);
     }
-    Err("No hay dispositivo de red".into())
+    Err(bookos_system::t("No hay dispositivo de red", "No network device").into())
 }
 // 0.1.0
 pub async fn secret(c: &Connection, ssid: &str) -> Result<String, String> {
     let paths = profiles(c, ssid).await?;
-    let path = paths.first().ok_or("No hay perfil guardado para esa red")?;
+    let path = paths.first().ok_or(bookos_system::t(
+        "No hay perfil guardado para esa red",
+        "No saved profile for that network",
+    ))?;
     let p = proxy(
         c,
         path.as_str(),
@@ -545,5 +592,5 @@ pub async fn secret(c: &Connection, ssid: &str) -> Result<String, String> {
         .and_then(|s| s.get("psk"))
         .and_then(|v| <&str>::try_from(v).ok())
         .map(str::to_owned)
-        .ok_or("No hay contraseña disponible".into())
+        .ok_or(bookos_system::t("No hay contraseña disponible", "No password available").into())
 }

@@ -532,6 +532,7 @@ fn fallback_arrow(size: u32, nominal: u32) -> Imagen {
 // añadido en la 0.2.4
 pub struct AgitarCursor {
     pub habilitado: bool,
+    suspendido: bool,
     ultima_pos: Option<(f64, f64)>,
     dir_x: i8,
     dir_y: i8,
@@ -557,6 +558,7 @@ impl AgitarCursor {
     pub fn nuevo(habilitado: bool) -> Self {
         Self {
             habilitado,
+            suspendido: false,
             ultima_pos: None,
             dir_x: 0,
             dir_y: 0,
@@ -569,11 +571,19 @@ impl AgitarCursor {
         }
     }
 
+    pub fn suspender(&mut self, suspendido: bool) {
+        // Una sacudida iniciada antes de Alt+Tab no debe cruzar al juego.
+        if suspendido {
+            *self = Self::nuevo(self.habilitado);
+        }
+        self.suspendido = suspendido;
+    }
+
     /// Registra un movimiento del puntero en coordenadas lógicas.
     /// Devuelve `true` si arrancó o renovó el agrandamiento.
     // añadido en la 0.2.4
     pub fn mover(&mut self, x: f64, y: f64, ahora: std::time::Instant) -> bool {
-        if !self.habilitado {
+        if !self.habilitado || self.suspendido {
             return false;
         }
         let Some((px, py)) = self.ultima_pos.replace((x, y)) else {
@@ -883,6 +893,32 @@ mod tests_agitar {
             );
         }
         assert!(!ag.animando());
+    }
+
+    #[test]
+    fn el_juego_cancela_la_sacudida_y_respeta_el_ajuste_al_volver() {
+        let mut ag = AgitarCursor::nuevo(true);
+        let inicio = Instant::now();
+        let agitar = |ag: &mut AgitarCursor, desde: u64| {
+            for i in 0..7 {
+                let x = if i % 2 == 0 { 100.0 } else { 220.0 };
+                ag.mover(x, 100.0, inicio + Duration::from_millis(desde + i * 40));
+            }
+        };
+        agitar(&mut ag, 0);
+        assert!(ag.activo());
+        ag.suspender(true);
+        agitar(&mut ag, 300);
+        assert!(!ag.activo());
+        assert_eq!(ag.escala(), 1.0);
+        ag.suspender(false);
+        agitar(&mut ag, 600);
+        assert!(ag.activo());
+        ag.suspender(true);
+        ag.habilitado = false;
+        ag.suspender(false);
+        agitar(&mut ag, 900);
+        assert!(!ag.activo());
     }
 
     #[test]

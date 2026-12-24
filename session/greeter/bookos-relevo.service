@@ -1,5 +1,5 @@
 [Unit]
-Description=Retención temporal DRM/KMS durante el relevo de sesión de BookOS
+Description=Temporary DRM/KMS hold during the BookOS session handover
 Requires=bookos-relevo.socket
 After=bookos-relevo.socket
 

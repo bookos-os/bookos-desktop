@@ -17,7 +17,7 @@
 # él todo lo que cuelga de `WantedBy=graphical-session.target` —el portal y
 # bookos-system—. Salir de la sesión deja de dejar servicios sueltos por detrás.
 [Unit]
-Description=Sesión gráfica de BookOS
+Description=BookOS graphical session
 BindsTo=graphical-session.target
 Wants=graphical-session-pre.target
 After=graphical-session-pre.target

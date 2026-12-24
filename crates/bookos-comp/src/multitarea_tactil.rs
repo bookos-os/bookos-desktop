@@ -4,6 +4,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
+use bookos_shell::SitioVentana;
 use bookos_shell::tema::{self, M_RAPIDO, M_SUAVE, Muelle, proyectar_impulso};
 use smithay::backend::input::TouchSlot;
 use smithay::backend::renderer::element::{Id, Kind, solid::SolidColorRenderElement};
@@ -25,7 +26,35 @@ type Rect = Rectangle<f64, Logical>;
 const UMBRAL: f64 = 10.0;
 const TOQUE: i32 = 44;
 const AIRE: i32 = 8;
-const PIE: usize = 2;
+
+/// Lo que se está haciendo en recientes. Se guarda la ventana y no el índice de
+/// su tarjeta porque las demás pueden cerrarse mientras se elige.
+// añadido en la 0.2.4
+#[derive(Clone, PartialEq)]
+enum Fase {
+    Elegir,
+    /// Se tocó el rótulo: el pie ofrece dónde ponerla.
+    Sitio(Window),
+    /// Ya tiene sitio y falta quién la acompaña.
+    Companera(Window, Zona),
+}
+
+impl Fase {
+    fn pie(&self) -> Vec<EtiquetaTactil> {
+        use bookos_shell::t;
+        match self {
+            Fase::Elegir => vec![
+                EtiquetaTactil::texto(t("Escritorio", "Desktop")),
+                EtiquetaTactil::texto(t("Cerrar todo", "Close all")),
+            ],
+            Fase::Sitio(_) => SitioVentana::TODOS
+                .iter()
+                .map(|s| EtiquetaTactil::texto(s.nombre()))
+                .collect(),
+            Fase::Companera(..) => vec![EtiquetaTactil::texto(t("Nada más", "Nothing else"))],
+        }
+    }
+}
 
 struct Tarjeta {
     foco: Window,
@@ -39,8 +68,7 @@ struct Tarjeta {
 enum Objetivo {
     Tarjeta(usize),
     Rotulo(usize),
-    Escritorio,
-    CerrarTodo,
+    Pie(usize),
     Fondo,
 }
 
@@ -101,7 +129,9 @@ pub struct Vista {
     arrastre_x: Muelle,
     arrastre_y: Muelle,
     colocar: Option<Colocacion>,
-    pie: [EtiquetaTactil; PIE],
+    fase: Fase,
+    pie: Vec<EtiquetaTactil>,
+    pregunta: EtiquetaTactil,
     dividir: EtiquetaTactil,
     flotante: EtiquetaTactil,
     velo: Id,
@@ -224,10 +254,9 @@ fn vista_nueva(state: &mut BookosComp, salida: Output, pantalla: Rect) -> Option
         arrastre_x: Muelle::nuevo(0.0, M_RAPIDO),
         arrastre_y: Muelle::nuevo(0.0, M_RAPIDO),
         colocar: None,
-        pie: [
-            EtiquetaTactil::texto(bookos_shell::t("Escritorio", "Desktop")),
-            EtiquetaTactil::texto(bookos_shell::t("Cerrar todo", "Close all")),
-        ],
+        fase: Fase::Elegir,
+        pie: Fase::Elegir.pie(),
+        pregunta: EtiquetaTactil::texto(bookos_shell::t("¿Qué ponemos aquí?", "What goes here?")),
         dividir: EtiquetaTactil::texto(bookos_shell::t("Pantalla dividida", "Split screen")),
         flotante: EtiquetaTactil::texto(bookos_shell::t("Ventana flotante", "Floating window")),
         velo: Id::new(),
@@ -348,16 +377,23 @@ impl Vista {
     }
 
     fn boton(&self, i: usize) -> Rect {
-        let [primero, segundo] = self.pie.each_ref().map(|b| f64::from(b.ancho()));
+        let ocupa =
+            |botones: &[EtiquetaTactil]| botones.iter().map(|b| b.ancho() + AIRE).sum::<i32>();
         let x = self.pantalla.loc.x
-            + (self.pantalla.size.w - primero - segundo - f64::from(AIRE)) / 2.0;
+            + (self.pantalla.size.w - f64::from(ocupa(&self.pie) - AIRE)) / 2.0
+            + f64::from(ocupa(&self.pie[..i]));
         let y = self.pantalla.loc.y + self.pantalla.size.h - f64::from(TOQUE + 28);
-        let (x, ancho) = if i == 0 {
-            (x, primero)
-        } else {
-            (x + primero + f64::from(AIRE), segundo)
-        };
-        Rectangle::new((x, y).into(), (ancho, f64::from(TOQUE)).into())
+        Rectangle::new(
+            (x, y).into(),
+            (f64::from(self.pie[i].ancho()), f64::from(TOQUE)).into(),
+        )
+    }
+
+    // añadido en la 0.2.4
+    fn cambiar_fase(&mut self, fase: Fase) {
+        self.pie = fase.pie();
+        self.fase = fase;
+        self.foco_pie = None;
     }
 
     fn orden(&self) -> impl Iterator<Item = usize> {
@@ -385,13 +421,10 @@ impl Vista {
     }
 
     fn bajo(&self, p: Punto) -> Objetivo {
-        if self.entrada.valor() >= 0.9 {
-            if self.boton(0).contains(p) {
-                return Objetivo::Escritorio;
-            }
-            if self.boton(1).contains(p) {
-                return Objetivo::CerrarTodo;
-            }
+        if self.entrada.valor() >= 0.9
+            && let Some(i) = (0..self.pie.len()).find(|&i| self.boton(i).contains(p))
+        {
+            return Objetivo::Pie(i);
         }
         for i in self.orden() {
             let r = self.tarjeta(i);
@@ -638,7 +671,9 @@ pub fn mover(state: &mut BookosComp, slot: Option<TouchSlot>, punto: Punto, time
     a.velocidad_y.anotar(u64::from(time) * 1000, y);
     if a.gesto == Gesto::Toque && d.x.hypot(d.y) >= UMBRAL {
         a.gesto = match a.objetivo {
-            Objetivo::Rotulo(i) if i < v.tarjetas.len() => {
+            Objetivo::Rotulo(i)
+                if i < v.tarjetas.len() && !matches!(v.fase, Fase::Companera(..)) =>
+            {
                 if v.arrastrada != Some(i) {
                     v.arrastre_x.fijar(0.0);
                     v.arrastre_y.fijar(0.0);
@@ -716,10 +751,15 @@ pub fn soltar(state: &mut BookosComp, slot: Option<TouchSlot>, time: u32, cancel
         Gesto::Cerrar if cierra => cerrar_tarjeta(state, indice),
         Gesto::Colocar if let Some(zona) = destino => colocar(state, indice, zona),
         Gesto::Toque => match a.objetivo {
-            Objetivo::Tarjeta(i) | Objetivo::Rotulo(i) => abrir(state, i),
-            Objetivo::Escritorio => ir_al_escritorio(state),
-            Objetivo::CerrarTodo => cerrar_todo(state),
-            Objetivo::Fondo => volver(state),
+            Objetivo::Rotulo(i) if matches!(v.fase, Fase::Elegir) => {
+                if let Some(foco) = v.tarjetas.get(i).map(|t| t.foco.clone()) {
+                    v.mover_carrusel(i, 0.0);
+                    v.cambiar_fase(Fase::Sitio(foco));
+                }
+            }
+            Objetivo::Tarjeta(i) | Objetivo::Rotulo(i) => elegir(state, i),
+            Objetivo::Pie(i) => activar_pie(state, i),
+            Objetivo::Fondo => atras(state),
         },
         _ => v.mover_carrusel(v.activa, 0.0),
     }
@@ -739,6 +779,72 @@ fn abrir(state: &mut BookosComp, i: usize) {
     v.escritorio.ir_a(0.0);
     v.x.ir_a(0.0);
     v.y.ir_a(0.0);
+    state.needs_redraw = true;
+}
+
+/// Tocar una tarjeta: la abre o, si se está buscando compañera, la empareja.
+// añadido en la 0.2.4
+fn elegir(state: &mut BookosComp, i: usize) {
+    let Some(v) = state.vista_tactil.as_ref() else {
+        return;
+    };
+    match &v.fase {
+        Fase::Companera(ventana, zona) => {
+            let (ventana, zona) = (ventana.clone(), *zona);
+            let otra = v.tarjetas.get(i).map(|t| t.foco.clone());
+            terminar_pareja(state, &ventana, zona, otra);
+        }
+        Fase::Elegir | Fase::Sitio(_) => abrir(state, i),
+    }
+}
+
+// añadido en la 0.2.4
+fn terminar_pareja(state: &mut BookosComp, ventana: &Window, zona: Zona, otra: Option<Window>) {
+    state.vista_tactil = None;
+    if ventana.alive() {
+        if state.space.element_location(ventana).is_none() {
+            crate::escritorios::recuperar_inmediato(state);
+        }
+        crate::multitarea::emparejar_con(state, ventana, zona, otra);
+    }
+    state.needs_redraw = true;
+}
+
+// añadido en la 0.2.4
+fn activar_pie(state: &mut BookosComp, i: usize) {
+    let Some(v) = state.vista_tactil.as_ref() else {
+        return;
+    };
+    match v.fase.clone() {
+        Fase::Elegir if i == 0 => ir_al_escritorio(state),
+        Fase::Elegir => cerrar_todo(state),
+        Fase::Companera(..) => atras(state),
+        Fase::Sitio(ventana) => {
+            let Some(tarjeta) = v
+                .tarjetas
+                .iter()
+                .position(|t| t.ventanas.iter().any(|(w, _)| *w == ventana))
+            else {
+                return;
+            };
+            let zona = crate::multitarea::zona_de_sitio(SitioVentana::TODOS[i]);
+            colocar(state, tarjeta, Colocacion::Dividir(zona));
+        }
+    }
+}
+
+/// Un paso atrás: del sitio a las tarjetas, de la compañera a dejarla sola en
+/// su mitad, y de las tarjetas a lo que había antes.
+// añadido en la 0.2.4
+fn atras(state: &mut BookosComp) {
+    let Some(v) = state.vista_tactil.as_mut() else {
+        return;
+    };
+    match v.fase.clone() {
+        Fase::Elegir => volver(state),
+        Fase::Sitio(_) => v.cambiar_fase(Fase::Elegir),
+        Fase::Companera(ventana, zona) => terminar_pareja(state, &ventana, zona, None),
+    }
     state.needs_redraw = true;
 }
 
@@ -785,20 +891,43 @@ fn cerrar_todo(state: &mut BookosComp) {
     cancelar(state);
 }
 
+// modificado en la 0.2.4 -- con más de una posible, pregunta quién la acompaña
 fn colocar(state: &mut BookosComp, i: usize, destino: Colocacion) {
-    let Some(v) = state.vista_tactil.take() else {
+    let Some(mut v) = state.vista_tactil.take() else {
         return;
     };
     let Some(tarjeta) = v.tarjetas.get(i) else {
         return;
     };
     let w = crate::multitarea::raiz(state, &tarjeta.foco);
+    let otras = v.tarjetas.len() - 1;
+    if let Colocacion::Dividir(zona) = destino
+        && zona != Zona::Maxima
+        && otras > 1
+        && w.alive()
+    {
+        v.tarjetas.remove(i);
+        v.activa = 0;
+        v.arrastrada = None;
+        v.arrastre_x.fijar(0.0);
+        v.arrastre_y.fijar(0.0);
+        v.carrusel.fijar(0.0);
+        v.cambiar_fase(Fase::Companera(w, zona));
+        state.vista_tactil = Some(v);
+        state.needs_redraw = true;
+        return;
+    }
     if w.alive() {
         if state.space.element_location(&w).is_none() {
             crate::escritorios::recuperar_inmediato(state);
         }
         match destino {
-            Colocacion::Dividir(zona) => crate::multitarea::emparejar_en_lado(state, &w, zona),
+            Colocacion::Dividir(zona) => {
+                let otra = (0..v.tarjetas.len())
+                    .find(|&j| j != i)
+                    .map(|j| v.tarjetas[j].foco.clone());
+                crate::multitarea::emparejar_con(state, &w, zona, otra);
+            }
             Colocacion::Flotante => {
                 crate::multitarea::retirar(state, &w);
                 if crate::ventanas::completa(&w) {
@@ -858,21 +987,25 @@ pub fn tecla(state: &mut BookosComp, tecla: u32, mayus: bool) {
             );
         }
         keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+            let ultimo = v.pie.len() - 1;
             v.foco_pie = match (v.foco_pie, mayus) {
-                (None, false) | (Some(1), true) => Some(0),
-                (None, true) | (Some(0), false) => Some(1),
+                (None, false) => Some(0),
+                (None, true) => Some(ultimo),
+                (Some(n), false) if n < ultimo => Some(n + 1),
+                (Some(n), true) if n > 0 => Some(n - 1),
                 _ => None,
             };
         }
         keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => match v.foco_pie {
-            Some(0) => ir_al_escritorio(state),
-            Some(_) => cerrar_todo(state),
-            None => abrir(state, i),
+            Some(n) => activar_pie(state, n),
+            None => elegir(state, i),
         },
-        keysyms::KEY_Escape => volver(state),
+        keysyms::KEY_Escape => atras(state),
         keysyms::KEY_Home => ir_al_escritorio(state),
         keysyms::KEY_Delete if mayus => cerrar_todo(state),
         keysyms::KEY_Delete => cerrar_tarjeta(state, i),
+        // Con la compañera a medio elegir, dividir otra vez no tiene sentido.
+        keysyms::KEY_Up | keysyms::KEY_Down if matches!(v.fase, Fase::Companera(..)) => return,
         keysyms::KEY_Up => colocar(state, i, Colocacion::Dividir(Zona::Izquierda)),
         keysyms::KEY_Down if mayus => colocar(state, i, Colocacion::Flotante),
         keysyms::KEY_Down => colocar(state, i, Colocacion::Dividir(Zona::Derecha)),
@@ -909,14 +1042,10 @@ pub(crate) fn activar_nodo(state: &mut BookosComp, id: accesskit::NodeId) {
     let Some(v) = state.vista_tactil.as_ref() else {
         return;
     };
-    match id.0 {
-        2 => ir_al_escritorio(state),
-        3 => cerrar_todo(state),
-        _ => {
-            if let Some(i) = v.tarjetas.iter().position(|t| t.nodo == id) {
-                abrir(state, i);
-            }
-        }
+    if let Some(i) = v.tarjetas.iter().position(|t| t.nodo == id) {
+        elegir(state, i);
+    } else if let Some(i) = (0..v.pie.len()).find(|&i| i as u64 + 2 == id.0) {
+        activar_pie(state, i);
     }
 }
 
@@ -1007,6 +1136,10 @@ pub fn avanzar(state: &mut BookosComp, ahora: Instant) {
         state.needs_redraw = true;
         return;
     }
+    if matches!(&v.fase, Fase::Sitio(w) | Fase::Companera(w, _) if !w.alive()) {
+        v.cambiar_fase(Fase::Elegir);
+        state.needs_redraw = true;
+    }
     if desplazar > 0 {
         v.carrusel.fijar(v.carrusel.valor() - desplazar as f32);
         v.mover_carrusel(v.activa, 0.0);
@@ -1083,7 +1216,26 @@ pub fn dibujar(
     let shell = state.shell.as_mut();
     if let Some(shell) = shell {
         if mandos > 0.0 && v.colocar.is_none() {
-            for i in 0..PIE {
+            if matches!(v.fase, Fase::Companera(..)) {
+                let ancho = f64::from(v.pregunta.ancho());
+                let caja = Rectangle::new(
+                    Punto::from((
+                        v.pantalla.loc.x + (v.pantalla.size.w - ancho) / 2.0,
+                        v.pantalla.loc.y + f64::from(AIRE),
+                    )),
+                    (ancho, f64::from(TOQUE)).into(),
+                );
+                shell.etiqueta_tactil(
+                    renderer,
+                    elementos,
+                    &mut v.pregunta,
+                    caja.to_i32_round(),
+                    escala,
+                    mandos,
+                    false,
+                );
+            }
+            for i in 0..v.pie.len() {
                 let r = v.boton(i).to_i32_round();
                 shell.etiqueta_tactil(
                     renderer,

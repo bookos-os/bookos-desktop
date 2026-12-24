@@ -87,7 +87,7 @@ fn entradas() -> Vec<Entrada> {
         // antes— es el panel de otro escritorio y enseña las versiones de
         // Plasma y de Qt en vez de las de BookOS.
         item(
-            t("Acerca de este PC", "About This PC"),
+            t("Acerca de este equipo", "About this computer"),
             None,
             Accion::Acerca,
         ),
@@ -117,12 +117,12 @@ fn entradas() -> Vec<Entrada> {
         ),
         Divisor,
         item(
-            t("Dormir", "Sleep"),
+            t("Suspender", "Sleep"),
             None,
             Accion::Lanzar("systemctl suspend".into()),
         ),
     ];
-    // Debajo de Dormir, y solo si logind dice que se puede: sin swap en disco
+    // Debajo de Suspender, y solo si logind dice que se puede: sin swap en disco
     // el botón fallaría sin más.
     if crate::confirmacion::hibernar_disponible() {
         entradas.push(item(
@@ -146,7 +146,7 @@ fn entradas() -> Vec<Entrada> {
         ),
         Divisor,
         item(
-            t("Pantalla de bloqueo", "Lock Screen"),
+            t("Pantalla de bloqueo", "Lock screen"),
             Some("Meta+L"),
             Accion::Bloquear,
         ),

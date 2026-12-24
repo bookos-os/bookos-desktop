@@ -437,6 +437,10 @@ impl Default for EstadoWifi {
     }
 }
 
+/// La lectura corre fuera de la interfaz y no conoce el idioma elegido: la vista
+/// reconoce este texto y lo traduce al pintarlo.
+pub const SIN_NETWORKMANAGER: &str = "NetworkManager no disponible";
+
 // 0.1.1
 pub fn leer_wifi(rescan: bool) -> EstadoWifi {
     let radio = Command::new("nmcli")
@@ -449,7 +453,7 @@ pub fn leer_wifi(rescan: bool) -> EstadoWifi {
             cable: false,
             ssid_actual: None,
             redes: Vec::new(),
-            error: Some("NetworkManager no disponible".into()),
+            error: Some(SIN_NETWORKMANAGER.into()),
         };
     };
     if !radio.status.success() {

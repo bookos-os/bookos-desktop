@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=BookOS
-Description=Pantalla de arranque y apagado minimalista de BookOS
+Description=Minimal BookOS startup and shutdown screen
 ModuleName=two-step
 
 [two-step]
@@ -39,34 +39,36 @@ SuppressMessages=true
 UseEndAnimation=false
 UseFirmwareBackground=false
 
+# modificado en la 0.2.4 -- los títulos son, letra por letra, los de Plymouth: así
+# los traduce su propio catálogo (gettext) al idioma del sistema.
 [updates]
 SuppressMessages=true
 ProgressBarShowPercentComplete=true
 UseProgressBar=true
 UseFirmwareBackground=false
-Title=Instalando actualizaciones…
-SubTitle=No apagues el equipo
+Title=Installing Updates...
+SubTitle=Do not turn off your computer
 
 [system-upgrade]
 SuppressMessages=true
 ProgressBarShowPercentComplete=true
 UseProgressBar=true
 UseFirmwareBackground=false
-Title=Actualizando el sistema…
-SubTitle=No apagues el equipo
+Title=Upgrading System...
+SubTitle=Do not turn off your computer
 
 [firmware-upgrade]
 SuppressMessages=true
 ProgressBarShowPercentComplete=true
 UseProgressBar=true
 UseFirmwareBackground=false
-Title=Actualizando firmware…
-SubTitle=No apagues el equipo
+Title=Upgrading Firmware...
+SubTitle=Do not turn off your computer
 
 [system-reset]
 SuppressMessages=true
 ProgressBarShowPercentComplete=true
 UseProgressBar=true
 UseFirmwareBackground=false
-Title=Restableciendo el sistema…
-SubTitle=No apagues el equipo
+Title=Resetting System...
+SubTitle=Do not turn off your computer

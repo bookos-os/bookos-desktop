@@ -218,6 +218,7 @@ pub fn estado_de(state: &BookosComp, window: &Window) -> bookos_shell::decoracio
         titulo: crate::handlers::titulo(window).unwrap_or_default(),
         activa,
         maximizada: crate::ventanas::maximizada(window),
+        dividida: crate::multitarea::dividida(state, window),
         señalado: mio(&state.decoracion.señalado),
         pulsado: mio(&state.decoracion.pulsado),
     }

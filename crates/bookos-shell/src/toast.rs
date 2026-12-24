@@ -1102,7 +1102,7 @@ impl Toast {
             // El campo ocupa el sitio de los botones y la flecha espera
             // apagada hasta que haya algo que mandar.
             let escrito: PanelElement<'_> = if texto.is_empty() {
-                text("Responder…")
+                text(crate::emergente::t("Responder…", "Reply…"))
                     .size(13.0)
                     .color(tema::aviso_texto2())
                     .into()
@@ -1131,7 +1131,7 @@ impl Toast {
             let listo = !texto.trim().is_empty();
             let flecha = svg(
                 &format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>"#,
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4.5M5.5 11L12 4.5 18.5 11"/></svg>"#,
                     css(tema::sobre_acento())
                 ),
                 15.0,

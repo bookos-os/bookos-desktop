@@ -804,13 +804,10 @@ impl Polkit {
                 super::menu::rojo_texto(),
             )
         } else if self.comprobando {
-            (
-                vec![t("Comprobando…", "Authenticating…").into()],
-                tema::texto2(),
-            )
+            (vec![t("Comprobando…", "Checking…").into()], tema::texto2())
         } else if self.caps_lock {
             (
-                vec![t("Bloq Mayús activado", "Caps Lock is on").into()],
+                vec![t("Bloq Mayús está activado", "Caps Lock is on").into()],
                 tema::acento(),
             )
         } else if let Some(info) = &self.info {

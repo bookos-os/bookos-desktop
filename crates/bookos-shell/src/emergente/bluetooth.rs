@@ -844,7 +844,13 @@ impl Bluetooth {
                     row![
                         enlace(t("Desconectar", "Disconnect")),
                         Space::new().width(Length::Fill),
-                        enlace(t("Ajustes de los Buds ›", "Buds settings ›")),
+                        enlace(t("Ajustes de los Buds", "Buds settings")),
+                        crate::icono::ver_teñido_propio(
+                            &crate::icono::propio("chevron-derecha")
+                                .expect("chevron-derecha es un icono integrado"),
+                            12.0,
+                            tema::texto2(),
+                        ),
                     ]
                     .align_y(Vertical::Center)
                 )

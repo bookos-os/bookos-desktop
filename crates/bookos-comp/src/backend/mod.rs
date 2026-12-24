@@ -281,6 +281,12 @@ pub fn avanzar_animaciones_en(state: &mut BookosComp, ahora: std::time::Instant)
     if let Some(shell) = state.shell.as_mut() {
         shell.animar_dock();
     }
+    crate::raya::avanzar(state, ahora);
+    // Con la escena ya resuelta: agrupar, separar y cambiar de foco acaban aquí.
+    let companera = crate::multitarea::companera(state).and_then(|w| crate::handlers::app_id(&w));
+    if let Some(shell) = state.shell.as_mut() {
+        shell.dock_companera(companera.as_deref());
+    }
     crate::shell::recoger_medidas(&mut state.metricas);
 }
 
@@ -1257,6 +1263,15 @@ fn componer(
             crate::shell::CapaShell::SinIsla,
         ]
     };
+    if es_principal && !bloqueado {
+        elementos.extend(
+            state
+                .space
+                .output_geometry(output)
+                .and_then(|pantalla| crate::raya::elemento(state, pantalla, scale))
+                .map(OverlayElement::Color),
+        );
+    }
     if es_principal {
         for (i, &capa) in capas.iter().enumerate() {
             if i + 1 == capas.len() {
@@ -1332,6 +1347,12 @@ fn componer(
             .into_iter()
             .map(OverlayElement::Color),
     );
+    // Un icono del dock sobre un borde enseña la misma zona que una ventana.
+    // añadido en la 0.2.4
+    if es_principal && let Some(sitio) = state.shell.as_ref().and_then(|s| s.dock_sitio()) {
+        let zona = crate::multitarea::zona_de_sitio(sitio);
+        emitir_previa_zona(&mut elementos, zona.rect(area), scale);
+    }
 
     // El velo de la emergente va detrás del shell y delante de las ventanas: es
     // lo que hace que el escritorio se vea apagado por debajo sin que el shell
@@ -1619,18 +1640,23 @@ fn componer(
         }
 
         if encogido.is_none()
-            && let Some((id, rect)) = crate::multitarea::separador_de(state, &window)
+            && let Some((id, eje, rect)) = crate::multitarea::separador_de(state, &window)
         {
             static TIRADOR_SEPARADOR: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
             let tirador = bookos_shell::tema::texto();
             let a = 0.55f32;
+            // modificado en la 0.2.4 -- tumbado si van una encima de la otra
+            let (w, h) = match eje {
+                crate::multitarea::Eje::Columnas => (4, 48),
+                crate::multitarea::Eje::Filas => (48, 4),
+            };
             let tirador_rect = Rectangle::new(
                 (
-                    rect.loc.x + (rect.size.w - 4).max(0) / 2,
-                    rect.loc.y + (rect.size.h - 48).max(0) / 2,
+                    rect.loc.x + (rect.size.w - w).max(0) / 2,
+                    rect.loc.y + (rect.size.h - h).max(0) / 2,
                 )
                     .into(),
-                (4.min(rect.size.w.max(1)), 48.min(rect.size.h.max(1))).into(),
+                (w.min(rect.size.w.max(1)), h.min(rect.size.h.max(1))).into(),
             );
             elementos.push(OverlayElement::Color(SolidColorRenderElement::new(
                 TIRADOR_SEPARADOR.get_or_init(Id::new).clone(),
@@ -3375,8 +3401,31 @@ fn emitir_texturas_shell(
     state: &BookosComp,
     pantalla: (i32, i32),
 ) {
+    use smithay::backend::renderer::element::Element;
     for textura in texturas {
-        elementos.push(OverlayElement::Memory(textura.textura));
+        // modificado en la 0.2.4 -- lo del bloqueo se estira y se recorta en la GPU
+        elementos.push(match textura.recorte {
+            None => OverlayElement::Memory(textura.textura),
+            Some(r) => {
+                let geom = textura.textura.geometry(Scale::from(r.escala));
+                let estirada = RescaleRenderElement::from_element(
+                    textura.textura,
+                    geom.loc,
+                    Scale::from((
+                        f64::from(r.destino.size.w) / f64::from(geom.size.w.max(1)),
+                        f64::from(r.destino.size.h) / f64::from(geom.size.h.max(1)),
+                    )),
+                );
+                match state.esquinas.as_ref() {
+                    Some(esquinas) => {
+                        OverlayElement::Redondeada(crate::esquinas::Redondeada::barra(
+                            estirada, esquinas, r.rect, r.radio, r.escala,
+                        ))
+                    }
+                    None => OverlayElement::MemoriaEscalada(estirada),
+                }
+            }
+        });
         if let Some(cristal) = state.cristal.as_ref() {
             for zona in textura.cristal.into_iter().flatten() {
                 emitir_desenfoque(
@@ -4532,6 +4581,7 @@ pub fn recargar_fondo(state: &mut BookosComp, renderer: &mut GlesRenderer) {
         None
     };
     state.fondo = Some(fondo);
+    crate::keybinds::tintar_bloqueo(state);
     actualizar_acento_del_fondo(state);
     programar_fondo_animado(state);
     programar_fondo_horario(state);

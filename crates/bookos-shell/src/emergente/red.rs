@@ -402,6 +402,13 @@ impl Red {
             })
     }
 
+    /// La red bajo el punto si para conectarse hay que escribir su clave.
+    // añadido en la 0.2.4
+    pub fn red_nueva_en(&self, x: f32, y: f32) -> Option<&str> {
+        let ap = &self.aps[self.red_en(x, y)?];
+        (!ap.activa && !ap.guardada && !ap.abierta).then_some(ap.ssid.as_str())
+    }
+
     // 0.1.0
     pub fn puntero(&mut self, punto: Option<(f32, f32)>) -> bool {
         let señalada = punto.and_then(|(x, y)| self.red_en(x, y));

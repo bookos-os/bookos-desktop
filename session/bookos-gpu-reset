@@ -1,0 +1,46 @@
+#!/bin/sh
+# Reinicia la GPU sin descargar el driver: lo mismo que hace el kernel solo
+# cuando un trabajo se cuelga. No se usa el `reset` de PCI ni `modprobe -r`,
+# porque los dos tiran la pantalla y con ella todas las aplicaciones.
+#
+# Cada driver lo ofrece a su manera (leído en el fuente de Linux 7.3). nouveau,
+# nvidia y las GPU virtuales no lo ofrecen.
+#
+# Como root, desde bookos-gpu-reset.service.
+# añadido en la 0.2.4
+set -u
+
+raiz="${1:-/sys/kernel/debug/dri}"
+hechos=" "
+fallos=0
+# `gt*` cuelga del dispositivo o de `tile*` según la versión del kernel.
+for mando in "$raiz"/*/gt*/force_reset_sync "$raiz"/*/tile*/gt*/force_reset_sync \
+    "$raiz"/*/i915_wedged "$raiz"/*/amdgpu_gpu_recover "$raiz"/*/radeon_gpu_reset; do
+    [ -e "$mando" ] || continue
+    # Cada GPU sale varias veces, por número y por dirección PCI, y pueden ser
+    # carpetas distintas y no enlaces: el inodo no engaña.
+    id=$(stat -L -c %d:%i "$mando")
+    case "$hechos" in *" $id "*) continue ;; esac
+    hechos="$hechos$id "
+    case "$mando" in
+    */force_reset_sync) echo 1 >"$mando" ;;
+    # Es una máscara de motores; el kernel descarta los que no existan.
+    */i915_wedged) echo 0xffffffff >"$mando" ;;
+    # Aquí reinicia la lectura, y lo leído es el código de error.
+    */amdgpu_gpu_recover) [ "$(cat "$mando")" = 0 ] ;;
+    # Este devuelve si ya había un reinicio pendiente, no si salió bien.
+    */radeon_gpu_reset) cat "$mando" >/dev/null ;;
+    esac
+    # Con dos GPU, que falle una no deja a la otra sin reiniciar.
+    if [ $? -eq 0 ]; then
+        echo "reiniciada: $mando"
+    else
+        echo "no se dejó reiniciar: $mando" >&2
+        fallos=1
+    fi
+done
+if [ "$hechos" = " " ]; then
+    echo "el driver de esta GPU no ofrece un reinicio" >&2
+    exit 1
+fi
+exit $fallos

@@ -1557,6 +1557,7 @@ impl Acceso {
             ));
             return Task::none();
         }
+        let fallo = self.idioma.t("No se pudo ejecutar", "Couldn't run");
         // Se espera a systemctl para enseñar su error: con spawn() a secas
         // un rechazo de polkit acababa en el stderr de cage y el botón
         // parecía no hacer nada.
@@ -1571,7 +1572,7 @@ impl Acceso {
                         "systemctl {orden}: {}",
                         String::from_utf8_lossy(&salida.stderr).trim()
                     )),
-                    Err(error) => Some(format!("No se pudo ejecutar systemctl {orden}: {error}")),
+                    Err(error) => Some(format!("{fallo} systemctl {orden}: {error}")),
                 }
             },
             Mensaje::EnergiaHecha,

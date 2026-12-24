@@ -33,7 +33,9 @@ impl Broker {
     pub async fn answer(&self, id: u64, answer: Option<String>) -> zbus::fdo::Result<()> {
         let mut p = self.pending.lock().await;
         if p.as_ref().is_none_or(|p| p.0 != id) {
-            return Err(zbus::fdo::Error::InvalidArgs("Solicitud caducada".into()));
+            return Err(zbus::fdo::Error::InvalidArgs(
+                bookos_system::t("Solicitud caducada", "Request expired").into(),
+            ));
         }
         if let Some((_, _, tx)) = p.take() {
             let _ = tx.send(answer);
@@ -86,7 +88,7 @@ impl Agent {
         match result {
             Ok(Ok(Some(s))) => Ok(s),
             _ => Err(zbus::fdo::Error::AccessDenied(
-                "Emparejamiento cancelado".into(),
+                bookos_system::t("Emparejamiento cancelado", "Pairing cancelled").into(),
             )),
         }
     }
@@ -111,7 +113,11 @@ impl Agent {
         text.parse::<u32>()
             .ok()
             .filter(|n| *n <= 999999)
-            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Código inválido".into()))
+            .ok_or_else(|| {
+                zbus::fdo::Error::InvalidArgs(
+                    bookos_system::t("Código inválido", "Invalid code").into(),
+                )
+            })
     }
     // 0.1.0
     async fn request_confirmation(

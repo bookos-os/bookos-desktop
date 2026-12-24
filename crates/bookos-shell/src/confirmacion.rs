@@ -273,6 +273,12 @@ impl Confirmacion {
         cambia
     }
 
+    /// ¿Está el foco en la acción y no en «Cancelar»?
+    // añadido en la 0.2.4
+    pub fn aceptar(&self) -> bool {
+        self.aceptar
+    }
+
     /// None: seguir abierto; false: cancelar; true: ejecutar.
     // 0.1.0
     pub fn tecla(&mut self, tecla: TeclaPulsada) -> Option<bool> {
@@ -348,7 +354,7 @@ impl Confirmacion {
         } else {
             (tema::superficie_en_tarjeta(), tema::texto())
         };
-        let glifo: PanelElement<'_> = match icono::propio_firme(self.accion.icono()) {
+        let glifo: PanelElement<'_> = match icono::propio(self.accion.icono()) {
             Some(ic) => icono::ver_teñido_propio(&ic, ICONO_INSIGNIA, tinta_insignia),
             None => Space::new().width(ICONO_INSIGNIA).into(),
         };

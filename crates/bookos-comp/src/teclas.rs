@@ -155,12 +155,17 @@ pub enum Evento {
 // 0.1.0
 fn tecla_de_texto(texto: &str) -> Result<u32, String> {
     if let Some(n) = texto.strip_prefix("evdev:") {
-        let codigo: u32 = n
-            .trim()
-            .parse()
-            .map_err(|_| format!("código evdev no válido: «{texto}»"))?;
+        let codigo: u32 = n.trim().parse().map_err(|_| {
+            crate::pantallas::segun(
+                format!("código evdev no válido: «{texto}»"),
+                format!("invalid evdev code: “{texto}”"),
+            )
+        })?;
         if codigo == 0 || codigo > KEY_MAX {
-            return Err(format!("código evdev fuera de rango: {codigo}"));
+            return Err(crate::pantallas::segun(
+                format!("código evdev fuera de rango: {codigo}"),
+                format!("evdev code out of range: {codigo}"),
+            ));
         }
         return Ok(codigo);
     }
@@ -168,7 +173,12 @@ fn tecla_de_texto(texto: &str) -> Result<u32, String> {
         .iter()
         .find(|(nombre, _)| *nombre == texto)
         .map(|(_, codigo)| *codigo)
-        .ok_or_else(|| format!("tecla desconocida: «{texto}»"))
+        .ok_or_else(|| {
+            crate::pantallas::segun(
+                format!("tecla desconocida: «{texto}»"),
+                format!("unknown key: “{texto}”"),
+            )
+        })
 }
 
 // 0.1.0
@@ -209,12 +219,19 @@ impl Destino {
                 .iter()
                 .find(|(n, _)| *n == nombre)
                 .map(|(_, a)| Destino::Accion(*a))
-                .ok_or_else(|| format!("acción desconocida: «{nombre}»"));
+                .ok_or_else(|| {
+                    crate::pantallas::segun(
+                        format!("acción desconocida: «{nombre}»"),
+                        format!("unknown action: “{nombre}”"),
+                    )
+                });
         }
         if let Some(cmd) = texto.strip_prefix("cmd:") {
             let cmd = cmd.trim();
             if cmd.is_empty() {
-                return Err("el comando está vacío".into());
+                return Err(
+                    bookos_shell::t("el comando está vacío", "the command is empty").into(),
+                );
             }
             return Ok(Destino::Comando(cmd.to_string()));
         }
@@ -257,7 +274,10 @@ impl Remapeos {
     fn validar(entradas: Vec<(Origen, Destino)>) -> Result<Self, String> {
         for (i, (origen, _)) in entradas.iter().enumerate() {
             if entradas[..i].iter().any(|(o, _)| o == origen) {
-                return Err(format!("la tecla «{}» está repetida", origen.a_texto()));
+                return Err(crate::pantallas::segun(
+                    format!("la tecla «{}» está repetida", origen.a_texto()),
+                    format!("the key “{}” is repeated", origen.a_texto()),
+                ));
             }
         }
         Ok(Remapeos(entradas))
@@ -272,9 +292,12 @@ impl Remapeos {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|linea| {
-                let (origen, destino) = linea
-                    .split_once('=')
-                    .ok_or_else(|| format!("línea sin «=»: «{linea}»"))?;
+                let (origen, destino) = linea.split_once('=').ok_or_else(|| {
+                    crate::pantallas::segun(
+                        format!("línea sin «=»: «{linea}»"),
+                        format!("line without “=”: “{linea}”"),
+                    )
+                })?;
                 Ok((
                     Origen::desde_texto(origen.trim())?,
                     Destino::desde_texto(destino.trim())?,
@@ -295,14 +318,19 @@ impl Remapeos {
 
     // 0.1.0
     pub fn desde_json(json: &str) -> Result<Self, String> {
-        let entradas: Vec<EntradaJson> =
-            serde_json::from_str(json).map_err(|e| format!("JSON no válido: {e}"))?;
+        let entradas: Vec<EntradaJson> = serde_json::from_str(json).map_err(|e| {
+            crate::pantallas::segun(format!("JSON no válido: {e}"), format!("Invalid JSON: {e}"))
+        })?;
         let entradas = entradas
             .iter()
             .map(|e| {
                 // Un salto de línea partiría la entrada en dos al escribirla.
                 if e.destino.contains(['\n', '\r']) {
-                    return Err("el destino no puede llevar saltos de línea".to_string());
+                    return Err(bookos_shell::t(
+                        "el destino no puede llevar saltos de línea",
+                        "the target can't contain line breaks",
+                    )
+                    .to_string());
                 }
                 Ok((
                     Origen::desde_texto(e.origen.trim())?,
@@ -486,7 +514,10 @@ mod tests {
     #[test]
     fn un_origen_repetido_se_rechaza() {
         let err = Remapeos::desde_texto("copilot = ctrl\ncopilot = alt\n").unwrap_err();
-        assert!(err.contains("repetida"), "{err}");
+        assert!(
+            err.contains(bookos_shell::t("repetida", "repeated")),
+            "{err}"
+        );
     }
 
     #[test]

@@ -1364,6 +1364,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         } else if let Some((old_focus, _)) = self.inner.focus.take() {
             trace!("Focus unset");
             old_focus.leave(self.seat, data, serial);
+            data.focus_changed(self.seat, None);
         }
     }
 }

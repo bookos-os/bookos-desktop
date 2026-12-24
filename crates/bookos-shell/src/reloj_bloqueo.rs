@@ -47,9 +47,21 @@ pub fn vista<'a, Mensaje: 'a>(
     fecha: &str,
     es: bool,
     acento: Color,
-    (ancho, unidad): (f32, f32),
+    medidas: (f32, f32),
     alfa: f32,
 ) -> Element<'a, Mensaje, Theme, Renderer> {
+    vista_con_tinta(config, hora, fecha, es, acento, medidas, alfa, false)
+}
+
+/// Lo ancho que sale el bloque: la más larga de sus líneas y su holgura.
+// añadido en la 0.2.4 -- aparte de `vista_con_tinta` para saber qué trozo de foto tapa
+pub(crate) fn ancho_bloque(
+    config: &Bloqueo,
+    hora: &str,
+    fecha: &str,
+    es: bool,
+    unidad: f32,
+) -> f32 {
     let familia = Family::Name(config.reloj_fuente.familia());
     let (lineas, periodo) = contenido(hora, config.reloj_formato, config.reloj_diseno, es);
     let tamano = config.reloj_tamano * escala(config.reloj_diseno) * unidad;
@@ -83,7 +95,39 @@ pub fn vista<'a, Mensaje: 'a>(
             fuente_fecha,
         ));
     }
-    let ancho_reloj = (ancho_reloj + 16.0 * unidad).min(ancho);
+    ancho_reloj + 16.0 * unidad
+}
+
+/// `oscura`: la foto de detrás es clara y el blanco no se leería. El reloj
+/// lleva un tono algo más claro que la fecha, que es más fina.
+// añadido en la 0.2.4
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vista_con_tinta<'a, Mensaje: 'a>(
+    config: &Bloqueo,
+    hora: &str,
+    fecha: &str,
+    es: bool,
+    acento: Color,
+    (ancho, unidad): (f32, f32),
+    alfa: f32,
+    oscura: bool,
+) -> Element<'a, Mensaje, Theme, Renderer> {
+    let familia = Family::Name(config.reloj_fuente.familia());
+    let (lineas, periodo) = contenido(hora, config.reloj_formato, config.reloj_diseno, es);
+    let tamano = config.reloj_tamano * escala(config.reloj_diseno) * unidad;
+    let fuente_reloj = Font {
+        family: familia,
+        weight: grosor(config.reloj_grosor),
+        ..Font::DEFAULT
+    };
+    let fuente_fecha = Font {
+        family: familia,
+        weight: Weight::Medium,
+        ..Font::DEFAULT
+    };
+    let fecha_tamano = FECHA * unidad;
+    let periodo_tamano = config.reloj_tamano * 0.18 * unidad;
+    let ancho_reloj = ancho_bloque(config, hora, fecha, es, unidad).min(ancho);
     let alinear = if config.reloj_x < 0.34 {
         Horizontal::Left
     } else if config.reloj_x > 0.66 {
@@ -91,7 +135,13 @@ pub fn vista<'a, Mensaje: 'a>(
     } else {
         Horizontal::Center
     };
+    let color_fecha = if oscura {
+        tema::hexa(0x0b2226, 1.0)
+    } else {
+        Color::WHITE
+    };
     let color_hora = match config.reloj_color {
+        _ if oscura => tema::hexa(0x0b3036, 1.0),
         ColorReloj::Blanco => Color::WHITE,
         ColorReloj::Tono => tono_claro(acento),
     };
@@ -110,7 +160,7 @@ pub fn vista<'a, Mensaje: 'a>(
             fecha.to_owned(),
             fecha_tamano,
             fuente_fecha,
-            tema::alfa(Color::WHITE, 0.9 * alfa),
+            tema::alfa(color_fecha, 0.9 * alfa),
         ));
     }
     for hora in lineas {

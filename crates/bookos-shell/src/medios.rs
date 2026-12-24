@@ -254,11 +254,7 @@ impl Sonando {
             let Some(actual) = Self::desde_mpris(bus, &estado, &metadatos, posicion_us) else {
                 continue;
             };
-            // El `<audio>` del Player hace que WebKit publique su propia sesión
-            // con el título de la ventana («BookOS Player») y sin carátula. Lo
-            // de verdad va por `bookosplayer`; si ese falta, mejor sin tarjeta
-            // que una tarjeta vacía. Visto en el bloqueo el 2026-11-18.
-            if actual.bus.contains(".org.webkit.app-") && actual.aplicacion == "bookos-player" {
+            if es_sesion_sobrante(&actual.bus, &actual.aplicacion) {
                 continue;
             }
             if actual.reproduciendo {
@@ -511,6 +507,26 @@ pub fn cargar_caratula(fuente: &str, lado: u32, radio: f32) -> Option<(Handle, C
     res
 }
 
+/// La misma carátula en círculo, para la isla del bloqueo. Sale de los píxeles
+/// ya reducidos: sus esquinas caen fuera del círculo y no hay que volver a
+/// descodificar el archivo.
+// añadido en la 0.2.4
+pub fn caratula_redonda(caratula: &Handle) -> Option<Handle> {
+    let Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = caratula
+    else {
+        return None;
+    };
+    let mut rgba = pixels.to_vec();
+    let radio = *width as f32 / 2.0;
+    crate::redondear_esquinas(&mut rgba, *width, *height, radio, crate::Alfa::Recto);
+    Some(Handle::from_rgba(*width, *height, rgba))
+}
+
 /// La versión a lo ancho para un vídeo: `None` si la carátula no es apaisada
 /// (más de 4:3), que es como se distingue la miniatura de un vídeo de una
 /// portada de disco. El hueco de la vista grande es 16:9.
@@ -665,6 +681,19 @@ fn reproductores() -> Result<Vec<String>, String> {
         .collect();
     nombres.sort();
     Ok(nombres.into_iter().map(str::to_string).collect())
+}
+
+/// WebKit publica por su cuenta cualquier `<audio>` de una app, con el título de
+/// la ventana y sin carátula.
+///
+/// - El Player ya publica lo de verdad por `bookosplayer`; si ese falta, mejor
+///   sin tarjeta que una tarjeta vacía. Visto en el bloqueo el 2026-11-18.
+/// - En Lumina son los tonos de aviso de WhatsApp. Su `pagina.js` calla los que
+///   pasan por `play()`, pero uno con `autoplay` se registra igual (comprobado
+///   en un WebKit aislado el 2026-12-24).
+// añadido en la 0.2.4 -- sale de consultar_todos y suma Lumina
+fn es_sesion_sobrante(bus: &str, aplicacion: &str) -> bool {
+    bus.contains(".org.webkit.app-") && matches!(aplicacion, "bookos-player" | "bookos-lumina")
 }
 
 /// MPRIS también lo implementan algunos visores para avanzar diapositivas.
@@ -845,6 +874,31 @@ mod tests {
     /// El volcado real de `busctl` para una canción, con el artista dentro de
     /// un array —que es como lo publica MPRIS.
     const VOLCADO: &str = r#"a{sv} 5 "mpris:trackid" o "/org/mpris/MediaPlayer2/track/3" "mpris:length" x 253000000 "mpris:artUrl" s "file:///tmp/caratula.jpg" "xesam:title" s "Nombre de la canción" "xesam:artist" as 1 "Nombre Artista""#;
+
+    #[test]
+    fn los_audios_sueltos_de_webkit_no_son_musica() {
+        let webkit = "org.mpris.MediaPlayer2.org.webkit.app-c03c.Sandboxed.instance-49";
+        assert!(es_sesion_sobrante(webkit, "bookos-player"));
+        assert!(es_sesion_sobrante(webkit, "bookos-lumina"));
+        // Un vídeo en un navegador de WebKit sí lo es, y el Player de verdad.
+        assert!(!es_sesion_sobrante(webkit, "Epiphany"));
+        assert!(!es_sesion_sobrante(
+            "org.mpris.MediaPlayer2.bookosplayer",
+            "bookos-player"
+        ));
+    }
+
+    #[test]
+    fn la_caratula_de_la_isla_es_un_circulo() {
+        let cuadrada = Handle::from_rgba(40, 40, vec![255u8; 40 * 40 * 4]);
+        let Some(Handle::Rgba { pixels, .. }) = caratula_redonda(&cuadrada) else {
+            panic!("la carátula se guarda en RGBA");
+        };
+        let alfa = |x: usize, y: usize| pixels[(y * 40 + x) * 4 + 3];
+        // (4, 4) queda dentro con las esquinas de la tarjeta y fuera del círculo.
+        assert_eq!((alfa(0, 0), alfa(4, 4), alfa(35, 35)), (0, 0, 0));
+        assert_eq!((alfa(20, 20), alfa(20, 1), alfa(1, 20)), (255, 255, 255));
+    }
 
     #[test]
     fn saca_titulo_y_artista() {

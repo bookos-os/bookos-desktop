@@ -1082,6 +1082,36 @@ impl Fondo {
         (&self.mini_rgba, self.mini_pixeles)
     }
 
+    /// ¿Se lee mal el blanco sobre esta zona de la pantalla, ya oscurecida por
+    /// el velo del bloqueo? Por debajo de 3:1 no pasa ni el texto grande.
+    // añadido en la 0.2.4
+    pub fn pide_tinta_oscura(&self, zona: Trozo, pantalla: (i32, i32)) -> bool {
+        /// Lo que deja pasar el velo negro del 22 % que pone la escena.
+        const TRAS_VELO: f32 = 0.78;
+        let encuadre = self.encuadre(pantalla);
+        if !encuadre.tiene_imagen_detras(zona) {
+            return false;
+        }
+        let (rgba, tam) = self.mini_rgba();
+        let ((x0, y0), (w, h)) = en_pixeles(encuadre.detras_de(zona), tam);
+        let lineal = |c: u8| {
+            let c = f32::from(c) / 255.0 * TRAS_VELO;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let suma: f32 = (y0..y0 + h)
+            .flat_map(|y| {
+                let fila = ((y * tam.0 + x0) * 4) as usize;
+                rgba[fila..fila + (w * 4) as usize].chunks_exact(4)
+            })
+            .map(|p| 0.2126 * lineal(p[0]) + 0.7152 * lineal(p[1]) + 0.0722 * lineal(p[2]))
+            .sum();
+        1.05 / (suma / (w * h) as f32 + 0.05) < 3.0
+    }
+
     /// El fondo encajado en un rectángulo cualquiera.
     ///
     /// Lo normal es `(0, 0)` y el tamaño lógico de la pantalla. Con otro

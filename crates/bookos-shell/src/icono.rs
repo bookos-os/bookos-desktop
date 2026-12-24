@@ -167,9 +167,7 @@ pub fn ver_propio<'a>(icono: Icono, ancho: f32, alto: f32) -> crate::view::Panel
 
 /// Los iconos propios de BookOS, incrustados en el binario.
 ///
-/// Son los mismos trazos que dibujan los plasmoides en QML —viewBox de 24,
-/// grosor 2, extremos redondeados— pero como ficheros, en vez de armar un
-/// `data:` URI en cada frame. Van dentro del binario por lo mismo que el logo:
+/// Salen de `Icons/propio` (reglas en su `ESPECIFICACION.md`). Van dentro del binario por lo mismo que el logo:
 /// el panel no puede quedarse sin sus propios iconos porque falte un paquete.
 ///
 /// El color va a `#ffffff` dentro del fichero y lo tiñe [`ver_teñido`]. Con
@@ -179,6 +177,18 @@ const PROPIOS: &[(&str, &[u8])] = &[
     // Las teclas especiales del teclado en pantalla. SVG y no ⇧ ⌫ ⏎ en texto:
     // esos glifos no están en todas las fuentes y caían a otra de otro peso.
     ("mayus", include_bytes!("../assets/iconos/mayus.svg")),
+    (
+        "bloq-mayusculas",
+        include_bytes!("../assets/iconos/bloq-mayusculas.svg"),
+    ),
+    (
+        "chevron-arriba",
+        include_bytes!("../assets/iconos/chevron-arriba.svg"),
+    ),
+    (
+        "wifi-apagado",
+        include_bytes!("../assets/iconos/wifi-apagado.svg"),
+    ),
     (
         "mayus-fija",
         include_bytes!("../assets/iconos/mayus-fija.svg"),
@@ -226,8 +236,8 @@ const PROPIOS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/iconos/volumen-alto.svg"),
     ),
     ("micro", include_bytes!("../assets/iconos/micro.svg")),
-    // --- Del sistema de diseño (heroicons 24/outline) --------------------
-    // Vienen de BookOS-HIG y sustituyen a los dibujados a mano: el escritorio
+    // --- Del juego propio (`Icons/propio`) -------------------------------
+    // Sustituyen a los de trazo de heroicons: el escritorio
     // y sus aplicaciones enseñan así el mismo icono para la misma cosa.
     (
         "bateria-0",
@@ -346,7 +356,7 @@ const PROPIOS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/iconos/micro-silencio.svg"),
     ),
     // --- Los de los menús ------------------------------------------------
-    // Los cinco del clic derecho del escritorio, heroicons 24/outline.
+    // Los cinco del clic derecho del escritorio.
     (
         "carpeta-nueva",
         include_bytes!("../assets/iconos/carpeta-nueva.svg"),
@@ -843,22 +853,6 @@ const SOLIDOS: &[(&str, &str, &[u8])] = &[
 // 0.1.0
 pub fn propio(nombre: &str) -> Option<Icono> {
     con_cache(nombre, || propio_sin_cache(nombre))
-}
-
-/// Variante de [`propio`] con trazo `2` (HIG §10) para iconos de diálogo.
-// añadido en la 0.2.3
-pub fn propio_firme(nombre: &str) -> Option<Icono> {
-    let clave = format!("firme/{nombre}");
-    con_cache(&clave, || {
-        let bytes = PROPIOS
-            .iter()
-            .find(|(n, _)| *n == nombre)
-            .map(|(_, b)| *b)?;
-        let svg = std::str::from_utf8(bytes)
-            .ok()?
-            .replace(r#"stroke-width="1.5""#, r#"stroke-width="2""#);
-        Some(Icono::Svg(svg::Handle::from_memory(svg.into_bytes())))
-    })
 }
 
 /// La variante maciza de [`propio`], o el de siempre si no la tiene. Ver

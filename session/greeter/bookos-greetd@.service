@@ -4,7 +4,7 @@
 # Mismo greetd y misma configuración que greetd.service; solo cambia el
 # terminal, que `--vt` antepone a `[terminal] vt`.
 [Unit]
-Description=Ventana de inicio de sesión de BookOS en tty%i
+Description=BookOS login screen on tty%i
 After=systemd-user-sessions.service plymouth-quit-wait.service
 Conflicts=getty@tty%i.service autovt@tty%i.service
 

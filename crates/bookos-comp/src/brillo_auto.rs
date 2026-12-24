@@ -219,10 +219,12 @@ fn instalar_escritor_zbus() {
         let mut cache = proxy.lock().unwrap_or_else(|e| e.into_inner());
         for intento in 0..2 {
             if cache.is_none() {
-                *cache = Some(
-                    crear_proxy_brillo()
-                        .map_err(|err| format!("no se pudo conectar con login1: {err}"))?,
-                );
+                *cache = Some(crear_proxy_brillo().map_err(|err| {
+                    crate::pantallas::segun(
+                        format!("no se pudo conectar con login1: {err}"),
+                        format!("couldn't connect to login1: {err}"),
+                    )
+                })?);
             }
             let p = cache.as_ref().expect("proxy recién creado");
             match p.call_method("SetBrightness", &(subsistema, dispositivo, nivel)) {
@@ -237,7 +239,11 @@ fn instalar_escritor_zbus() {
                 }
             }
         }
-        Err("no se pudo escribir el brillo".into())
+        Err(bookos_shell::t(
+            "no se pudo escribir el brillo",
+            "couldn't set the brightness",
+        )
+        .into())
     });
 }
 

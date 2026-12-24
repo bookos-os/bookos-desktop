@@ -492,6 +492,7 @@ fn comprobar_encierro(state: &mut BookosComp) {
     for (accion, nombre) in [
         (Accion::CambiarVt(2), "Ctrl+Alt+F2"),
         (Accion::Salir, "Meta+Alt+Retroceso"),
+        (Accion::ReiniciarGraficos, "Meta+Ctrl+Mayús+B"),
     ] {
         if accion.es_emergencia() {
             tracing::info!(nombre, "sigue siendo salida de emergencia");
@@ -2644,6 +2645,11 @@ fn paso_de_guion(state: &mut BookosComp, pasos: std::rc::Rc<Vec<String>>, i: usi
             let tapado = crate::salvapantallas::actividad(state);
             if !tapado {
                 crate::input::mostrar_cursor_raton(state);
+                if partes[0] == "mover"
+                    && state.agitar_cursor.mover(x, y, std::time::Instant::now())
+                {
+                    state.needs_redraw = true;
+                }
                 crate::input::set_pointer(state, (x, y).into(), t);
             }
             let espera = despues(3);
@@ -3706,7 +3712,7 @@ fn comprobar_multitarea(state: &mut BookosComp, paso: u32) {
         }
         7 => {
             let otra = otra.as_ref().expect("la tercera aplicación sigue abierta");
-            m::unir(state, otra, &referencia, true);
+            m::unir(state, otra, &referencia, None);
             assert!(
                 m::misma_unidad(state, &editor, otra),
                 "un grupo admite una tercera pestaña"
@@ -3740,7 +3746,7 @@ fn comprobar_multitarea(state: &mut BookosComp, paso: u32) {
             m::separar(state, &referencia);
             assert!(!m::misma_unidad(state, &editor, &referencia));
             assert!(m::misma_unidad(state, &editor, &dialogo));
-            m::unir(state, &editor, &referencia, false);
+            m::unir(state, &editor, &referencia, Some(m::Eje::Columnas));
             state.arrastrar_ventana(&referencia, crate::ventanas::Modo::Mover, true);
             assert!(
                 !m::misma_unidad(state, &editor, &referencia),

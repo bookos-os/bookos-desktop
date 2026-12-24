@@ -285,6 +285,12 @@ pub struct ShellHost {
     dock_iconos: Vec<Surface>,
     dock_realce: Option<Surface>,
     dock_revision: u64,
+    /// De cápsula (0) a barra de lado a lado (1). El fondo es un píxel de color
+    /// que estira la GPU: el dock no se vuelve a dibujar mientras cambia.
+    // añadido en la 0.2.4
+    dock_a_barra: bookos_shell::tema::Muelle,
+    dock_fondo: Surface,
+    dock_fondo_color: Option<bookos_shell::Color>,
     /// La superficie emergente abierta (menú, calendario, launchpad). Se crea
     /// al abrirla y se destruye al cerrarla: a diferencia del panel y del dock,
     /// su tamaño lo decide su contenido y cambia de una a otra.
@@ -391,15 +397,13 @@ pub struct ShellHost {
     /// escritorio aparecía de golpe en el mismo fotograma en que PAM decía que
     /// sí: se entraba sin transición.
     desbloqueo: Option<(
-        Vec<(bookos_shell::bloqueo::Capa, Surface, f32)>,
+        Vec<(
+            bookos_shell::bloqueo::Capa,
+            Surface,
+            bookos_shell::bloqueo::Trazo,
+        )>,
         std::time::Instant,
     )>,
-    /// El contenido termina con un pintado asentado; la entrada de las capas
-    /// se resuelve en la GPU y no necesita ese pintado final.
-    bloqueo_acceso_animaba: bool,
-    bloqueo_energia_animaba: bool,
-    // added 0.2.3
-    bloqueo_barra_animaba: bool,
     /// Un pintado más al pararse el recuadro de Alt+Tab: el último fotograma
     /// de la curva salía con la celda al 80-90 % y se quedaba así, «medio
     /// marcada», hasta el siguiente cambio.
@@ -525,6 +529,21 @@ pub(crate) struct CristalDeTextura {
 pub(crate) struct TexturaShell {
     pub textura: MemoryRenderBufferRenderElement<GlesRenderer>,
     pub cristal: [Option<CristalDeTextura>; 2],
+    /// Solo el bloqueo: ver [`ShellHost::textura_bloqueo`].
+    // añadido en la 0.2.4
+    pub recorte: Option<RecorteShell>,
+}
+
+/// Dónde estirar una textura y a qué rectángulo redondeado recortarla, todo en
+/// físicos. Los tamaños de `from_buffer` son lógicos enteros, y a escala 1,75
+/// una superficie que crece iría a saltos de casi dos píxeles.
+// añadido en la 0.2.4
+#[derive(Clone, Copy)]
+pub(crate) struct RecorteShell {
+    pub destino: Rectangle<i32, Physical>,
+    pub rect: Rectangle<i32, Physical>,
+    pub radio: f32,
+    pub escala: f64,
 }
 
 /// Un aviso cogido con el puntero. Pulsar el cuerpo ya no lo despide al
@@ -634,7 +653,11 @@ impl Surface {
                 });
             }
         }
-        TexturaShell { textura, cristal }
+        TexturaShell {
+            textura,
+            cristal,
+            recorte: None,
+        }
     }
 
     fn cristal_con_margen(&mut self, margen: f32, radio: f32) {
@@ -710,6 +733,9 @@ impl ShellHost {
             dock_iconos: Vec::new(),
             dock_realce: None,
             dock_revision: u64::MAX,
+            dock_a_barra: bookos_shell::tema::Muelle::nuevo(0.0, bookos_shell::tema::M_SUAVE),
+            dock_fondo: Surface::new((1, 1), (1, 1)),
+            dock_fondo_color: None,
             shell,
             emergente: None,
             emergente_mostrada: None,
@@ -746,9 +772,6 @@ impl ShellHost {
             dock_barra: EstadoBarra::new(modo_dock),
             bloqueo: None,
             desbloqueo: None,
-            bloqueo_acceso_animaba: false,
-            bloqueo_energia_animaba: false,
-            bloqueo_barra_animaba: false,
             conmutador_animaba: false,
             captura: None,
             captura_pastilla: None,
@@ -773,6 +796,11 @@ impl ShellHost {
             repintar_tras_foto: false,
             foto_sin_emergente: false,
         };
+        // Antes de las capas de los iconos: pintar el dock las invalida, y
+        // dejarlo para el primer hover las rasterizaba dos veces.
+        host.guard("pintar dock", |host| {
+            paint(&mut host.dock.buffer, |buf| host.shell.draw_dock(buf));
+        });
         host.place_dock();
         host.escritorio_recolocar();
         host
@@ -785,23 +813,80 @@ impl ShellHost {
     /// ventana, y reservarle sitio dejaría un hueco que nadie puede ocupar y
     /// nada que esquivar.
     ///
-    /// El dock **flota**: no llega al borde de la pantalla, así que lo que se
-    /// reserva es desde donde empieza el dock hasta abajo —su alto más el aire
-    /// que deja—, no solo su alto. Con el alto pelado, una ventana maximizada
-    /// se metía en ese hueco y el dock le quedaba encima.
+    /// Del dock se reserva su alto, sin el aire de debajo: con una ventana que
+    /// llega hasta él deja de flotar y se apoya en el borde (ver
+    /// [`Self::dock_barra_completa`]). El valor no depende de cómo esté en ese
+    /// momento; si dependiera, la ventana cambiaría de tamaño con el dock y el
+    /// dock con la ventana.
     // 0.1.0
+    // modificado en la 0.2.4 -- sin los 12 px de aire
     pub fn reserva(&self, cual: Barra) -> f64 {
         if self.visibilidad(cual) != Visibilidad::Siempre {
             return 0.0;
         }
         match cual {
             Barra::Panel => self.shell.panel_height() as f64,
-            Barra::Dock => {
-                let (_, y, _, _) = self.dock_rect();
-                let alto = self.screen.1 as f64 / self.shell.scale() as f64;
-                (alto - y).max(0.0)
-            }
+            Barra::Dock => f64::from(self.shell.dock_logical_size().1),
         }
+    }
+
+    /// Le dice al dock si hay una ventana apoyada en él. `true` si cambia lo que
+    /// se ve. Escondido no hay barra: al asomar sobre una ventana es una cápsula
+    /// pasajera, no parte del marco.
+    // añadido en la 0.2.4
+    pub fn dock_barra_completa(&mut self, apoyada: bool) -> bool {
+        let destino = if apoyada && self.dock_barra.modo == Visibilidad::Siempre {
+            1.0
+        } else {
+            0.0
+        };
+        if self.dead || self.dock_a_barra.destino() == destino {
+            return false;
+        }
+        self.dock_a_barra.ir_a(destino);
+        true
+    }
+
+    /// Lo que lleva recorrido de cápsula a barra. Con el Launchpad abierto se
+    /// queda en cápsula, que es como flota sobre la rejilla.
+    // añadido en la 0.2.4
+    fn dock_extendido(&self) -> f64 {
+        if self.shell.emergente_tapa_la_pantalla() {
+            0.0
+        } else {
+            f64::from(self.dock_a_barra.valor().clamp(0.0, 1.0))
+        }
+    }
+
+    /// El fondo del dock en físicos y su radio, entre la cápsula y la barra.
+    // añadido en la 0.2.4
+    fn dock_fondo_rect(&self) -> (Rectangle<i32, Physical>, f32) {
+        let t = self.dock_extendido();
+        let (dw, dh) = self.shell.dock_buffer_size();
+        let x0 = (self.dock.location.x * (1.0 - t)).round() as i32;
+        let x1 = self.dock.location.x + f64::from(dw);
+        let x1 = (x1 + (f64::from(self.screen.0) - x1) * t).round() as i32;
+        let y = (self.dock.location.y + self.desplazamiento(Barra::Dock)).round() as i32;
+        (
+            Rectangle::new((x0, y).into(), (x1 - x0, dh as i32).into()),
+            bookos_shell::tema::R_TARJETA * self.shell.scale() * (1.0 - t) as f32,
+        )
+    }
+
+    /// Avanza el paso de cápsula a barra. Solo repinta el dock al salir de un
+    /// extremo o llegar a él, que es cuando su propio fondo entra o sale.
+    // añadido en la 0.2.4
+    fn avanzar_dock_a_barra(&mut self) {
+        let ahora = std::time::Instant::now();
+        if !self.dock_a_barra.quieto() {
+            self.dock_a_barra.avanzar(ahora);
+        }
+        let color = bookos_shell::dock_fondo();
+        if self.dock_fondo_color != Some(color) {
+            pintar_color(&mut self.dock_fondo.buffer, color);
+            self.dock_fondo_color = Some(color);
+        }
+        self.place_dock();
     }
 
     /// Pone el modo de una barra y devuelve el que queda.
@@ -1286,10 +1371,10 @@ impl ShellHost {
 
     // 0.1.0
     fn place_dock(&mut self) {
-        // Siempre flotante. Antes el modo fijo lo pegaba al canto inferior,
-        // eliminaba sus esquinas de abajo y parecía una barra del sistema en
-        // vez de un dock. La visibilidad solo decide si puede apartarse.
-        if self.guard("dock flotante", |host| host.shell.dock_pegado(false)) == Some(true) {
+        // Cápsula sobre el escritorio y barra cuando una ventana se apoya en él.
+        // modificado en la 0.2.4 -- antes flotaba siempre
+        let t = self.dock_extendido();
+        if self.guard("fondo del dock", |host| host.shell.dock_pegado(t > 0.0)) == Some(true) {
             self.guard("pintar dock", |host| {
                 let buffer = &mut host.dock.buffer;
                 paint(buffer, |buf| host.shell.draw_dock(buf));
@@ -1298,7 +1383,7 @@ impl ShellHost {
         let (dw, dh) = self.shell.dock_buffer_size();
         let margin = bookos_shell::DOCK_MARGIN as f64 * self.shell.scale() as f64;
         let x = ((self.screen.0 - dw as i32) as f64 / 2.0).max(0.0);
-        let y = (self.screen.1 - dh as i32) as f64 - margin;
+        let y = (self.screen.1 - dh as i32) as f64 - margin * (1.0 - t);
         self.dock.location = (x, y.max(0.0)).into();
     }
 
@@ -2037,20 +2122,16 @@ impl ShellHost {
         // El cristal se mueve con su barra. Sin esto, al apartarse el dock se
         // iba el buffer con los iconos y quedaba flotando el rectángulo
         // esmerilado en su sitio — se veía en pantalla.
-        let (dw, dh) = self.shell.dock_buffer_size();
-        let dock_y = (self.dock.location.y + self.desplazamiento(Barra::Dock)).round() as i32;
+        let (dock_rect, dock_radio) = self.dock_fondo_rect();
         if cristal
             && self.captura.is_none()
             && (!completa || self.dibujar_dock_en_completa())
-            && dock_y < self.screen.1
+            && dock_rect.loc.y < self.screen.1
         {
             zonas.push(ZonaCristal {
                 canal: CanalCristal::Dock,
-                rect: Rectangle::new(
-                    (self.dock.location.x.round() as i32, dock_y).into(),
-                    (dw as i32, dh as i32).into(),
-                ),
-                radio: bookos_shell::tema::R_TARJETA * escala,
+                rect: dock_rect,
+                radio: dock_radio,
                 fuerza: crate::desenfoque::FUERZA_CRISTAL,
                 alfa: 1.0,
             });
@@ -2160,7 +2241,8 @@ impl ShellHost {
             return false;
         }
         let (dx, dy, dw, dh) = self.dock_rect();
-        x >= dx && x < dx + dw && y >= dy && y < dy + dh
+        // De barra, los lados también son del dock: ahí no hay ventana.
+        (self.dock_extendido() > 0.5 || (x >= dx && x < dx + dw)) && y >= dy && y < dy + dh
     }
 
     // 0.1.0
@@ -3454,7 +3536,12 @@ impl ShellHost {
             && self.dock_barra.escondida
             && !self.dock_barra.pedida;
         if self.shell.dock_en_launchpad() && !dock_escondido {
-            self.dock_rect().1 - SEPARACION
+            // Con el Launchpad delante el dock es cápsula, aunque al abrirlo
+            // todavía esté de barra.
+            self.screen.1 as f64 / self.shell.scale() as f64
+                - f64::from(self.shell.dock_logical_size().1)
+                - f64::from(bookos_shell::DOCK_MARGIN)
+                - SEPARACION
         } else {
             self.screen.1 as f64 / self.shell.scale() as f64
         }
@@ -4342,6 +4429,48 @@ impl ShellHost {
         self.pintar_actividad();
     }
 
+    // añadido en la 0.2.4
+    pub fn dock_companera(&mut self, app_id: Option<&str>) {
+        if self.dead || !self.shell.dock_companera(app_id) {
+            return;
+        }
+        self.guard("pintar dock", |host| {
+            paint(&mut host.dock.buffer, |buf| host.shell.draw_dock(buf));
+        });
+    }
+
+    /// La mitad en la que caería el icono del dock que se está arrastrando.
+    ///
+    /// La franja lateral es la misma que usan las tarjetas de recientes. Abajo
+    /// no hay sitio que ofrecer: ahí está el propio dock.
+    // añadido en la 0.2.4
+    pub fn dock_sitio(&self) -> Option<bookos_shell::SitioVentana> {
+        use bookos_shell::SitioVentana;
+        let arrastre = self.arrastre_dock.as_ref()?;
+        if arrastre.estado != EstadoArrastreDock::Arrastrando
+            || matches!(arrastre.clic, Accion::Launchpad)
+        {
+            return None;
+        }
+        let (x, y) = self.puntero_en;
+        let escala = f64::from(self.shell.scale());
+        let ancho = f64::from(self.screen.0) / escala;
+        let alto = f64::from(self.screen.1) / escala;
+        if y >= self.dock_rect().1 {
+            return None;
+        }
+        let franja = (ancho * 0.16).clamp(44.0, 120.0);
+        if x < franja {
+            Some(SitioVentana::Izquierda)
+        } else if x > ancho - franja {
+            Some(SitioVentana::Derecha)
+        } else if y < f64::from(self.shell.panel_height()) + (alto * 0.10).clamp(44.0, 96.0) {
+            Some(SitioVentana::Arriba)
+        } else {
+            None
+        }
+    }
+
     /// La aplicación con el foco cambió: su actividad sale de la isla o vuelve.
     // 0.1.0
     pub fn poner_app_enfocada(&mut self, app_id: Option<String>) {
@@ -5162,7 +5291,7 @@ impl ShellHost {
         }
         // añadido en la 0.2.4 -- los avisos del bloqueo viven en sus propias capas GPU.
         if self.bloqueo.is_some() {
-            self.repintar_bloqueo(&bookos_shell::bloqueo::Capa::AVISOS);
+            self.repintar_bloqueo(&[]);
         }
         true
     }
@@ -5195,6 +5324,9 @@ impl ShellHost {
 
     // 0.1.0
     pub fn animar_dock(&mut self) {
+        if !self.dead {
+            self.avanzar_dock_a_barra();
+        }
         if self.dead
             || self.tema_anterior.is_some()
             || self.dock_revision == self.shell.dock_revision()
@@ -5935,42 +6067,92 @@ impl ShellHost {
         self.repintar_bloqueo(&bookos_shell::bloqueo::Capa::TODAS);
     }
 
+    /// Rasteriza lo que el bloqueo da por cambiado y, además, `forzadas`.
     // añadido en la 0.2.0 -- una tecla invalida acceso; la música y el reloj conservan sus buffers.
-    fn repintar_bloqueo(&mut self, pedidas: &[bookos_shell::bloqueo::Capa]) {
+    // modificado en la 0.2.4 -- el bloqueo lleva la cuenta de lo sucio, y aquí ya no se coloca nada
+    fn repintar_bloqueo(&mut self, forzadas: &[bookos_shell::bloqueo::Capa]) {
         self.guard("pintar capas del bloqueo", |host| {
-            let geometria = host.shell.bloqueo_capas();
+            let sucias = host
+                .shell
+                .bloqueo_mut()
+                .map(|b| b.tomar_sucias())
+                .unwrap_or_default();
+            // Se llama en cada fotograma del bloqueo, y casi siempre solo se
+            // mueven o se funden texturas ya hechas.
+            if sucias.is_empty() && forzadas.is_empty() {
+                return;
+            }
             let Some(capas) = host.bloqueo.as_mut() else {
                 return;
             };
-            // Conserva siempre el orden Z de `Capa::TODAS` (`geometria`), incluso
-            // cuando una capa nueva (avisos o música) llega después de `bloquear()`.
             let mut anteriores = std::mem::take(capas);
-            let mut ordenadas = Vec::with_capacity(geometria.len());
             let escala = host.shell.scale();
-            for (capa, (x, y, w, h)) in geometria {
-                let w = bookos_shell::a_pixel_entero(w, escala);
-                let h = bookos_shell::a_pixel_entero(h, escala);
-                let logico = (w as i32, h as i32);
-                let fisico = ((w * escala).round() as u32, (h * escala).round() as u32);
-                let (mut surface, nueva) =
-                    match anteriores.iter().position(|(c, _)| *c == capa) {
-                        Some(i) => (anteriores.swap_remove(i).1, false),
-                        None => (Surface::new(fisico, logico), true),
-                    };
-                let rehacer = surface.logical != logico.into();
-                if rehacer {
-                    surface = Surface::new(fisico, logico);
+            // Siempre en el orden de `Capa::TODAS`, también cuando una capa
+            // nueva (avisos o música) llega después de `bloquear()`.
+            for capa in bookos_shell::bloqueo::Capa::TODAS {
+                let color = host.shell.bloqueo_color_fondo(capa);
+                let (logico, fisico) = if color.is_some() {
+                    // Un color plano cabe en un píxel: la GPU lo estira.
+                    ((1, 1), (1, 1))
+                } else if let Some((w, h)) = host.shell.bloqueo_tamano_capa(capa) {
+                    let w = bookos_shell::a_pixel_entero(w, escala);
+                    let h = bookos_shell::a_pixel_entero(h, escala);
+                    (
+                        (w as i32, h as i32),
+                        ((w * escala).round() as u32, (h * escala).round() as u32),
+                    )
+                } else {
+                    continue;
+                };
+                let previa = anteriores
+                    .iter()
+                    .position(|(c, _)| *c == capa)
+                    .map(|i| anteriores.swap_remove(i).1)
+                    .filter(|s| s.logical == logico.into());
+                let nueva = previa.is_none();
+                let mut surface = previa.unwrap_or_else(|| Surface::new(fisico, logico));
+                if nueva || sucias.contains(&capa) || forzadas.contains(&capa) {
+                    match color {
+                        Some(color) => pintar_color(&mut surface.buffer, color),
+                        None => paint(&mut surface.buffer, |buf| {
+                            host.shell.draw_bloqueo_capa(capa, buf)
+                        }),
+                    }
                 }
-                surface.location = ((x * escala) as f64, (y * escala) as f64).into();
-                if nueva || rehacer || pedidas.contains(&capa) {
-                    paint(&mut surface.buffer, |buf| {
-                        host.shell.draw_bloqueo_capa(capa, buf)
-                    });
-                }
-                ordenadas.push((capa, surface));
+                capas.push((capa, surface));
             }
-            *capas = ordenadas;
         });
+    }
+
+    /// Mide lo clara que es la foto detrás del reloj y de la fila de estado y
+    /// elige con qué tinta van. `true` si cambia alguna.
+    // añadido en la 0.2.4
+    pub fn bloqueo_tintar(&mut self, fondo: &crate::fondo::Fondo) -> bool {
+        if self.dead {
+            return false;
+        }
+        let pantalla = self.screen;
+        let escala = f64::from(self.shell.scale());
+        let Some(b) = self.shell.bloqueo_mut() else {
+            return false;
+        };
+        let [reloj, fila] = b.zonas_tinta().map(|(x, y, w, h)| {
+            let (pw, ph) = (f64::from(pantalla.0.max(1)), f64::from(pantalla.1.max(1)));
+            fondo.pide_tinta_oscura(
+                crate::fondo::Trozo {
+                    x: f64::from(x) * escala / pw,
+                    y: f64::from(y) * escala / ph,
+                    w: f64::from(w) * escala / pw,
+                    h: f64::from(h) * escala / ph,
+                },
+                pantalla,
+            )
+        });
+        let cambio = b.poner_tinta(bookos_shell::bloqueo::Tinta { reloj, fila });
+        if cambio {
+            self.repintar_bloqueo(&[]);
+        }
+        cambio
     }
 
     /// Abre la capa de captura de pantalla y la deja pintada.
@@ -6243,31 +6425,9 @@ impl ShellHost {
         if self.dead || self.bloqueo.is_none() {
             return false;
         }
-        let mut cambio = self.shell.bloqueo_avanzar_entrada(ahora);
-        let acceso = self.shell.bloqueo_acceso_animando();
-        if acceso || self.bloqueo_acceso_animaba {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
-            cambio = true;
-        }
-        self.bloqueo_acceso_animaba = acceso;
-        let energia = self.shell.bloqueo_energia_animando();
-        if energia || self.bloqueo_energia_animaba {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Energia]);
-            cambio = true;
-        }
-        self.bloqueo_energia_animaba = energia;
-        // La tarjeta de la música va en su propia capa (la barra engorda, los
-        // mandos se hunden). Un pintado más al pararse, como arriba: el
-        // último valor del muelle es el destino.
-        let barra = self.shell.bloqueo_tarjeta_animando();
-        if barra || self.bloqueo_barra_animaba {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
-            cambio = true;
-        }
-        self.bloqueo_barra_animaba = barra;
+        let cambio = self.shell.bloqueo_avanzar_entrada(ahora);
+        self.repintar_bloqueo(&[]);
         cambio
-            || self.shell.bloqueo_medios_avance() < 1.0
-            || self.shell.bloqueo_avisos_animando()
     }
 
     pub fn bloqueo_en_boton_enviar(&self, x: f64, y: f64) -> bool {
@@ -6277,52 +6437,56 @@ impl ShellHost {
     /// Un clic sobre el bloqueo, en coordenadas lógicas de la pantalla.
     // 0.1.0
     pub fn bloqueo_pulsado(&mut self, x: f64, y: f64) -> Option<bookos_shell::bloqueo::Peticion> {
-        let (peticion, repintar, capas) = self
+        let (peticion, _) = self
             .guard("clic en el bloqueo", |host| {
-                host.shell.bloqueo_pulsado_capas(x as f32, y as f32)
+                host.shell.bloqueo_pulsado(x as f32, y as f32)
             })
-            .unwrap_or((None, false, Vec::new()));
-        if repintar && !capas.is_empty() {
-            self.repintar_bloqueo(&capas);
-        }
+            .unwrap_or((None, false));
+        self.repintar_bloqueo(&[]);
         peticion
     }
 
     /// Arrastre de la barra de la música con el botón pulsado.
     // añadido en la 0.2.3
     pub fn bloqueo_mover(&mut self, x: f64, y: f64) -> bool {
-        if self
+        let cambio = self
             .guard("arrastrar en el bloqueo", |host| {
                 host.shell.bloqueo_mover(x as f32, y as f32)
             })
-            .unwrap_or(false)
-        {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
-            return true;
+            .unwrap_or(false);
+        if cambio {
+            self.repintar_bloqueo(&[]);
         }
-        false
+        cambio
+    }
+
+    /// Rueda o touchpad sobre la lista de redes del bloqueo.
+    // añadido en la 0.2.4
+    pub fn bloqueo_desplazar(&mut self, x: f64, y: f64, dy: f64) -> bool {
+        let cambio = self
+            .guard("desplazar en el bloqueo", |host| {
+                host.shell
+                    .bloqueo_desplazar(x as f32, y as f32, dy as f32)
+            })
+            .unwrap_or(false);
+        if cambio {
+            self.repintar_bloqueo(&[]);
+        }
+        cambio
     }
 
     // añadido en la 0.2.3
     pub fn bloqueo_soltar(&mut self) {
-        if self
-            .guard("soltar en el bloqueo", |host| host.shell.bloqueo_soltar())
-            .unwrap_or(false)
-        {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
-        }
+        self.guard("soltar en el bloqueo", |host| host.shell.bloqueo_soltar());
+        self.repintar_bloqueo(&[]);
     }
 
     /// Cancela la interacción táctil en el bloqueo sin disparar mandos ni seek.
     pub fn bloqueo_cancelar(&mut self) {
-        if self
-            .guard("cancelar interacción en el bloqueo", |host| {
-                host.shell.bloqueo_cancelar()
-            })
-            .unwrap_or(false)
-        {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
-        }
+        self.guard("cancelar interacción en el bloqueo", |host| {
+            host.shell.bloqueo_cancelar()
+        });
+        self.repintar_bloqueo(&[]);
     }
 
     /// Actualiza los puntos y el estado del bloqueo, y lo repinta.
@@ -6331,15 +6495,10 @@ impl ShellHost {
         if self.dead {
             return;
         }
-        let cambio = self
-            .guard("estado del bloqueo", |host| {
-                host.shell.bloqueo_estado(escritos, estado)
-            })
-            .unwrap_or(false);
-        if !cambio {
-            return;
-        }
-        self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
+        self.guard("estado del bloqueo", |host| {
+            host.shell.bloqueo_estado(escritos, estado)
+        });
+        self.repintar_bloqueo(&[]);
     }
 
     // 0.1.0
@@ -6347,22 +6506,23 @@ impl ShellHost {
         &mut self,
         tecla: bookos_shell::TeclaPulsada,
     ) -> (bool, Option<bookos_shell::bloqueo::Peticion>) {
-        self.guard("confirmar en bloqueo", |host| {
-            let resultado = host.shell.bloqueo_confirmar_tecla(tecla);
-            if resultado.0 {
-                host.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Energia]);
-            }
-            resultado
-        })
-        .unwrap_or((true, None))
+        let resultado = self
+            .guard("confirmar en bloqueo", |host| {
+                host.shell.bloqueo_confirmar_tecla(tecla)
+            })
+            .unwrap_or((true, None));
+        if resultado.0 {
+            self.repintar_bloqueo(&[]);
+        }
+        resultado
     }
 
     // 0.1.0
     pub fn bloqueo_huella(&mut self, huella: bookos_shell::bloqueo::Huella) {
         self.guard("estado de la huella", |host| {
-            host.shell.bloqueo_huella(huella);
-            host.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
+            host.shell.bloqueo_huella(huella)
         });
+        self.repintar_bloqueo(&[]);
     }
 
     // 0.1.0
@@ -6376,7 +6536,7 @@ impl ShellHost {
             })
             .unwrap_or(false);
         if cambio {
-            self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Acceso]);
+            self.repintar_bloqueo(&[]);
         }
         cambio
     }
@@ -6398,16 +6558,14 @@ impl ShellHost {
                 host.shell.bloqueo_medio(sonando, modos)
             })
             .unwrap_or(false);
-        if !cambio {
-            return false;
+        if cambio {
+            self.repintar_bloqueo(&[]);
         }
-        self.repintar_bloqueo(&[bookos_shell::bloqueo::Capa::Medios]);
-        true
+        cambio
     }
 
     // 0.1.0
     pub fn desbloquear(&mut self) {
-        let escala = f64::from(self.shell.scale());
         let salientes = self
             .bloqueo
             .take()
@@ -6415,16 +6573,9 @@ impl ShellHost {
             .map(|capas| {
                 let visibles: Vec<_> = capas
                     .into_iter()
-                    .filter_map(|(capa, mut surface)| {
-                        let (alfa, _, dx, dy) = self.shell.bloqueo_transformacion_capa(capa);
-                        if alfa <= 0.005 {
-                            return None;
-                        }
-                        surface.location = Point::from((
-                            surface.location.x + f64::from(dx) * escala,
-                            surface.location.y + f64::from(dy) * escala,
-                        ));
-                        Some((capa, surface, alfa))
+                    .filter_map(|(capa, surface)| {
+                        let trazo = self.shell.bloqueo_trazo(capa)?;
+                        Some((capa, surface, trazo))
                     })
                     .collect();
                 (visibles, std::time::Instant::now())
@@ -6458,7 +6609,7 @@ impl ShellHost {
     }
 
     /// Avance de entrada de las capas del bloqueo (`Reloj` en índice 0).
-    pub fn bloqueo_entradas(&self) -> [f32; 4] {
+    pub fn bloqueo_entradas(&self) -> [f32; 5] {
         self.shell.bloqueo_entradas()
     }
 
@@ -6749,6 +6900,8 @@ impl ShellHost {
         if let Some(arrastre) = self.arrastre_burbuja.take() {
             return self.soltar_burbuja(arrastre);
         }
+        // Antes de soltarlo: después ya no hay arrastre al que preguntar.
+        let sitio = self.dock_sitio();
         if let Some(agarrado) = self.arrastre_dock.take() {
             let (x, y) = self.puntero_en;
             let fuera = Self::dentro(Some(self.dock_rect()), x, y).is_none();
@@ -6770,7 +6923,13 @@ impl ShellHost {
                         host.shell.dock_arrastrar(None);
                         paint(&mut host.dock.buffer, |buf| host.shell.draw_dock(buf));
                     });
-                    return Some(if fuera {
+                    return Some(if let Some(sitio) = sitio {
+                        Accion::DividirApp {
+                            app_id: agarrado.app_id,
+                            exec: agarrado.exec,
+                            sitio,
+                        }
+                    } else if fuera {
                         Accion::Anclar {
                             app_id: agarrado.app_id,
                             exec: agarrado.exec,
@@ -6805,6 +6964,9 @@ impl ShellHost {
             let dock_antes = host.shell.dock_buffer_size();
             host.shell.resize(logical_width, scale);
             host.shell.panel_pantalla(height as f32 / scale);
+            if let Some(b) = host.shell.bloqueo_mut() {
+                b.poner_pantalla((width as f32 / scale, height as f32 / scale));
+            }
             host.panel = Surface::new(
                 host.shell.panel_buffer_size(),
                 host.shell.panel_logical_size(),
@@ -6958,15 +7120,11 @@ impl ShellHost {
         let bloqueo = self
             .shell
             .bloqueo_mut()
-            .is_some_and(|b| b.refrescar(Shell::hora_bloqueo(), Shell::fecha_bloqueo()));
+            .is_some_and(|b| {
+                b.refrescar(Shell::hora_bloqueo(), Shell::fecha_bloqueo()) | b.refrescar_menu()
+            });
         if bloqueo {
-            self.repintar_bloqueo(&[
-                bookos_shell::bloqueo::Capa::Reloj,
-                bookos_shell::bloqueo::Capa::Energia,
-                bookos_shell::bloqueo::Capa::Aviso0,
-                bookos_shell::bloqueo::Capa::Aviso1,
-                bookos_shell::bloqueo::Capa::Aviso2,
-            ]);
+            self.repintar_bloqueo(&[]);
         }
         dirty || cambio || bloqueo
     }
@@ -6979,7 +7137,16 @@ impl ShellHost {
         if cambio {
             self.sincronizar_emergente();
         }
-        cambio
+        // Los menús del bloqueo enseñan los mismos datos que esas tarjetas.
+        let menu = self
+            .guard("refrescar menú del bloqueo", |host| {
+                host.shell.bloqueo_refrescar_menu()
+            })
+            .unwrap_or(false);
+        if menu {
+            self.repintar_bloqueo(&[]);
+        }
+        cambio || menu
     }
 
     /// Cuánto ha avanzado la animación de entrada, de 0 a 1.
@@ -7058,6 +7225,7 @@ impl ShellHost {
             || (!self.dead && self.shell.emergente_needs_paint())
             || self.shell.panel_animando()
             || self.shell.dock_animando()
+            || !self.dock_a_barra.quieto()
             || self.shell.conmutador_animando()
             || self.shell.osd_animando()
             || self.shell.teclado_animando()
@@ -7327,11 +7495,9 @@ impl ShellHost {
             // añadido en la 0.2.0 -- cada textura comparte la ocultación de la barra y añade su desplazamiento propio.
             IconoDock(usize, f32),
             RealceDock(usize, f32),
-            /// El bloqueo que se va: cada capa se abre desde el centro (el reloj
-            /// sube, el acceso/medios bajan) mientras se desvanecen como en macOS.
-            Desbloqueo(bookos_shell::bloqueo::Capa, f32, f32),
-            // añadido en la 0.2.0 -- la GPU compone el contenido ya rasterizado.
-            Bloqueo(f32, f32, f32, f32),
+            /// El color de detrás del dock mientras es barra.
+            // añadido en la 0.2.4
+            FondoDock,
             /// Quieto donde está, opaco: el panel de diagnóstico. No se anima a
             /// propósito — una herramienta de medida que entra con un muelle
             /// falsearía los primeros fotogramas de lo que se está midiendo.
@@ -7372,26 +7538,18 @@ impl ShellHost {
         let desplazamientos_toast = self.toasts_desplazamientos();
         let desbloqueo = self.progreso_desbloqueo();
         let iconos_dock = self.shell.dock_capas();
+        // El bloqueo va por delante de todo lo demás.
+        let mut texturas = match capa {
+            CapaShell::Todo | CapaShell::SinIsla => self.texturas_bloqueo(renderer, escala_salida),
+            CapaShell::SoloIsla | CapaShell::SoloEmergente => Vec::new(),
+        };
+        // La capa de captura no va en esta lista: su velo es de color sólido y
+        // tiene que quedar entre ella y todo lo de aquí, así que la pone la
+        // escena con `captura_elements` y `velo_captura`.
         let superficies = self
-            .desbloqueo
+            .osd
             .iter()
-            .flat_map(|(capas, t0)| {
-                capas.iter().rev().map(move |(capa, s, alfa0)| {
-                    let f = bookos_shell::tema::fraccion(t0.elapsed(), Self::dura_desbloqueo());
-                    let t = bookos_shell::tema::C_ENTRADA.eval((f / 0.55).min(1.0));
-                    (s, Papel::Desbloqueo(*capa, *alfa0, t))
-                })
-            })
-            .chain(self.bloqueo.iter().flat_map(|capas| {
-                capas.iter().rev().filter_map(|(capa, s)| {
-                    let (alfa, zoom, dx, dy) = self.shell.bloqueo_transformacion_capa(*capa);
-                    (alfa > 0.001).then_some((s, Papel::Bloqueo(alfa, zoom, dx, dy)))
-                })
-            }))
-            // La capa de captura no va en esta lista: su velo es de color
-            // sólido y tiene que quedar entre ella y todo lo de aquí, así que
-            // la pone la escena con `captura_elements` y `velo_captura`.
-            .chain(self.osd.iter().map(|s| (s, Papel::Aviso)))
+            .map(|s| (s, Papel::Aviso))
             // Por delante de las ventanas, el dock y las emergentes: mientras
             // está, es lo que se está usando. Con el bloqueo, también: el
             // campo de la contraseña es un campo.
@@ -7529,6 +7687,10 @@ impl ShellHost {
                             }),
                     )
                     .chain(std::iter::once((&self.dock, Papel::Barra(Barra::Dock))))
+                    .chain(
+                        (self.dock_extendido() > 0.0)
+                            .then_some((&self.dock_fondo, Papel::FondoDock)),
+                    )
                     .filter(|_| {
                         !bloqueado
                             && (!completa || self.dibujar_dock_en_completa())
@@ -7537,7 +7699,7 @@ impl ShellHost {
                     }),
             );
 
-        superficies
+        let capas = superficies
             .filter(|(_, papel)| match capa {
                 CapaShell::Todo => true,
                 CapaShell::SinIsla => !matches!(papel, Papel::Actividad),
@@ -7545,6 +7707,13 @@ impl ShellHost {
                 CapaShell::SoloEmergente => matches!(papel, Papel::Emergente | Papel::Realce),
             })
             .filter_map(|(surface, papel)| {
+                if matches!(papel, Papel::FondoDock) {
+                    return self.textura_fondo_dock(
+                        renderer,
+                        escala_salida,
+                        desbloqueo.unwrap_or(1.0),
+                    );
+                }
                 let (alfa, zoom, desplazamiento_x, desplazamiento_y) = match papel {
                     Papel::Aviso => (alfa_osd, escala_osd, 0.0, 0.0),
                     Papel::Teclado => (
@@ -7635,21 +7804,6 @@ impl ShellHost {
                         let alfa = a * visible * self.isla_bajo_la_vista();
                         (alfa, z, x, y - fuera as f32)
                     }
-                    // El bloqueo se va en el primer 55 % y las ventanas
-                    // entran a partir del 12 % (ver `progreso_desbloqueo`).
-                    // A la vez, a mitad de camino se veían las dos capas de
-                    // texto al 50 % una encima de otra (capturado con
-                    // BOOKOS_ANIM=8): ilegible.
-                    Papel::Bloqueo(alfa, zoom, dx, dy) => (alfa, zoom, dx, dy),
-                    Papel::Desbloqueo(capa, alfa0, t) => match capa {
-                        bookos_shell::bloqueo::Capa::Reloj => {
-                            ((1.0 - t) * alfa0, 1.0 + 0.04 * t, 0.0, -26.0 * t)
-                        }
-                        bookos_shell::bloqueo::Capa::Energia => {
-                            ((1.0 - t) * alfa0, 1.0 - 0.02 * t, 0.0, -10.0 * t)
-                        }
-                        _ => ((1.0 - t) * alfa0, 1.0 - 0.04 * t, 0.0, 18.0 * t),
-                    },
                     // Al desbloquear, panel y dock llegan con el escritorio,
                     // como la barra de menús y el Dock de macOS: antes salían
                     // enteros en el primer fotograma, antes que las ventanas.
@@ -7657,7 +7811,7 @@ impl ShellHost {
                         (desbloqueo.unwrap_or(1.0), 1.0, 0.0, 0.0)
                     }
                     Papel::RealceDock(_, alfa) => (alfa * desbloqueo.unwrap_or(1.0), 1.0, 0.0, 0.0),
-                    Papel::Fijo | Papel::Agarrado => (1.0, 1.0, 0.0, 0.0),
+                    Papel::Fijo | Papel::Agarrado | Papel::FondoDock => (1.0, 1.0, 0.0, 0.0),
                 };
                 // El zoom crece desde el centro, así que hay que compensar la
                 // posición: si no, la superficie se agranda hacia la derecha y
@@ -7742,8 +7896,179 @@ impl ShellHost {
                 .inspect_err(|_| tracing::warn!("no se pudo subir una textura del shell"))
                 .ok()
                 .map(|textura| surface.con_cristal(textura, escala_salida))
-            })
-            .collect()
+            });
+        texturas.extend(capas);
+        texturas
+    }
+
+    // añadido en la 0.2.4
+    fn textura_fondo_dock(
+        &self,
+        renderer: &mut GlesRenderer,
+        escala_salida: f64,
+        llegada: f32,
+    ) -> Option<TexturaShell> {
+        let (mut rect, radio) = self.dock_fondo_rect();
+        // Llega desde abajo con los iconos tras el desbloqueo.
+        rect.loc.y +=
+            ((1.0 - f64::from(llegada)) * 24.0 * f64::from(self.shell.scale())).round() as i32;
+        let logico = Size::<i32, Logical>::from((
+            (f64::from(rect.size.w) / escala_salida).round().max(1.0) as i32,
+            (f64::from(rect.size.h) / escala_salida).round().max(1.0) as i32,
+        ));
+        let textura = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            rect.loc.to_f64(),
+            &self.dock_fondo.buffer,
+            Some(llegada),
+            Some(self.dock_fondo.src),
+            Some(logico),
+            Kind::Unspecified,
+        )
+        .inspect_err(|_| tracing::warn!("no se pudo subir el fondo del dock"))
+        .ok()?;
+        Some(TexturaShell {
+            textura,
+            cristal: [None, None],
+            recorte: Some(RecorteShell {
+                destino: rect,
+                rect,
+                radio,
+                escala: escala_salida,
+            }),
+        })
+    }
+
+    /// Las capas del bloqueo, de delante atrás, como las pide la escena. Mover,
+    /// crecer y fundir se resuelve aquí, con texturas ya pintadas.
+    // añadido en la 0.2.4
+    fn texturas_bloqueo(
+        &self,
+        renderer: &mut GlesRenderer,
+        escala_salida: f64,
+    ) -> Vec<TexturaShell> {
+        use bookos_shell::bloqueo::Capa;
+        let mut texturas = Vec::new();
+        if let Some((capas, t0)) = &self.desbloqueo {
+            // El bloqueo se va en el primer 55 % y las ventanas entran a partir
+            // del 12 % (ver `progreso_desbloqueo`). A la vez, a mitad de camino
+            // se veían las dos capas de texto al 50 % una encima de otra
+            // (capturado con BOOKOS_ANIM=8): ilegible.
+            let f = bookos_shell::tema::fraccion(t0.elapsed(), Self::dura_desbloqueo());
+            let t = bookos_shell::tema::C_ENTRADA.eval((f / 0.55).min(1.0));
+            for (capa, surface, trazo) in capas.iter().rev() {
+                // Se abre desde el centro: lo de arriba sube y lo demás baja.
+                let dy = t * match capa {
+                    Capa::Reloj => -26.0,
+                    Capa::Energia | Capa::FondoMenu | Capa::Menu | Capa::MenuConfirmar => -10.0,
+                    _ => 18.0,
+                };
+                let mut trazo = *trazo;
+                trazo.alfa *= 1.0 - t;
+                trazo.rect.1 += dy;
+                if let Some((rect, _)) = trazo.recorte.as_mut() {
+                    rect.1 += dy;
+                }
+                texturas.extend(self.textura_bloqueo(
+                    renderer,
+                    capa.es_fondo(),
+                    surface,
+                    trazo,
+                    escala_salida,
+                ));
+            }
+        }
+        for (capa, surface) in self.bloqueo.iter().flatten().rev() {
+            if let Some(trazo) = self.shell.bloqueo_trazo(*capa) {
+                texturas.extend(self.textura_bloqueo(
+                    renderer,
+                    capa.es_fondo(),
+                    surface,
+                    trazo,
+                    escala_salida,
+                ));
+            }
+        }
+        texturas
+    }
+
+    // añadido en la 0.2.4
+    fn textura_bloqueo(
+        &self,
+        renderer: &mut GlesRenderer,
+        fondo: bool,
+        surface: &Surface,
+        trazo: bookos_shell::bloqueo::Trazo,
+        escala_salida: f64,
+    ) -> Option<TexturaShell> {
+        if trazo.alfa <= 0.004 {
+            return None;
+        }
+        let escala = self.shell.scale();
+        let px = |v: f32| (v * escala).round() as i32;
+        let a_fisico = |(x, y, w, h): bookos_shell::bloqueo::Rect| {
+            let (x0, y0) = (px(x), px(y));
+            Rectangle::<i32, Physical>::new(
+                (x0, y0).into(),
+                ((px(x + w) - x0).max(1), (px(y + h) - y0).max(1)).into(),
+            )
+        };
+        let mut destino = a_fisico(trazo.rect);
+        // El buffer se redondea hacia arriba para caer en píxel entero, así que
+        // mide algo más de lo pedido. Se dibuja a su tamaño: estirarlo al del
+        // trazo emborronaría el texto. Solo la carátula cambia de tamaño.
+        let propio = (surface.src.size.w as i32, surface.src.size.h as i32);
+        let sobra = (propio.0 - destino.size.w, propio.1 - destino.size.h);
+        let margen = px(4.0);
+        if !fondo && (0..=margen).contains(&sobra.0) && (0..=margen).contains(&sobra.1) {
+            destino.size = propio.into();
+        }
+        // El tamaño exacto lo pone el recorte; este es el que queda si la GPU
+        // no compiló el shader.
+        let logico = Size::<i32, Logical>::from((
+            (f64::from(destino.size.w) / escala_salida).round().max(1.0) as i32,
+            (f64::from(destino.size.h) / escala_salida).round().max(1.0) as i32,
+        ));
+        let textura = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            destino.loc.to_f64(),
+            &surface.buffer,
+            Some(trazo.alfa),
+            Some(surface.src),
+            Some(logico),
+            Kind::Unspecified,
+        )
+        .inspect_err(|_| tracing::warn!("no se pudo subir una textura del bloqueo"))
+        .ok()?;
+        let recorte = trazo.recorte.map(|(rect, radio)| {
+            let rect = a_fisico(rect);
+            RecorteShell {
+                destino,
+                rect,
+                radio: (radio * escala).min(rect.size.w.min(rect.size.h) as f32 * 0.5),
+                escala: escala_salida,
+            }
+        });
+        let cristal = recorte
+            .filter(|_| fondo && bookos_shell::tema::cristal())
+            .map(|r| {
+                let mut cambios = surface.cambios_cristal[0].get();
+                let commit = cambios.actualizar(r.radio);
+                surface.cambios_cristal[0].set(cambios);
+                CristalDeTextura {
+                    id: surface.ids_cristal[0].get_or_init(Id::new).clone(),
+                    commit,
+                    perfil: crate::desenfoque::PerfilCristal::Superficie { escala },
+                    rect: r.rect,
+                    radio: r.radio,
+                    alfa: trazo.alfa,
+                }
+            });
+        Some(TexturaShell {
+            textura,
+            cristal: [cristal, None],
+            recorte,
+        })
     }
 
     /// Ejecuta `f` atrapando cualquier panic del shell.
@@ -7807,6 +8132,27 @@ fn paint(buffer: &mut MemoryRenderBuffer, draw: impl FnOnce(&mut [u8]) -> Vec<Da
         match err {}
     }
     COSTE_PINTURA.with(|coste| coste.set(coste.get() + desde.elapsed()));
+}
+
+/// Un color plano en un buffer de un píxel, premultiplicado y en B, G, R, A
+/// como lo deja iced (ver `Surface::new`).
+// añadido en la 0.2.4
+fn pintar_color(buffer: &mut MemoryRenderBuffer, color: bookos_shell::Color) {
+    paint(buffer, |buf| {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf.copy_from_slice(&[
+            byte(color.b * color.a),
+            byte(color.g * color.a),
+            byte(color.r * color.a),
+            byte(color.a),
+        ]);
+        vec![Damage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }]
+    });
 }
 
 #[cfg(test)]
@@ -8429,48 +8775,48 @@ mod tests {
     // añadido en la 0.2.4
     #[test]
     fn abrir_y_cerrar_avisos_del_bloqueo_no_rasteriza_capas() {
+        use bookos_shell::bloqueo::Capa;
         let mut config = bookos_shell::Config::default();
         config.bloqueo.animaciones = true;
         config.bloqueo.medios = false;
         let mut host = ShellHost::new(1280, 800, 1.0, Some(config));
-        host.bloquear("12:30".into(), "miércoles".into(), (1280.0, 800.0));
-        if let Some(b) = host.shell.bloqueo_mut() {
-            let ahora = std::time::Instant::now();
-            b.poner_avisos(vec![
-                bookos_shell::bloqueo::AvisoBloqueo {
-                    app: "Correo".into(),
-                    icono: None,
-                    llegada: ahora,
-                },
-                bookos_shell::bloqueo::AvisoBloqueo {
-                    app: "Mensajes".into(),
-                    icono: None,
-                    llegada: ahora,
-                },
-            ]);
+        for (i, app) in ["Correo", "Mensajes"].into_iter().enumerate() {
+            host.archivar_notificacion(bookos_shell::notificaciones::Notificacion::nueva(
+                i as u32 + 1,
+                app.into(),
+                "Aviso".into(),
+                "Cuerpo".into(),
+                "",
+                false,
+            ));
         }
-        host.repintar_bloqueo(&bookos_shell::bloqueo::Capa::AVISOS);
-        let (ax, ay, _, _) = host
+        host.bloquear("12:30".into(), "miércoles".into(), (1280.0, 800.0));
+        // La entrada, asentada: hasta entonces los avisos no se ven ni se pulsan.
+        let ahora = std::time::Instant::now();
+        host.animar_bloqueo_en(ahora);
+        host.animar_bloqueo_en(ahora + std::time::Duration::from_secs(3));
+        let (x, y, _, plegado) = host
             .shell
-            .bloqueo_capas()
-            .into_iter()
-            .find(|(c, _)| *c == bookos_shell::bloqueo::Capa::AvisosResumen)
-            .expect("hay capa de resumen")
-            .1;
+            .bloqueo_trazo(Capa::FondoAvisos)
+            .expect("hay avisos")
+            .rect;
         super::COSTE_PINTURA.with(|c| c.set(std::time::Duration::ZERO));
-        host.bloqueo_pulsado(f64::from(ax + 12.0), f64::from(ay + 12.0));
-        assert!(host.shell.bloqueo_avisos_animando());
-        host.animar_bloqueo();
+        // Se abren y, a medias, se pliegan por la cabecera.
+        for _ in 0..2 {
+            host.bloqueo_pulsado(f64::from(x + 12.0), f64::from(y + 12.0));
+            host.bloqueo_soltar();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            host.animar_bloqueo();
+        }
         assert_eq!(
             super::COSTE_PINTURA.with(|c| c.get()),
             std::time::Duration::ZERO
         );
-        // Pulsar de nuevo en la cabecera pliega los avisos también sin re-rasterizar.
-        host.bloqueo_pulsado(f64::from(ax + 12.0), f64::from(ay + 12.0));
-        host.animar_bloqueo();
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert!(!host.shell.bloqueo_animando(), "en reposo no se redibuja");
         assert_eq!(
-            super::COSTE_PINTURA.with(|c| c.get()),
-            std::time::Duration::ZERO
+            host.shell.bloqueo_trazo(Capa::FondoAvisos).expect("hay avisos").rect.3,
+            plegado
         );
     }
 
@@ -8512,241 +8858,24 @@ mod tests {
             (None, None),
         ));
 
-        let orden_actual: Vec<_> = host
+        let orden: Vec<_> = host
             .bloqueo
             .as_ref()
             .expect("bloqueo activo")
             .iter()
             .map(|(c, _)| *c)
             .collect();
-        let esperado: Vec<_> = bookos_shell::bloqueo::Capa::TODAS.into_iter().collect();
-        assert_eq!(orden_actual, esperado);
-    }
-
-    // añadido en la 0.2.4
-    #[test]
-    fn avisos_del_bloqueo_animan_fotograma_a_fotograma_y_reposan() {
-        use bookos_shell::bloqueo::Capa;
-        use std::time::{Duration, Instant};
-
-        let mut config = bookos_shell::Config::default();
-        config.bloqueo.animaciones = true;
-        config.bloqueo.medios = false;
-        let mut host = ShellHost::new(1280, 800, 1.0, Some(config));
-        for i in 1..=4 {
-            let aviso = bookos_shell::notificaciones::Notificacion::nueva(
-                i,
-                match i {
-                    1 => "Mensajes",
-                    2 => "Correo",
-                    3 => "Calendario",
-                    _ => "Firefox",
-                }
-                .into(),
-                format!("Aviso {i}"),
-                "Cuerpo".into(),
-                "",
-                false,
-            );
-            host.archivar_notificacion(aviso);
+        for c in [
+            bookos_shell::bloqueo::Capa::FondoAvisos,
+            bookos_shell::bloqueo::Capa::MediosCaratula,
+        ] {
+            assert!(orden.contains(&c), "falta {c:?}");
         }
-        host.bloquear("12:30".into(), "miércoles".into(), (1280.0, 800.0));
-
-        // 1. Entrada escalonada al echar Meta+L (avisos esperan 210 ms desde el primer fotograma).
-        let t0 = Instant::now();
-        assert!(host.animar_bloqueo_en(t0));
-        assert!(host.animar_bloqueo_en(t0 + Duration::from_millis(100)));
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen).0, 0.0);
-
-        assert!(host.animar_bloqueo_en(t0 + Duration::from_millis(260)));
-        let (alfa_ent, _, _, dy_ent) = host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen);
-        assert!(alfa_ent > 0.05 && alfa_ent < 0.99, "alfa entrada={alfa_ent}");
-        assert!(dy_ent > 0.1, "dy entrada={dy_ent}");
-
-        let _ = host.animar_bloqueo_en(t0 + Duration::from_millis(1100));
-        assert!(!host.shell.bloqueo_avisos_animando());
-        assert!(!host.shell.bloqueo_animando());
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen).0, 1.0);
-
-        let (ax, ay, _, _) = host
-            .shell
-            .bloqueo_capas()
+        let esperado: Vec<_> = bookos_shell::bloqueo::Capa::TODAS
             .into_iter()
-            .find(|(c, _)| *c == Capa::AvisosResumen)
-            .expect("hay capa de resumen")
-            .1;
-
-        // 2. Despliegue al pulsar: 0 rasterizaciones CPU, cascada real Aviso0 -> Aviso1 -> Aviso2 -> Mas.
-        super::COSTE_PINTURA.with(|c| c.set(Duration::ZERO));
-        host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-        let t_clic = Instant::now();
-        assert!(host.shell.bloqueo_avisos_animando());
-
-        host.animar_bloqueo_en(t_clic + Duration::from_millis(35));
-        let a0_35 = host.shell.bloqueo_transformacion_capa(Capa::Aviso0);
-        let a1_35 = host.shell.bloqueo_transformacion_capa(Capa::Aviso1);
-        let a2_35 = host.shell.bloqueo_transformacion_capa(Capa::Aviso2);
-        assert!(a0_35.0 > 0.05 && a0_35.1 < 0.999 && a0_35.3 < -1.0, "a0@35={a0_35:?}");
-        assert!(a0_35.0 > a1_35.0 && a1_35.0 > a2_35.0, "cascada @35: {a0_35:?} {a1_35:?} {a2_35:?}");
-
-        host.animar_bloqueo_en(t_clic + Duration::from_millis(110));
-        let res_110 = host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen).0;
-        let a0_110 = host.shell.bloqueo_transformacion_capa(Capa::Aviso0).0;
-        let a1_110 = host.shell.bloqueo_transformacion_capa(Capa::Aviso1).0;
-        let a2_110 = host.shell.bloqueo_transformacion_capa(Capa::Aviso2).0;
-        assert!(res_110 < 0.1, "resumen debe haber salido a 110 ms: {res_110}");
-        assert!((0.2..0.99).contains(&a0_110), "a0@110={a0_110}");
-        assert!((0.15..0.99).contains(&a1_110), "a1@110={a1_110}");
-        assert!((0.05..0.99).contains(&a2_110), "a2@110={a2_110}");
-        assert!(a0_110 > a1_110 && a1_110 > a2_110);
-
-        host.animar_bloqueo_en(t_clic + Duration::from_millis(850));
-        assert!(!host.shell.bloqueo_avisos_animando());
-        assert!(!host.shell.bloqueo_animando());
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen).0, 0.0);
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosCabecera).0, 1.0);
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::Aviso0).0, 1.0);
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::Aviso2).0, 1.0);
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosMas).0, 1.0);
-
-        // 3. Cierre en cascada inversa + interrupción sin saltos + reposo final.
-        host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-        let t_cierre = Instant::now();
-        host.animar_bloqueo_en(t_cierre + Duration::from_millis(55));
-        let a0_c55 = host.shell.bloqueo_transformacion_capa(Capa::Aviso0).0;
-        let mas_c55 = host.shell.bloqueo_transformacion_capa(Capa::AvisosMas).0;
-        assert!(mas_c55 < a0_c55 && mas_c55 < 0.9, "cierre inverso @55: mas={mas_c55} a0={a0_c55}");
-
-        // Reabrir a mitad del cierre conserva el valor en curso (no salta a 0 ni a 1).
-        host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-        let tras_interrumpir = host.shell.bloqueo_transformacion_capa(Capa::Aviso0).0;
-        assert!((a0_c55 - tras_interrumpir).abs() < 0.05, "salto tras interrumpir");
-
-        // Volver a cerrar del todo y comprobar que descansa con 0 pintados en CPU.
-        host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-        let t_fin = Instant::now();
-        host.animar_bloqueo_en(t_fin + Duration::from_millis(850));
-        assert!(!host.shell.bloqueo_avisos_animando());
-        assert!(!host.shell.bloqueo_animando());
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::AvisosResumen).0, 1.0);
-        assert_eq!(host.shell.bloqueo_transformacion_capa(Capa::Aviso0).0, 0.0);
-        assert_eq!(
-            super::COSTE_PINTURA.with(|c| c.get()),
-            Duration::ZERO,
-            "toda la animación de avisos debe resolverse sin rasterizar en CPU"
-        );
-
-        // Volcado opcional de hoja de contacto para inspección visual fotograma a fotograma.
-        if let Some(ruta) = std::env::var_os("BOOKOS_VOLCAR_FRAMES_AVISOS") {
-            // Painter's order (de atrás hacia delante) = orden de `Capa::TODAS`.
-            let capas_rgba: Vec<(Capa, i32, i32, i32, i32, Vec<u8>)> = Capa::AVISOS
-                .into_iter()
-                .rev()
-                .filter_map(|c| {
-                    let (gx, gy, gw, gh) = host
-                        .shell
-                        .bloqueo_capas()
-                        .into_iter()
-                        .find(|(k, _)| *k == c)
-                        .map(|(_, g)| g)?;
-                    let w = bookos_shell::a_pixel_entero(gw, 1.0) as i32;
-                    let h = bookos_shell::a_pixel_entero(gh, 1.0) as i32;
-                    let mut buf = vec![0u8; (w * h * 4) as usize];
-                    host.shell.draw_bloqueo_capa(c, &mut buf);
-                    Some((c, gx.round() as i32, gy.round() as i32, w, h, buf))
-                })
-                .collect();
-
-            let pw = 364i32;
-            let ph = 310i32;
-            let cols = 6i32;
-            let rows = 2i32;
-            let gap = 12i32;
-            let sheet_w = cols * pw + (cols + 1) * gap;
-            let sheet_h = rows * ph + (rows + 1) * gap;
-            let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
-            for px in sheet.chunks_exact_mut(4) {
-                px.copy_from_slice(&[24, 30, 38, 255]);
-            }
-
-            let dibujar_panel = |sheet: &mut [u8], col: i32, row: i32, host: &ShellHost| {
-                let ox = gap + col * (pw + gap);
-                let oy = gap + row * (ph + gap);
-                for (c, gx, gy, w, h, buf) in &capas_rgba {
-                    let (alfa, zoom, dx, dy) = host.shell.bloqueo_transformacion_capa(*c);
-                    if alfa <= 0.001 {
-                        continue;
-                    }
-                    let lw = (*w as f32 * zoom).round() as i32;
-                    let lh = (*h as f32 * zoom).round() as i32;
-                    if lw <= 0 || lh <= 0 {
-                        continue;
-                    }
-                    let base_x = f64::from(*gx) + f64::from(dx);
-                    let base_y = f64::from(*gy) + f64::from(dy);
-                    let loc_x = (base_x - f64::from(*w) * (f64::from(lw) / f64::from(*w) - 1.0) / 2.0).round() as i32;
-                    let loc_y = (base_y - f64::from(*h) * (f64::from(lh) / f64::from(*h) - 1.0) / 2.0).round() as i32;
-                    let rx = loc_x - ax.round() as i32 + 12;
-                    let ry = loc_y - ay.round() as i32 + 24;
-                    for dy_px in 0..lh {
-                        let py = oy + ry + dy_px;
-                        if py < oy || py >= oy + ph {
-                            continue;
-                        }
-                        let sy = ((dy_px as f32 / lh as f32) * *h as f32).floor().clamp(0.0, (*h - 1) as f32) as i32;
-                        for dx_px in 0..lw {
-                            let px = ox + rx + dx_px;
-                            if px < ox || px >= ox + pw {
-                                continue;
-                            }
-                            let sx = ((dx_px as f32 / lw as f32) * *w as f32).floor().clamp(0.0, (*w - 1) as f32) as i32;
-                            let si = ((sy * *w + sx) * 4) as usize;
-                            // `Surface` es Argb8888 little-endian: [B, G, R, A] premultiplicado.
-                            let b = buf[si] as f32 / 255.0;
-                            let g = buf[si + 1] as f32 / 255.0;
-                            let r = buf[si + 2] as f32 / 255.0;
-                            let a = (buf[si + 3] as f32 / 255.0) * alfa;
-                            if a <= 0.001 {
-                                continue;
-                            }
-                            let di = ((py * sheet_w + px) * 4) as usize;
-                            let inv = 1.0 - a;
-                            sheet[di] = ((r * alfa + (sheet[di] as f32 / 255.0) * inv) * 255.0).clamp(0.0, 255.0) as u8;
-                            sheet[di + 1] = ((g * alfa + (sheet[di + 1] as f32 / 255.0) * inv) * 255.0).clamp(0.0, 255.0) as u8;
-                            sheet[di + 2] = ((b * alfa + (sheet[di + 2] as f32 / 255.0) * inv) * 255.0).clamp(0.0, 255.0) as u8;
-                            sheet[di + 3] = 255;
-                        }
-                    }
-                }
-            };
-
-            // Fila 0: apertura en [0, 35, 75, 130, 220, 450] ms.
-            host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-            let t_open = Instant::now();
-            for (col, ms) in [0u64, 35, 75, 130, 220, 450].into_iter().enumerate() {
-                if ms > 0 {
-                    host.animar_bloqueo_en(t_open + Duration::from_millis(ms));
-                }
-                dibujar_panel(&mut sheet, col as i32, 0, &host);
-            }
-            host.animar_bloqueo_en(t_open + Duration::from_millis(900));
-
-            // Fila 1: cierre en [0, 40, 100, 180, 280, 450] ms.
-            host.bloqueo_pulsado(f64::from(ax + 16.0), f64::from(ay + 16.0));
-            let t_close = Instant::now();
-            for (col, ms) in [0u64, 40, 100, 180, 280, 450].into_iter().enumerate() {
-                if ms > 0 {
-                    host.animar_bloqueo_en(t_close + Duration::from_millis(ms));
-                }
-                dibujar_panel(&mut sheet, col as i32, 1, &host);
-            }
-
-            use image::ImageEncoder;
-            let file = std::fs::File::create(&ruta).expect("crear png de frames");
-            image::codecs::png::PngEncoder::new(std::io::BufWriter::new(file))
-                .write_image(&sheet, sheet_w as u32, sheet_h as u32, image::ExtendedColorType::Rgba8)
-                .expect("escribir png de frames");
-        }
+            .filter(|c| orden.contains(c))
+            .collect();
+        assert_eq!(orden, esperado);
     }
 
     // añadido en la 0.2.0
@@ -8947,10 +9076,19 @@ mod tests {
             "el dock arranca a la vista; si no, este test no prueba nada"
         );
 
-        let (_, dock_y, _, dock_h) = host.dock_rect();
-        // Lo que el dock quiere que se le reserve por abajo, contando el aire
-        // que deja contra el borde de la pantalla.
+        // Con una ventana apoyada el dock es barra y toca el borde: la reserva
+        // es su alto justo, y no cambia al pasar de una forma a otra.
         let reserva = host.reserva(Barra::Dock);
+        assert!(host.dock_barra_completa(true));
+        host.dock_a_barra.fijar(1.0);
+        host.place_dock();
+        let (_, dock_y, _, dock_h) = host.dock_rect();
+        assert_eq!(dock_y + dock_h, 800.0, "la barra se apoya en el borde");
+        assert_eq!(host.reserva(Barra::Dock), reserva);
+        assert!(
+            host.contiene(4.0, dock_y + 4.0, false),
+            "los lados son del dock"
+        );
         assert!(
             reserva >= 800.0 - dock_y,
             "el dock ocupa de y={dock_y} a y={} y solo reserva {reserva}",
@@ -8963,6 +9101,17 @@ mod tests {
         assert_eq!(host.visibilidad(Barra::Dock), Visibilidad::Esquivando);
         assert!(host.dock_barra.escondida, "el dock no inició su ocultación");
         assert_eq!(host.reserva(Barra::Dock), 0.0, "esquivando no reserva");
+    }
+
+    // añadido en la 0.2.4
+    #[test]
+    fn el_dock_que_esquiva_no_se_hace_barra() {
+        let mut host = ShellHost::new(1280, 800, 1.0, Some(bookos_shell::Config::default()));
+        host.alternar_visibilidad(Barra::Dock);
+        assert!(!host.dock_barra_completa(true));
+        let (fondo, radio) = host.dock_fondo_rect();
+        assert_eq!(fondo.size.w as u32, host.shell.dock_buffer_size().0);
+        assert_eq!(radio, bookos_shell::tema::R_TARJETA);
     }
 
     // añadido en la 0.2.0 -- los puntos de página quedaban sobre el hueco del dock escondido.

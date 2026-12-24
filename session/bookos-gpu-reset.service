@@ -1,0 +1,9 @@
+# La arranca el compositor (Meta+Ctrl+Mayús+B o su vigilante); la regla
+# 52-bookos-gpu-reset.rules permite `start` sin contraseña y nada más.
+[Unit]
+Description=BookOS graphics engine reset
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/bookos-gpu-reset
+TimeoutStartSec=20

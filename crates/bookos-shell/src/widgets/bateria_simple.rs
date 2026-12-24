@@ -1,12 +1,11 @@
-//! La batería con el mismo trazo que los demás widgets del panel.
+//! La batería con el mismo dibujo macizo que los demás widgets del panel.
 //!
 //! Es la alternativa a [`super::bateria`], que dibuja el pictograma relleno del
 //! plasmoide —cuerpo, relleno proporcional y color de estado—. Ese pictograma
 //! es fiel a `bookos-battery`, pero al lado del wifi y del bluetooth, que son
-//! heroicons de trazo monocromo, canta: es la única forma sólida y coloreada de
-//! la fila.
+//! monocromos, canta: es la única forma coloreada de la fila.
 //!
-//! Aquí la batería es un heroicon más: el mismo trazo, el mismo tamaño y el
+//! Aquí la batería es un icono propio más: el mismo peso, el mismo tamaño y el
 //! color del texto, con el escalón de carga elegido entre los cuatro iconos que
 //! ya trae el sistema de diseño. El color solo aparece cuando hay algo que
 //! decir —rojo bajo mínimos, verde cargando—, que es la misma regla que sigue

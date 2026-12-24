@@ -2437,7 +2437,7 @@ fn resolver_intencion(
                     t("Desactivar No molestar", "Turn off Do Not Disturb")
                 }
                 .to_string(),
-                detalle: t("Avisos y notificaciones", "Alerts and notifications").to_string(),
+                detalle: t("Notificaciones y no molestar", "Notifications and do not disturb").to_string(),
                 icono: insignia("notificaciones"),
                 accion: Accion::NoMolestar(activar),
             }],
@@ -3664,11 +3664,11 @@ fn estado(consulta: &str) -> Option<Resultado> {
             Some(r) if r.up => (
                 match r.kind {
                     crate::state::Link::Wifi => t("Wi-Fi conectado", "Wi-Fi connected"),
-                    crate::state::Link::Cable => t("Cable conectado", "Wired connected"),
+                    crate::state::Link::Cable => t("Cable conectado", "Wired, connected"),
                 },
                 "wifi",
             ),
-            _ => (t("Sin conexión", "Offline"), "sin-red"),
+            _ => (t("Sin conexión", "Not connected"), "sin-red"),
         };
         return Some(Resultado::Dato {
             titulo: titulo.to_string(),

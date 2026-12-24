@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="devcoredump", TAG+="systemd", ENV{SYSTEMD_WANTS}+="bookos-gpu-volcado@%k.service"

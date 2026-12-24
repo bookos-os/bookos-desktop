@@ -5,7 +5,7 @@
 //! acciones se ordenan de reversible a destructiva; al confirmar una acción con
 //! cierre de aplicaciones, pasa en el sitio a [`crate::confirmacion::Confirmacion`].
 //!
-//! La opción señalada al abrirse es **Dormir**, que es reversible y segura si
+//! La opción señalada al abrirse es **Suspender**, que es reversible y segura si
 //! el botón se pulsa por accidente.
 
 use iced_core::alignment::{Horizontal, Vertical};
@@ -68,9 +68,9 @@ impl Opcion {
 fn opciones() -> [Opcion; 5] {
     [
         Opcion {
-            etiqueta_es: "Dormir",
+            etiqueta_es: "Suspender",
             etiqueta_en: "Sleep",
-            accesible_es: "Dormir",
+            accesible_es: "Suspender",
             accesible_en: "Sleep",
             icono: "dormir",
             grave: false,
@@ -295,7 +295,7 @@ impl Apagar {
         }
     }
 
-    /// Mueve la selección **sin dar la vuelta**: pasar de «Dormir» a «Apagar»
+    /// Mueve la selección **sin dar la vuelta**: pasar de «Suspender» a «Apagar»
     /// por el borde izquierdo es justo el salto que no se quiere en una fila
     /// donde el último elemento apaga el equipo.
     // 0.1.0
@@ -480,7 +480,7 @@ fn boton<'a>(opcion: &'a Opcion, señalado: f32, foco: bool) -> PanelElement<'a>
     let fondo = tema::mezclar(reposo_fondo, lleno, señalado);
     let tinta = tema::mezclar(reposo_tinta, sobre_lleno, señalado);
 
-    let dibujo: PanelElement<'a> = match crate::icono::propio_firme(opcion.icono) {
+    let dibujo: PanelElement<'a> = match crate::icono::propio(opcion.icono) {
         Some(ic) => crate::icono::ver_teñido_propio(&ic, ICONO, tinta),
         None => Space::new().width(Length::Fixed(ICONO)).into(),
     };
@@ -561,7 +561,7 @@ mod tests {
         assert!(a.en_cancelar(ANCHO / 2.0, a.y_cancelar() + PIE_ALTO / 2.0));
     }
 
-    /// Arranca en «Dormir» y las flechas no dan la vuelta: llegar a «Apagar»
+    /// Arranca en «Suspender» y las flechas no dan la vuelta: llegar a «Apagar»
     /// desde el principio son cuatro pulsaciones, no una hacia atrás.
     #[test]
     fn la_seleccion_no_da_la_vuelta() {

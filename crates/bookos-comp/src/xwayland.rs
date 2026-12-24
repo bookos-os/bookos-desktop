@@ -45,6 +45,7 @@ use crate::state::BookosComp;
 /// callback y no aquí.
 // 0.1.0
 pub fn arrancar(state: &mut BookosComp) {
+    state.xwayland_lanzado = Some(std::time::Instant::now());
     let (xwayland, cliente) = match XWayland::spawn(
         &state.display_handle,
         // Sin número de pantalla fijo: que Smithay busque el primero libre. Si
@@ -462,6 +463,15 @@ impl smithay::xwayland::XwmHandler for BookosComp {
             self.preparar_maximizada_antes_de_mapear(&elemento);
             return;
         }
+        if crate::handlers::es_rocket_league(Some(&window.class()), None)
+            && crate::ventanas::puede_maximizarse(
+                &elemento,
+                self.pantalla_de_ventana(&elemento).size,
+            )
+        {
+            self.pantalla_completa(&elemento, true);
+            return;
+        }
         if crate::ventanas::maximizada(&elemento) {
             let area = crate::decoracion::area_util(self, &elemento);
             let _ = window.set_maximized(true);
@@ -649,9 +659,10 @@ impl smithay::xwayland::XwmHandler for BookosComp {
 
     /// XWayland se ha caído. Se suelta el gestor para que nadie siga mandándole
     /// órdenes —`enfocar` le pide subir ventanas en cada clic— y la sesión
-    /// continúa sin X11, que es lo mismo que si nunca hubiera arrancado.
+    /// continúa; se lanza otro para que las aplicaciones X11 se puedan volver a
+    /// abrir sin cerrar sesión.
     // 0.1.0
-    // modified 0.2.4 -- no quedan formatos de pegado de un cliente desconectado
+    // modified 0.2.4 -- no quedan formatos de pegado de un cliente desconectado, y XWayland se relanza
     fn disconnected(&mut self, _xwm: XwmId) {
         use smithay::wayland::selection::data_device::{
             clear_data_device_selection, current_data_device_selection_userdata,
@@ -659,7 +670,7 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         use smithay::wayland::selection::primary_selection::{
             clear_primary_selection, current_primary_selection_userdata,
         };
-        tracing::warn!("XWayland se desconectó; la sesión sigue sin X11");
+        tracing::warn!("XWayland se desconectó");
         self.xwm = None;
         self.display_x11 = None;
         self.cliente_x11 = None;
@@ -698,6 +709,16 @@ impl smithay::xwayland::XwmHandler for BookosComp {
         crate::keybinds::refocalizar(self);
         self.actualizar_dock();
         self.needs_redraw = true;
+        // Si cayó nada más nacer, volvería a caer: se dejaría el equipo
+        // lanzando servidores sin parar.
+        if self
+            .xwayland_lanzado
+            .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(10))
+        {
+            arrancar(self);
+        } else {
+            tracing::error!("XWayland duró menos de 10 s; la sesión sigue sin X11");
+        }
     }
 }
 

@@ -34,5 +34,8 @@ También hay un botón táctil **Gestos: ON / OFF** en la cabecera de la cortina
 
 ## Instalación
 
+Desde Ajustes › Funciones avanzadas › Gestos táctiles, con el botón **Instalar**
+(requiere el repositorio de BookOS). A mano, con el paquete descargado:
+
 - **Fedora / RPM:** `sudo dnf install ./bookos-extras-*.rpm`
 - **Debian / Ubuntu / DEB:** `sudo apt install ./bookos-extras_*.deb`

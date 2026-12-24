@@ -1611,3 +1611,91 @@ pub fn vigilar_perfil_energia(state: &mut BookosComp) {
         tracing::warn!("sin aviso del perfil de energía: {err}");
     }
 }
+
+// Una sola cola mantiene el orden de Alt+Tab sin esperar a PipeWire en el compositor.
+pub(crate) fn foco_del_juego(pid: u32, enfocado: bool) {
+    use std::sync::{OnceLock, mpsc};
+    static COLA: OnceLock<mpsc::Sender<(u32, bool)>> = OnceLock::new();
+    let cola = COLA.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut silenciados = std::collections::HashSet::new();
+            for (pid, enfocado) in rx {
+                if enfocado && silenciados.is_empty() {
+                    continue;
+                }
+                if let Err(error) = audio_del_juego(pid, enfocado, &mut silenciados) {
+                    tracing::warn!(%error, "no se pudo ajustar el sonido de Rocket League");
+                }
+            }
+        });
+        tx
+    });
+    if cola.send((pid, enfocado)).is_err() {
+        tracing::warn!("se detuvo el control de sonido de Rocket League");
+    }
+}
+
+fn audio_del_juego(
+    pid: u32,
+    enfocado: bool,
+    silenciados: &mut std::collections::HashSet<(u32, u64)>,
+) -> anyhow::Result<()> {
+    use std::process::Command;
+    let salida = Command::new("pactl")
+        .args(["-f", "json", "list", "sink-inputs"])
+        .output()?;
+    anyhow::ensure!(salida.status.success(), "pactl no pudo listar los flujos");
+    let flujos: Vec<serde_json::Value> = serde_json::from_slice(&salida.stdout)?;
+    silenciados.retain(|&(_, id)| flujos.iter().any(|f| f["index"] == id));
+    for flujo in flujos {
+        let Some(id) = flujo["index"].as_u64() else {
+            continue;
+        };
+        if !cambiar_silencio(&flujo, pid, enfocado, silenciados.contains(&(pid, id))) {
+            continue;
+        }
+        let estado = Command::new("pactl")
+            .args([
+                "set-sink-input-mute",
+                &id.to_string(),
+                if enfocado { "0" } else { "1" },
+            ])
+            .status()?;
+        anyhow::ensure!(estado.success(), "pactl rechazó el flujo {id}");
+        if enfocado {
+            silenciados.remove(&(pid, id));
+        } else {
+            silenciados.insert((pid, id));
+        }
+    }
+    Ok(())
+}
+
+fn cambiar_silencio(flujo: &serde_json::Value, pid: u32, enfocado: bool, propio: bool) -> bool {
+    let propiedades = &flujo["properties"];
+    propiedades["application.name"] == "Rocket League"
+        && propiedades["application.process.id"]
+            .as_str()
+            .and_then(|id| id.parse::<u32>().ok())
+            == Some(pid)
+        && if enfocado {
+            propio
+        } else {
+            flujo["mute"] == false
+        }
+}
+
+#[test]
+fn al_volver_solo_se_reactiva_el_sonido_que_bookos_silencio() {
+    let mut flujo = serde_json::json!({
+        "properties": {"application.name": "Rocket League", "application.process.id": "42"},
+        "mute": false
+    });
+    assert!(cambiar_silencio(&flujo, 42, false, false));
+    assert!(!cambiar_silencio(&flujo, 43, false, false));
+    flujo["mute"] = true.into();
+    assert!(!cambiar_silencio(&flujo, 42, false, false));
+    assert!(!cambiar_silencio(&flujo, 42, true, false));
+    assert!(cambiar_silencio(&flujo, 42, true, true));
+}

@@ -917,6 +917,24 @@ impl BookosComp {
     }
 }
 
+pub fn es_rocket_league(app: Option<&str>, titulo: Option<&str>) -> bool {
+    app.is_some_and(|id| {
+        id.eq_ignore_ascii_case("RocketLeague.exe") || id.eq_ignore_ascii_case("RocketLeague")
+    }) || (app.is_none_or(|id| id.eq_ignore_ascii_case("wine"))
+        && titulo.is_some_and(|t| t == "Rocket League" || t.starts_with("Rocket League®")))
+}
+
+#[test]
+fn distingue_el_juego_del_lanzador_y_del_escritorio() {
+    assert!(es_rocket_league(Some("rocketleague.EXE"), None));
+    assert!(es_rocket_league(
+        Some("wine"),
+        Some("Rocket League® (64-bit)")
+    ));
+    assert!(!es_rocket_league(None, None));
+    assert!(!es_rocket_league(Some("chrome"), Some("Rocket League®")));
+}
+
 impl SeatHandler for BookosComp {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
@@ -954,22 +972,48 @@ impl SeatHandler for BookosComp {
         set_data_device_focus(&self.display_handle, seat, cliente.clone());
         set_primary_focus(&self.display_handle, seat, cliente);
         let ventana = focused.and_then(|s| self.window_for_surface(s));
-        // El foco de entrada de X11 es aparte del de `wl_keyboard`, y Smithay
-        // solo lo pone desde el `KeyboardTarget` de `X11Surface`. Como aquí el
-        // foco es la `WlSurface`, no se ponía nunca: el servidor X se quedaba
-        // en `PointerRoot` (medido con `xdpyinfo`) y las teclas iban a la
-        // ventana X11 que tuviera el puntero encima, no a la enfocada. El
-        // `enter` repetido que le llega a XWayland va sin teclas y no hace nada.
-        if let Some(x11) = ventana.as_ref().and_then(|w| w.x11_surface()) {
-            smithay::input::keyboard::KeyboardTarget::enter(
-                x11,
-                seat,
-                self,
-                Vec::new(),
-                smithay::utils::SERIAL_COUNTER.next_serial(),
-            );
+        // WlSurface ya notificó a Wayland. X necesita su propio cambio de foco
+        // incluso si la ventana anterior ya salió del espacio al minimizarse.
+        let app = ventana.as_ref().and_then(app_id);
+        let nombre = ventana.as_ref().and_then(titulo);
+        let rocket_league = es_rocket_league(app.as_deref(), nombre.as_deref());
+        let destino = ventana.as_ref().and_then(|w| w.x11_surface());
+        if self.foco_x11.as_ref() != destino {
+            if let Some(anterior) = self.foco_x11.take() {
+                anterior.desenfocar_x11();
+            }
+            if let Some(x11) = destino {
+                // Con GE-Proton 11-14, Rocket League anuncia WM_TAKE_FOCUS pero
+                // XGetInputFocus devolvió None tras Alt+Tab hasta darle foco directo.
+                x11.enfocar_x11(rocket_league);
+                self.foco_x11 = Some(x11.clone());
+            }
         }
-        let app = ventana.and_then(|w| app_id(&w));
+        let juego = ventana.filter(|_| rocket_league);
+        if self.juego_enfocado != juego {
+            self.agitar_cursor.suspender(rocket_league);
+            if let Some(previa) = self.juego_enfocado.as_ref()
+                && let Some(anterior) = crate::ventanas::pid_de(self, previa)
+            {
+                if previa.x11_surface().is_some()
+                    && let Some(xwm) = self.xwm.as_mut()
+                    && let Err(error) = xwm.liberar_captura_wine(anterior)
+                {
+                    tracing::warn!(%error, "no se pudo liberar el ratón de Wine");
+                }
+                crate::multimedia::foco_del_juego(anterior, false);
+            }
+            if let Some(actual) = juego
+                .as_ref()
+                .and_then(|w| crate::ventanas::pid_de(self, w))
+            {
+                crate::multimedia::foco_del_juego(actual, true);
+            }
+            self.juego_enfocado = juego;
+        }
+        if let Some(aplicar) = &self.aplicar_dwt {
+            aplicar(!rocket_league);
+        }
         if let Some(shell) = self.shell.as_mut() {
             shell.poner_app_enfocada(app);
         }

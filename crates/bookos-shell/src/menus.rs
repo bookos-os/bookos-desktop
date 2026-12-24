@@ -173,7 +173,7 @@ fn fondo(esc: &Escritorio, pegable: bool) -> Vec<Entrada> {
         .collect();
         orden.push(Entrada::Divisor);
         orden.push(fila(
-            t("Quitar huecos", "Clean up"),
+            t("Alinear", "Clean up"),
             "rejilla",
             Accion::EscritorioAlinear,
         ));
@@ -779,7 +779,10 @@ pub(crate) fn informacion(esc: &Escritorio) -> Option<crate::emergente::dialogo:
     {
         grupos.push((
             t("Se abre con", "Opens with").to_string(),
-            vec![Dato::Texto(t("Aplicación", "App").into(), app.nombre)],
+            vec![Dato::Texto(
+                t("Aplicación", "Application").into(),
+                app.nombre,
+            )],
         ));
     }
     Some(Dialogo::informacion(

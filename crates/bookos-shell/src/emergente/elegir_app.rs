@@ -767,14 +767,11 @@ impl ElegirApp {
                 );
             }
             let marca: PanelElement<'_> = if seleccionada {
-                text("✓")
-                    .size(14)
-                    .font(Font {
-                        weight: Weight::Bold,
-                        ..Font::DEFAULT
-                    })
-                    .color(tema::acento())
-                    .into()
+                crate::icono::ver_teñido_propio(
+                    &crate::icono::propio("comprobado").expect("comprobado es un icono integrado"),
+                    14.0,
+                    tema::acento(),
+                )
             } else {
                 Space::new().width(14.0).into()
             };

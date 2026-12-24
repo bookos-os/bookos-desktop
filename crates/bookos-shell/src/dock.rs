@@ -246,6 +246,9 @@ pub struct Dock {
     /// rayita en vez del punto.
     // añadido en la 0.2.4
     enfocada: Option<String>,
+    /// La que comparte pantalla con la de delante.
+    // añadido en la 0.2.4
+    companera: Option<String>,
 }
 
 /// Lo que dice la marca bajo el icono.
@@ -255,6 +258,8 @@ enum Marca {
     Cerrada,
     Abierta,
     Delante,
+    // añadido en la 0.2.4
+    Companera,
 }
 
 impl Dock {
@@ -413,9 +418,10 @@ impl Dock {
             items,
             arrastrado: None,
             hover: tema::Realce::nuevo(),
-            pegado: true,
+            pegado: false,
             tamano: ICON,
             enfocada: None,
+            companera: None,
         }
     }
 
@@ -532,10 +538,23 @@ impl Dock {
         item.abierta && self.enfocada.as_deref().is_some_and(|id| item.es_suya(id))
     }
 
+    /// Qué aplicación comparte pantalla con la enfocada. `true` si cambia el
+    /// dibujo.
+    // añadido en la 0.2.4
+    pub fn set_companera(&mut self, app_id: Option<&str>) -> bool {
+        if self.companera.as_deref() == app_id {
+            return false;
+        }
+        self.companera = app_id.map(str::to_owned);
+        true
+    }
+
     // añadido en la 0.2.4
     fn marca(&self, item: &DockItem) -> Marca {
         if self.es_delante(item) {
             Marca::Delante
+        } else if item.abierta && self.companera.as_deref().is_some_and(|id| item.es_suya(id)) {
+            Marca::Companera
         } else if item.abierta {
             Marca::Abierta
         } else {
@@ -765,17 +784,7 @@ impl Dock {
             fila = fila.push(vista);
         }
 
-        // Pegado al borde solo se redondea por arriba: unas esquinas curvas
-        // contra el canto de la pantalla dejan dos triángulos de escritorio
-        // asomando debajo, que es justo lo que delata que la barra no está
-        // realmente apoyada.
-        let radio = if self.pegado {
-            iced_core::border::Radius::default()
-                .top_left(tema::R_TARJETA)
-                .top_right(tema::R_TARJETA)
-        } else {
-            tema::R_TARJETA.into()
-        };
+        let radio = iced_core::border::Radius::from(tema::R_TARJETA);
         let fondo = fondo();
         let padding = iced_core::Padding {
             top: PAD_V_ARRIBA - BOTE,
@@ -783,6 +792,11 @@ impl Dock {
             left: PAD,
             right: PAD,
         };
+        // De barra el fondo lo estira el compositor de lado a lado; aquí solo
+        // queda el hueco, para no pintar el velo del cristal dos veces.
+        if self.pegado {
+            return container(fila).padding(padding).into();
+        }
         container(crate::contorno::envolver(fila.into(), padding, radio, None))
             .padding(padding)
             // El filo de 1 px del HIG para una superficie que flota: sin él, en
@@ -921,6 +935,8 @@ fn punto<'a>(marca: Marca, tamano: f32) -> PanelElement<'a> {
         Marca::Cerrada => (Color::TRANSPARENT, 4.0),
         Marca::Abierta => (Color { a: 0.55, ..TEXT() }, 4.0),
         Marca::Delante => (TEXT(), 12.0),
+        // La forma dice que está en pantalla; el gris, que no tiene el foco.
+        Marca::Companera => (Color { a: 0.55, ..TEXT() }, 12.0),
     };
     container(
         container(
@@ -975,8 +991,9 @@ mod tests {
             arrastrado: None,
             tamano: ICON,
             hover: tema::Realce::nuevo(),
-            pegado: true,
+            pegado: false,
             enfocada: None,
+            companera: None,
         }
     }
 

@@ -137,7 +137,10 @@ impl Hud {
 
         let mut cuerpo = column![cabecera].spacing(HUECO);
         if self.datos.salidas.is_empty() {
-            cuerpo = cuerpo.push(etiqueta("sin salidas activas".to_string(), tema::texto2()));
+            cuerpo = cuerpo.push(etiqueta(
+                crate::t("sin salidas activas", "no active displays").to_string(),
+                tema::texto2(),
+            ));
         }
         for salida in &self.datos.salidas {
             cuerpo = cuerpo.push(self.bloque(salida));

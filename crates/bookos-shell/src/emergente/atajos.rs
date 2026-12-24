@@ -104,6 +104,12 @@ const SISTEMA: Grupo = (
             "Hide the top bar",
         ),
         ("Meta+Alt+D", "Ocultar el dock", "Hide the dock"),
+        // añadido en la 0.2.4
+        (
+            "Meta+Ctrl+Mayús+B",
+            "Reiniciar los gráficos",
+            "Restart graphics",
+        ),
     ],
 );
 

@@ -435,38 +435,69 @@ pub fn escala_valida(escala: f64) -> bool {
     (pasos - pasos.round()).abs() < 1e-6
 }
 
+/// Un mensaje con datos dentro, en el idioma de la sesión: `t` solo admite
+/// textos fijos. Ajustes enseña estos errores tal cual le llegan.
+// añadido en la 0.2.4
+pub(crate) fn segun(es: String, en: String) -> String {
+    if bookos_shell::t("es", "en") == "es" {
+        es
+    } else {
+        en
+    }
+}
+
 /// Comprueba que una configuración se puede aplicar sin dejar la sesión
 /// inservible. Es pura a propósito: es la parte que se puede probar sin GPU.
 // 0.1.0
 pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
     if peticion.is_empty() {
-        return Err("la configuración no menciona ninguna salida".into());
+        return Err(bookos_shell::t(
+            "la configuración no menciona ninguna salida",
+            "the configuration lists no displays",
+        )
+        .into());
     }
 
     let mut vistos: Vec<&str> = Vec::with_capacity(peticion.len());
     for p in peticion {
         if vistos.contains(&p.id.as_str()) {
-            return Err(format!("la salida «{}» aparece dos veces", p.id));
+            return Err(segun(
+                format!("la salida «{}» aparece dos veces", p.id),
+                format!("display “{}” is listed twice", p.id),
+            ));
         }
         vistos.push(&p.id);
         if !actual.iter().any(|s| s.id == p.id) {
-            return Err(format!("no hay ninguna salida «{}»", p.id));
+            return Err(segun(
+                format!("no hay ninguna salida «{}»", p.id),
+                format!("there is no display “{}”", p.id),
+            ));
         }
     }
 
     let mut activas: Vec<&Peticion> = peticion.iter().filter(|p| p.activa).collect();
     if activas.is_empty() {
-        return Err(
-            "una configuración sin ninguna pantalla encendida dejaría la sesión a ciegas".into(),
-        );
+        return Err(bookos_shell::t(
+            "una configuración sin ninguna pantalla encendida dejaría la sesión a ciegas",
+            "at least one display must stay on",
+        )
+        .into());
     }
 
     let principales = activas.iter().filter(|p| p.principal).count();
     if principales > 1 {
-        return Err("solo puede haber una pantalla principal".into());
+        return Err(bookos_shell::t(
+            "solo puede haber una pantalla principal",
+            "there can only be one primary display",
+        )
+        .into());
     }
     if peticion.iter().any(|p| p.principal && !p.activa) {
-        return Err("la pantalla principal no puede estar apagada".into());
+        return Err(bookos_shell::t(
+            "la pantalla principal no puede estar apagada",
+            "the primary display can’t be off",
+        )
+        .into());
     }
 
     for p in &activas {
@@ -476,15 +507,24 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
             .expect("el id ya se comprobó contra el censo");
 
         if !escala_valida(p.escala) {
-            return Err(format!(
-                "escala {} no válida para «{}»: se admite entre {ESCALA_MIN} y {ESCALA_MAX} en pasos de {PASO_ESCALA}",
-                p.escala, p.id
+            return Err(segun(
+                format!(
+                    "escala {} no válida para «{}»: se admite entre {ESCALA_MIN} y {ESCALA_MAX} en pasos de {PASO_ESCALA}",
+                    p.escala, p.id
+                ),
+                format!(
+                    "scale {} is not valid for “{}”: use {ESCALA_MIN} to {ESCALA_MAX} in steps of {PASO_ESCALA}",
+                    p.escala, p.id
+                ),
             ));
         }
         if !transformacion_valida(&p.transformacion) {
-            return Err(format!(
-                "rotación «{}» desconocida para «{}»",
-                p.transformacion, p.id
+            return Err(segun(
+                format!(
+                    "rotación «{}» desconocida para «{}»",
+                    p.transformacion, p.id
+                ),
+                format!("unknown rotation “{}” for “{}”", p.transformacion, p.id),
             ));
         }
         if !salida
@@ -492,16 +532,28 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
             .iter()
             .any(|m| m.ancho == p.ancho && m.alto == p.alto && m.refresco_mhz == p.refresco_mhz)
         {
-            return Err(format!(
-                "«{}» no tiene el modo {}x{}@{}",
-                p.id, p.ancho, p.alto, p.refresco_mhz
+            return Err(segun(
+                format!(
+                    "«{}» no tiene el modo {}x{}@{}",
+                    p.id, p.ancho, p.alto, p.refresco_mhz
+                ),
+                format!(
+                    "“{}” has no {}x{}@{} mode",
+                    p.id, p.ancho, p.alto, p.refresco_mhz
+                ),
             ));
         }
         if p.vrr && !salida.vrr_capaz {
-            return Err(format!("«{}» no admite frecuencia variable", p.id));
+            return Err(segun(
+                format!("«{}» no admite frecuencia variable", p.id),
+                format!("“{}” doesn’t support variable refresh rate", p.id),
+            ));
         }
         if p.x.abs() > POSICION_MAX || p.y.abs() > POSICION_MAX {
-            return Err(format!("«{}» se coloca fuera del escritorio", p.id));
+            return Err(segun(
+                format!("«{}» se coloca fuera del escritorio", p.id),
+                format!("“{}” is placed outside the desktop", p.id),
+            ));
         }
     }
 
@@ -517,9 +569,15 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
             let (bw, bh) = tamano_logico(b.ancho, b.alto, b.escala, &b.transformacion);
             let solapan = a.x < b.x + bw && b.x < a.x + aw && a.y < b.y + bh && b.y < a.y + ah;
             if solapan {
-                return Err(format!(
-                    "«{}» y «{}» se solapan a medias; ponlas juntas o clónalas del todo",
-                    a.id, b.id
+                return Err(segun(
+                    format!(
+                        "«{}» y «{}» se solapan a medias; ponlas juntas o clónalas del todo",
+                        a.id, b.id
+                    ),
+                    format!(
+                        "“{}” and “{}” partly overlap; place them side by side or mirror them fully",
+                        a.id, b.id
+                    ),
                 ));
             }
         }
@@ -551,9 +609,15 @@ pub fn validar(actual: &[Salida], peticion: &[Peticion]) -> Result<(), String> {
             }
         }
         if let Some((i, _)) = alcanzables.iter().enumerate().find(|(_, ok)| !**ok) {
-            return Err(format!(
-                "«{}» queda separada del resto del escritorio; coloca sus bordes en contacto",
-                activas[i].id
+            return Err(segun(
+                format!(
+                    "«{}» queda separada del resto del escritorio; coloca sus bordes en contacto",
+                    activas[i].id
+                ),
+                format!(
+                    "“{}” is separated from the rest of the desktop; make its edges touch another display",
+                    activas[i].id
+                ),
             ));
         }
     }
@@ -825,7 +889,11 @@ pub fn aplicar(
     // la mano: es un cierre que vive dentro de la propia estructura que hay que
     // modificar después. Se devuelve siempre, incluso si el modeset falla.
     let Some(aplicador) = state.aplicar_pantallas.take() else {
-        return Err("este backend no sabe reconfigurar las pantallas".into());
+        return Err(bookos_shell::t(
+            "este backend no sabe reconfigurar las pantallas",
+            "this backend can’t reconfigure displays",
+        )
+        .into());
     };
     let resultado = aplicador(&peticion);
     let anterior = std::mem::take(&mut state.pantallas.ultima);
@@ -900,11 +968,10 @@ fn peticion_modo_rapido(
             .or_else(|| s.modos.iter().find(|m| m.preferido))
             .or_else(|| s.modos.first())
             .ok_or_else(|| {
-                if bookos_shell::t("es", "en") == "es" {
-                    format!("«{}» no anuncia ningún modo", s.id)
-                } else {
-                    format!("“{}” reports no display modes", s.id)
-                }
+                segun(
+                    format!("«{}» no anuncia ningún modo", s.id),
+                    format!("“{}” reports no display modes", s.id),
+                )
             })?;
         p.ancho = m.ancho;
         p.alto = m.alto;
@@ -1130,7 +1197,10 @@ mod pruebas {
         p.activa = false;
         p.principal = false;
         let err = validar(&[salida("A")], &[p]).unwrap_err();
-        assert!(err.contains("ciegas"), "{err}");
+        assert!(
+            err.contains("ciegas") || err.contains("must stay on"),
+            "{err}"
+        );
 
         // Y tampoco con dos: apagar las dos es el mismo desastre.
         let (mut a, mut b) = (peticion("A"), peticion("B"));

@@ -130,7 +130,7 @@ fn nombrar(clave: &str) -> (&'static str, &'static str, Color) {
             tema::perfil_equilibrado(),
         ),
         "performance" => (
-            t("Alto rendimiento", "Performance"),
+            t("Rendimiento", "Performance"),
             t(
                 "Máxima potencia, más consumo",
                 "Maximum power, higher usage",
@@ -884,6 +884,12 @@ impl Energia {
 
     // 0.1.0
     pub fn view(&self) -> PanelElement<'_> {
+        control::tarjeta(self.contenido(), ANCHO, MARGEN)
+    }
+
+    /// Lo de dentro, sin caja ni margen: el bloqueo pone los suyos.
+    // añadido en la 0.2.4
+    pub fn contenido(&self) -> PanelElement<'_> {
         let mut contenido = column![self.cabecera()];
         if !self.perfiles.is_empty() {
             contenido = contenido
@@ -905,7 +911,7 @@ impl Energia {
             .push(Space::new().height(Length::Fixed(SOBRE_PIE - 0.5)))
             .push(control::divisor(INTERIOR))
             .push(self.pie());
-        control::tarjeta(contenido.into(), ANCHO, MARGEN)
+        contenido.into()
     }
 }
 
