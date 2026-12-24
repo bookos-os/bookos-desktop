@@ -513,12 +513,13 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "bookos-shell",
- "greetd_ipc",
  "iced",
  "iced_graphics",
  "iced_runtime",
  "iced_tiny_skia",
  "image",
+ "serde",
+ "serde_json",
  "tiny-skia",
 ]
 
@@ -1438,17 +1439,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "greetd_ipc"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "700d2e5bfc91a042d1d531b46de245085c6a179debedf149aa97c7ca71492078"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
 
 [[package]]
 name = "guillotiere"

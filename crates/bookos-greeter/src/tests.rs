@@ -1,6 +1,6 @@
 use super::*;
+use crate::protocolo::{escribir, leer};
 
-use greetd_ipc::codec::SyncCodec;
 use iced::Color;
 use iced::futures::{StreamExt, executor::block_on};
 use iced_runtime::Action;
@@ -86,17 +86,19 @@ fn recibir(tarea: Task<Mensaje>) -> Mensaje {
 
 // 0.1.1
 fn pregunta(socket: &mut UnixStream, tipo: AuthMessageType, texto: &str) -> anyhow::Result<()> {
-    Response::AuthMessage {
-        auth_message_type: tipo,
-        auth_message: texto.into(),
-    }
-    .write_to(socket)?;
+    escribir(
+        socket,
+        &Response::AuthMessage {
+            auth_message_type: tipo,
+            auth_message: texto.into(),
+        },
+    )?;
     Ok(())
 }
 
 // 0.1.1
 fn comprobar_respuesta(socket: &mut UnixStream, esperada: Option<&str>) -> anyhow::Result<()> {
-    match Request::read_from(socket)? {
+    match leer::<Request>(socket)? {
         Request::PostAuthMessageResponse { response } => assert_eq!(response.as_deref(), esperada),
         _ => panic!("PAM recibe una respuesta a su pregunta"),
     }
@@ -105,12 +107,9 @@ fn comprobar_respuesta(socket: &mut UnixStream, esperada: Option<&str>) -> anyho
 
 // 0.1.1
 fn comenzar(socket: &mut UnixStream) -> anyhow::Result<Request> {
-    assert!(matches!(
-        Request::read_from(socket)?,
-        Request::CancelSession
-    ));
-    Response::Success.write_to(socket)?;
-    Ok(Request::read_from(socket)?)
+    assert!(matches!(leer::<Request>(socket)?, Request::CancelSession));
+    escribir(socket, &Response::Success)?;
+    leer(socket)
 }
 
 fn intro_en_el_campo(acceso: &Acceso) -> Mensaje {
@@ -162,11 +161,11 @@ fn autentica_con_varias_preguntas_y_sale_solo_tras_arrancar() -> anyhow::Result<
         comprobar_respuesta(&mut socket, Some("123456"))?;
         pregunta(&mut socket, AuthMessageType::Info, "Bienvenida")?;
         comprobar_respuesta(&mut socket, None)?;
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         assert!(
-            matches!(Request::read_from(&mut socket)?, Request::StartSession { cmd, .. } if cmd == ["/usr/local/bin/bookos-session"])
+            matches!(leer::<Request>(&mut socket)?, Request::StartSession { cmd, .. } if cmd == ["/usr/local/bin/bookos-session"])
         );
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         Ok(())
     })?;
     let _ = acceso.actualizar(Mensaje::Usuario(" eve ".into()));
@@ -233,18 +232,20 @@ fn cancela_pam_antes_de_permitir_cambiar_de_usuario() -> anyhow::Result<()> {
         ));
         pregunta(&mut socket, AuthMessageType::Secret, "Contraseña:")?;
         assert!(matches!(
-            Request::read_from(&mut socket)?,
+            leer::<Request>(&mut socket)?,
             Request::CancelSession
         ));
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         assert!(
             matches!(comenzar(&mut socket)?, Request::CreateSession { username } if username == "otra")
         );
-        Response::Error {
-            error_type: ErrorType::AuthError,
-            description: "Rechazada".into(),
-        }
-        .write_to(&mut socket)?;
+        escribir(
+            &mut socket,
+            &Response::Error {
+                error_type: ErrorType::AuthError,
+                description: "Rechazada".into(),
+            },
+        )?;
         Ok(())
     })?;
     let _ = acceso.actualizar(Mensaje::Usuario("eve".into()));
@@ -277,16 +278,18 @@ fn un_fallo_al_arrancar_mantiene_el_greeter_abierto() -> anyhow::Result<()> {
             comenzar(&mut socket)?,
             Request::CreateSession { .. }
         ));
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         assert!(matches!(
-            Request::read_from(&mut socket)?,
+            leer::<Request>(&mut socket)?,
             Request::StartSession { .. }
         ));
-        Response::Error {
-            error_type: ErrorType::Error,
-            description: "No se pudo arrancar".into(),
-        }
-        .write_to(&mut socket)?;
+        escribir(
+            &mut socket,
+            &Response::Error {
+                error_type: ErrorType::Error,
+                description: "No se pudo arrancar".into(),
+            },
+        )?;
         Ok(())
     })?;
     let _ = acceso.actualizar(Mensaje::Usuario("eve".into()));
@@ -402,22 +405,26 @@ fn una_contrasena_mala_vuelve_a_preguntar_sin_salir_del_usuario() -> anyhow::Res
             );
             pregunta(&mut socket, AuthMessageType::Secret, "Contraseña:")?;
             comprobar_respuesta(&mut socket, Some("mala"))?;
-            Response::Error {
-                error_type: ErrorType::AuthError,
-                description: "Rechazada".into(),
-            }
-            .write_to(&mut socket)?;
+            escribir(
+                &mut socket,
+                &Response::Error {
+                    error_type: ErrorType::AuthError,
+                    description: "Rechazada".into(),
+                },
+            )?;
         }
         // La segunda vez se rechaza la cuenta sin preguntar: ahí ya no se insiste.
         assert!(matches!(
             comenzar(&mut socket)?,
             Request::CreateSession { .. }
         ));
-        Response::Error {
-            error_type: ErrorType::AuthError,
-            description: "Bloqueada".into(),
-        }
-        .write_to(&mut socket)?;
+        escribir(
+            &mut socket,
+            &Response::Error {
+                error_type: ErrorType::AuthError,
+                description: "Bloqueada".into(),
+            },
+        )?;
         Ok(())
     })?;
     let _ = acceso.actualizar(Mensaje::Usuario("eve".into()));
@@ -452,12 +459,12 @@ fn la_huella_suelta_la_pregunta_de_pam_bookos_huella() -> anyhow::Result<()> {
         // Con la huella casada la respuesta es vacía: solo suelta la
         // conversación, el módulo ya sabe que casó.
         comprobar_respuesta(&mut socket, Some(""))?;
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         assert!(matches!(
-            Request::read_from(&mut socket)?,
+            leer::<Request>(&mut socket)?,
             Request::StartSession { .. }
         ));
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         Ok(())
     })?;
     let _ = acceso.actualizar(Mensaje::Usuario("eve".into()));
@@ -987,7 +994,7 @@ fn recuerda_el_ultimo_usuario_al_autenticar() -> anyhow::Result<()> {
         assert!(
             matches!(comenzar(&mut socket)?, Request::CreateSession { username } if username == "laura")
         );
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         Ok(())
     })?;
     let mensaje = recibir(acceso.actualizar(Mensaje::Elegir(1)));
@@ -1030,12 +1037,12 @@ fn relevo_escribe_marcador_al_iniciar_y_cede_en_efectos_reducidos() -> anyhow::R
             comenzar(&mut socket)?,
             Request::CreateSession { .. }
         ));
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         assert!(matches!(
-            Request::read_from(&mut socket)?,
+            leer::<Request>(&mut socket)?,
             Request::StartSession { .. }
         ));
-        Response::Success.write_to(&mut socket)?;
+        escribir(&mut socket, &Response::Success)?;
         Ok(())
     })?;
     acceso.relevo = true;
