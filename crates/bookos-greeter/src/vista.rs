@@ -5,23 +5,28 @@ use iced::font::Weight;
 use iced::widget::{
     Space, Stack, button, column, container, image, mouse_area, row, svg, text, text_input,
 };
-use iced::{Border, Center, Color, Element, Fill, Font, Left, Padding, Right};
+use iced::{Border, Center, Color, Element, Fill, Font, Padding, Right, Size};
 
 use crate::sistema::{DISTRIBUCIONES, Idioma};
 use crate::usuarios::Persona;
 use crate::{
-    Acceso, CargaSesion, Estado, FaseCarga, Foco, Mensaje, Operacion, Panel, SACUDIDA, TipoEntrada,
-    lente,
+    Acceso, CargaSesion, Estado, FaseCarga, Mensaje, Operacion, Panel, SACUDIDA, TipoEntrada,
 };
 
 /// Lo que se ve mientras llega el fondo: el mismo casi negro que el compositor
 /// pone en los monitores sin imagen durante el bloqueo.
 pub const FONDO: Color = Color::from_rgb(0.015, 0.02, 0.03);
-/// Ancho de la columna de usuarios, en reposo.
-pub const ANCHO_LISTA: f32 = 220.0;
-/// Cuánto se adelanta hacia la izquierda la fila bajo el puntero.
-const SALIENTE: f32 = 40.0;
-const AVATAR_FILA: f32 = 44.0;
+/// El avatar elegido y lo que mide uno de los de al lado respecto a él.
+const AVATAR: f32 = 96.0;
+const VECINO: f32 = 0.5833;
+/// Del elegido al primero de al lado, y de ahí en adelante.
+const PRIMER_PASO: f32 = 128.0;
+const PASO: f32 = 104.0;
+const ANCHO_CAMPO: f32 = 304.0;
+const BOTON_CAMPO: f32 = 32.0;
+const ALTO_MENSAJE: f32 = 28.0;
+/// Los ocho radios de `cargando`, uno por paso, como en el bloqueo.
+const VUELTA_RUEDA: f32 = 0.9;
 const MARGEN: f32 = 28.0;
 const BOTON_ESTADO: f32 = 32.0;
 const ICONO_ESTADO: f32 = tema::ICONO_PANEL;
@@ -37,14 +42,15 @@ pub const TECLADO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 
 type Elemento<'a> = Element<'a, Mensaje>;
 
-/// Cuánto se atenúa el fondo mientras PAM comprueba el acceso. Es lo que deja
-/// leer el estado en blanco sobre el peor fondo, uno blanco: queda en gris
-/// 0,45 y el texto a 4,8:1 (calculado). Con 0,35 quedaba en 2,4:1.
-pub(crate) const ATENUADO: f32 = 0.55;
-
-// 0.1.1
-fn blanco(a: f32) -> Color {
-    Color { a, ..Color::WHITE }
+/// Una cuenta de la fila, ya colocada.
+pub struct Puesta {
+    pub cual: usize,
+    /// El centro, desde la izquierda de la pantalla.
+    pub centro: f32,
+    pub lado: f32,
+    alfa: f32,
+    /// Cuánto se ve su nombre: el de la elegida va aparte, más grande.
+    nombre: f32,
 }
 
 /// Tinta adaptada al tema actual sobre las superficies (`fondo_campo`), igual que `bloqueo.rs`.
@@ -52,9 +58,10 @@ fn tinta_campo(a: f32) -> Color {
     tema::alfa(bloqueo::tinta_campo(), a)
 }
 
-/// Fondo traslúcido adaptado al tema actual (`bloqueo::fondo_campo`).
-fn fondo_campo(a: f32) -> Color {
-    tema::alfa(bloqueo::fondo_campo(), a)
+/// El color de aviso de un error, legible sobre las superficies de cada tema.
+// añadido en la 0.2.4 -- los mismos que el bloqueo
+fn rojo_aviso() -> Color {
+    tema::hex(if tema::es_claro() { 0xb3141b } else { 0xff8a8a })
 }
 
 // 0.1.1
@@ -308,82 +315,41 @@ fn sin_fondo() -> button::Style {
     }
 }
 
-/// Un pictograma blanco con la misma sombra que [`rotulo`], por lo mismo.
+/// El avatar de una cuenta: su foto o su inicial en los tonos de su acento.
 // 0.1.1
-fn con_sombra<'a>(icono: &Icono, lado: f32, alfa: f32, u: f32) -> Elemento<'a> {
-    let caida = u.round().max(1.0);
-    let capa = |color: Color, arriba: f32| {
-        container(pictograma(icono, lado, lado, Some(color))).padding(Padding {
-            top: arriba,
-            bottom: caida - arriba,
-            ..Padding::ZERO
-        })
+// modificado en la 0.2.4 -- sin aro: en la fila, quién está elegido lo dice el tamaño
+fn avatar<'a>(persona: &Persona, lado: f32, alfa: f32) -> Elemento<'a> {
+    // La miniatura mide 128: por encima se vería ampliada.
+    let foto = if lado > 128.0 {
+        &persona.foto
+    } else {
+        &persona.miniatura
     };
-    Stack::new()
-        .push(capa(
-            Color {
-                a: 0.35 * alfa,
-                ..Color::BLACK
-            },
-            caida,
-        ))
-        .push(capa(blanco(alfa), 0.0))
-        .into()
-}
-
-/// Texto blanco con una sombra debajo. Va sobre el fondo de pantalla sin
-/// píldora que lo separe, y con un fondo claro el blanco solo no se lee.
-// 0.1.1
-fn rotulo<'a>(texto: String, cuerpo: f32, fuente: Font, alfa: f32) -> Elemento<'a> {
-    let capa = move |color: Color| text(texto.clone()).size(cuerpo).font(fuente).color(color);
-    let caida = (cuerpo / 16.0).max(1.0);
-    Stack::new()
-        .push(
-            container(capa(Color {
-                a: 0.45 * alfa,
-                ..Color::BLACK
-            }))
-            .padding(Padding {
-                top: caida,
-                left: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-            }),
-        )
-        .push(container(capa(blanco(alfa))).padding(Padding {
-            bottom: caida,
-            ..Padding::ZERO
-        }))
-        .into()
-}
-
-// 0.1.1
-fn avatar<'a>(
-    foto: Option<&image::Handle>,
-    sin_foto: Elemento<'a>,
-    lado: f32,
-    relleno: Color,
-    aro: (f32, Color),
-    alfa: f32,
-) -> Elemento<'a> {
-    let dentro = match foto {
-        Some(foto) => image(foto.clone())
+    if let Some(foto) = foto {
+        return image(foto.clone())
             .width(lado)
             .height(lado)
             .opacity(alfa)
-            .into(),
-        None => sin_foto,
-    };
+            .into();
+    }
+    let acento = persona.acento();
+    let inicial = text(persona.inicial())
+        .size((lado * 0.4).round())
+        .font(peso(Weight::Semibold))
+        .color(tema::alfa(bloqueo::tono_claro(acento), alfa));
+    disco(inicial.into(), lado, tema::alfa(bloqueo::tono_oscuro(acento), alfa))
+}
+
+// añadido en la 0.2.4
+fn disco<'a>(dentro: Elemento<'a>, lado: f32, relleno: Color) -> Elemento<'a> {
     container(dentro)
         .center_x(lado)
         .center_y(lado)
-        .clip(true)
         .style(move |_| container::Style {
-            background: Some(tema::alfa(relleno, relleno.a * alfa).into()),
+            background: Some(relleno.into()),
             border: Border {
                 radius: (lado / 2.0).into(),
-                width: aro.0,
-                color: tema::alfa(aro.1, aro.1.a * alfa),
+                ..Default::default()
             },
             ..Default::default()
         })
@@ -405,11 +371,6 @@ fn separador_panel<'a>(ancho: f32, u: f32, alfa: f32) -> Elemento<'a> {
 }
 
 impl Acceso {
-    // 0.1.1
-    fn persona(&self) -> Option<&Persona> {
-        self.personas.iter().find(|p| p.cuenta == self.usuario)
-    }
-
     // 0.1.1
     fn paleta(&self) -> Option<crate::usuarios::Paleta> {
         self.personas.get(self.de)?.apariencia.paleta
@@ -447,18 +408,19 @@ impl Acceso {
         if let Some(carga) = &self.carga_sesion {
             return self.carga(carga);
         }
-        let [reloj_avance, entrada, estado_avance] = self.entradas();
+        let [reloj_avance, nombre, estado_avance, campo] = self.entradas();
         let mut capas = Stack::new().width(Fill).height(Fill);
-        if let Some(fondo) = self.fondo_en_losas() {
-            capas = capas.push(fondo);
-        }
-        capas = capas
-            .push(self.reloj(reloj_avance))
-            .push(if self.en_lista() {
-                self.lista_de_usuarios(entrada)
-            } else {
-                self.bloque_de_acceso(entrada, None)
-            });
+        // Siempre hay capa de fondo, aunque aún no se haya leído la foto: iced
+        // reconoce los widgets por su puesto, y si aparecía después el campo
+        // pasaba a ser otro y perdía el foco. Al encender el equipo la foto
+        // llega tarde y lo tecleado se perdía.
+        // modificado en la 0.2.4
+        capas = capas.push(
+            self.fondo_en_losas()
+                .unwrap_or_else(|| Space::new().into()),
+        );
+        capas = capas.push(self.reloj(reloj_avance));
+        capas = self.centro(capas, campo, nombre, None);
         capas = capas.push(self.fila_de_estado(estado_avance));
         let abierto = self.menu_avance();
         if abierto > 0.001 {
@@ -506,43 +468,34 @@ impl Acceso {
     // añadido en la 0.2.4
     fn fondo_en_losas(&self) -> Option<Elemento<'_>> {
         let fondo = self.fondo.as_ref()?;
+        let Some((previo, desde)) = &self.fondo_previo else {
+            return Some(losas(fondo, 1.0));
+        };
+        let Some(desde) = desde else {
+            return Some(losas(previo, 1.0));
+        };
+        let llegado = tema::C_ENTRADA.eval(tema::avance(desde.elapsed(), tema::D_TEMA));
         Some(
-            column(fondo.losas.iter().map(|fila| {
-                row(fila.iter().map(|(losa, ancho, alto)| {
-                    image(losa.clone())
-                        .width(*ancho)
-                        .height(*alto)
-                        .filter_method(image::FilterMethod::Nearest)
-                        .into()
-                }))
-                .into()
-            }))
-            .into(),
+            Stack::new()
+                .push(losas(previo, 1.0))
+                .push(losas(fondo, llegado))
+                .into(),
         )
     }
 
-    /// Mientras se inicia la sesión: la interfaz se va —la entrada del greeter
-    /// al revés, en vez de desaparecer de golpe— y queda el fondo, atenuado y
-    /// con el estado encima. Al confirmar PAM se oscurece hasta negro, que es
-    /// como lo recoge el compositor.
+    /// Mientras se inicia la sesión quedan quien entra y su fondo; lo demás se
+    /// va como vino. Al confirmar PAM se oscurece hasta negro, que es como lo
+    /// recoge el compositor, o en el relevo se queda el fondo solo.
     // modificado en la 0.2.4 -- el fondo en vez del emblema con la barra sobre negro
     // modified 0.2.4 -- al confirmar el prototipo se retira el velo sobre el fondo compartido
+    // modificado en la 0.2.4 -- sin atenuar: el velo del fondo ya deja leer el estado
     fn carga<'a>(&'a self, carga: &CargaSesion) -> Elemento<'a> {
         let ida = tema::C_ENTRADA.eval(tema::avance(carga.desde.elapsed(), tema::D_TARJETA));
-        let espera = ATENUADO * ida;
         let confirmado = carga.progreso_confirmado(std::time::Instant::now());
-        let velo = if self.relevo {
-            espera * (1.0 - confirmado)
-        } else {
-            espera + (1.0 - espera) * confirmado
-        };
+        let iniciando = matches!(self.estado, Estado::Ocupado(Operacion::Iniciar))
+            || matches!(carga.fase, FaseCarga::ArranquePendiente | FaseCarga::Cediendo);
         let estado = match &self.estado {
-            Estado::Ocupado(Operacion::Iniciar) => {
-                self.idioma.t("Iniciando sesión…", "Signing in…")
-            }
-            _ if matches!(carga.fase, FaseCarga::ArranquePendiente | FaseCarga::Cediendo) => {
-                self.idioma.t("Iniciando sesión…", "Signing in…")
-            }
+            _ if iniciando => self.idioma.t("Iniciando sesión…", "Signing in…"),
             Estado::Aviso(aviso) => aviso.as_str(),
             _ => self.idioma.t("Comprobando el acceso…", "Checking sign-in…"),
         };
@@ -550,25 +503,34 @@ impl Acceso {
         if let Some(fondo) = self.fondo_en_losas() {
             capas = capas.push(fondo);
         }
-        let queda = (1.0 - ida) * (1.0 - confirmado);
-        capas = capas
-            .push(
-                container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+        if let Some(limpio) = &self.fondo_limpio
+            && confirmado > 0.0
+        {
+            capas = capas.push(losas(limpio, confirmado));
+        }
+        let queda = 1.0 - ida;
+        if queda > 0.002 {
+            capas = capas
+                .push(self.reloj(queda))
+                .push(self.fila_de_estado(queda));
+        }
+        // Con el negro por encima de todo no hace falta desvanecer también lo
+        // que tapa; en el relevo no hay negro y se va solo.
+        let visible = if self.relevo { 1.0 - confirmado } else { 1.0 };
+        capas = self.centro(capas, queda, visible, Some((estado, ida * visible)));
+        if !self.relevo && confirmado > 0.0 {
+            capas = capas.push(container(Space::new().width(Fill).height(Fill)).style(
+                move |_| container::Style {
                     background: Some(
                         Color {
-                            a: velo,
+                            a: confirmado,
                             ..Color::BLACK
                         }
                         .into(),
                     ),
                     ..Default::default()
-                }),
-            )
-            .push(self.bloque_de_acceso(queda, Some((estado, ida * (1.0 - confirmado)))));
-        if queda > 0.002 {
-            capas = capas
-                .push(self.reloj(queda))
-                .push(self.fila_de_estado(queda));
+                },
+            ));
         }
         container(capas)
             .style(|_| container::Style {
@@ -578,14 +540,175 @@ impl Acceso {
             .into()
     }
 
+    /// Lo que ocupa el reloj, para medir la foto de detrás.
+    // añadido en la 0.2.4
+    pub(crate) fn zona_reloj(&self) -> (f32, f32, f32, f32) {
+        let (u, config) = (self.escala, self.config());
+        let es = self.idioma == Idioma::Es;
+        let ancho = bloqueo::ancho_reloj(&config, &self.hora, &self.fecha, es, u)
+            .min(self.pantalla.width);
+        (
+            (self.pantalla.width - ancho) * config.reloj_x,
+            self.pantalla.height * config.reloj_y,
+            ancho,
+            bloqueo::alto_reloj(&config) * u,
+        )
+    }
+
+    /// La altura del centro de los avatares. La fila va donde el diseño, salvo
+    /// que el reloj (apilado, o escrito en palabras) llegue hasta ahí.
+    // añadido en la 0.2.4
+    pub(crate) fn centro_fila(&self) -> f32 {
+        let (u, config, alto) = (self.escala, self.config(), self.pantalla.height);
+        let bajo_el_reloj = alto * config.reloj_y
+            + (bloqueo::alto_reloj(&config) + 24.0 + AVATAR / 2.0) * u;
+        (alto * 0.685)
+            .max(bajo_el_reloj)
+            .min(alto - 232.0 * u)
+            .round()
+    }
+
+    /// Dónde cae cada cuenta con la fila como está ahora mismo.
+    // añadido en la 0.2.4
+    pub(crate) fn fila_puesta(&self) -> Vec<Puesta> {
+        let (u, posicion) = (self.escala, self.fila.valor());
+        let medio = self.pantalla.width / 2.0;
+        (0..self.personas.len())
+            .filter_map(|cual| {
+                let d = cual as f32 - posicion;
+                let lejos = d.abs().min(1.0);
+                let corrido = PRIMER_PASO * lejos + PASO * (d.abs() - 1.0).max(0.0);
+                // A píxeles pares: el centro no baila medio píxel al crecer.
+                let lado = (AVATAR * (1.0 - (1.0 - VECINO) * lejos) * u / 2.0).round() * 2.0;
+                let centro = (medio + corrido * d.signum() * u).round();
+                let alfa = (6.0 - d.abs()).clamp(0.0, 1.0);
+                let cabe = centro - PASO / 2.0 * u >= 0.0
+                    && centro + PASO / 2.0 * u <= self.pantalla.width;
+                (alfa > 0.0 && cabe).then_some(Puesta {
+                    cual,
+                    centro,
+                    lado,
+                    alfa,
+                    nombre: (2.0 * lejos - 1.0).max(0.0) * alfa,
+                })
+            })
+            .collect()
+    }
+
+    /// Una superficie del material puesto, con su trozo de cristal detrás. El
+    /// sitio se calcula con el tamaño final porque el alto de un menú no se
+    /// sabe hasta maquetarlo.
+    // añadido en la 0.2.4
+    fn superficie<'a>(
+        &'a self,
+        contenido: Elemento<'a>,
+        radio: f32,
+        (opaco, velo): (Color, Color),
+        alfa: f32,
+        sitio: impl Fn(Size) -> (f32, f32) + 'a,
+    ) -> Elemento<'a> {
+        let con_cristal = tema::cristal() && self.fondo.as_ref().is_some_and(|f| f.con_cristal());
+        let caja = container(contenido).style(move |_| container::Style {
+            background: (!con_cristal).then(|| tema::alfa(opaco, opaco.a * alfa).into()),
+            border: Border {
+                radius: radio.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        // Por el material y no por si ya hay foto: envolver el campo a mitad le
+        // quitaría el foco (ver `vista`). Sin foto, `vidrio` no da trozo.
+        if !tema::cristal() {
+            return caja.into();
+        }
+        Stack::new()
+            .push(caja)
+            .push_under(iced::widget::responsive(move |tamano| {
+                match self.vidrio(sitio(tamano), tamano, radio, velo) {
+                    Some(trozo) => image(trozo)
+                        .width(tamano.width)
+                        .height(tamano.height)
+                        .filter_method(image::FilterMethod::Nearest)
+                        .opacity(alfa)
+                        .into(),
+                    None => Space::new().into(),
+                }
+            }))
+            .into()
+    }
+
+    /// El trozo se guarda: iced reconoce las imágenes por su identificador, y
+    /// uno nuevo por fotograma se volvería a convertir cada vez.
+    // añadido en la 0.2.4
+    fn vidrio(
+        &self,
+        (x, y): (f32, f32),
+        tamano: Size,
+        radio: f32,
+        velo: Color,
+    ) -> Option<image::Handle> {
+        let px = |v: f32| (v * self.densidad).round();
+        let medidas = (px(tamano.width) as u32, px(tamano.height) as u32);
+        if medidas.0 == 0 || medidas.1 == 0 {
+            return None;
+        }
+        let radio = px(radio);
+        let clave = (
+            (px(x) as i32, px(y) as i32),
+            medidas,
+            radio as u32,
+            velo.into_rgba8(),
+        );
+        let mut guardados = self.vidrios.borrow_mut();
+        if let Some((_, trozo)) = guardados.iter().find(|(c, _)| *c == clave) {
+            return Some(trozo.clone());
+        }
+        let trozo = self
+            .fondo
+            .as_ref()?
+            .vidrio(clave.0, medidas, radio, velo)?;
+        // Campo, mensaje, disco y menú, con sitio para el que se está yendo.
+        if guardados.len() >= 6 {
+            guardados.remove(0);
+        }
+        guardados.push((clave, trozo.clone()));
+        Some(trozo)
+    }
+
+    /// Los colores del campo y de lo que va suelto con él: opaco y velo.
+    // añadido en la 0.2.4
+    fn material_campo(&self) -> (Color, Color) {
+        let bloque = tema::superficie_en_tarjeta();
+        if tema::es_claro() || !tema::cristal() {
+            let opaco = if tema::es_claro() {
+                tema::card()
+            } else {
+                bloque
+            };
+            (opaco, tema::material_fondo(tema::card()))
+        } else {
+            // Un escalón por encima del bloque: con su tono justo, el campo no
+            // se distinguía de una foto oscura.
+            let claro = tema::mezclar(bloque, tema::tinta(), 0.12);
+            (bloque, tema::alfa(claro, 0.6))
+        }
+    }
+
+    /// Los de los menús.
+    // añadido en la 0.2.4
+    fn material_menu(&self) -> (Color, Color) {
+        (tema::card(), tema::material_fondo(tema::card()))
+    }
+
     /// La posición elegida para Meta+L debe sobrevivir también al salir de la sesión.
     // modificado en la 0.2.4 -- el reloj se dibuja en el mismo componente que el bloqueo
+    // modificado en la 0.2.4 -- con tinta oscura si la foto de detrás es clara
     // 0.1.1
     fn reloj(&self, alfa: f32) -> Elemento<'_> {
         let (u, config) = (self.escala, self.config());
         column![
             alto(self.pantalla.height * config.reloj_y + (1.0 - alfa) * 22.0 * u),
-            bloqueo::reloj(
+            bloqueo::reloj_con_tinta(
                 &config,
                 &self.hora,
                 &self.fecha,
@@ -593,6 +716,7 @@ impl Acceso {
                 self.acento(),
                 (self.pantalla.width, u),
                 alfa,
+                self.tintas.reloj,
             ),
         ]
         .into()
@@ -608,6 +732,7 @@ impl Acceso {
         let u = self.escala;
         let alto_boton = BOTON_ESTADO * u;
         let activo = self.panel_abierto == Some(cual) && self.menu.destino() > 0.0;
+        let tinta = bloqueo::tinta_foto(self.tintas.estado);
         let caja = if circular {
             container(contenido)
                 .center_x(alto_boton)
@@ -622,7 +747,7 @@ impl Acceso {
             .on_press(Mensaje::AbrirPanel(Some(cual)))
             .style(move |_, estado| button::Style {
                 background: (activo || estado != button::Status::Active)
-                    .then(|| blanco(0.18).into()),
+                    .then(|| tema::alfa(tinta, 0.18).into()),
                 border: Border {
                     radius: (alto_boton / 2.0).into(),
                     ..Default::default()
@@ -636,44 +761,42 @@ impl Acceso {
     fn fila_de_estado(&self, alfa: f32) -> Elemento<'_> {
         let u = self.escala;
         let lado = ICONO_ESTADO * u;
+        let base = bloqueo::tinta_foto(self.tintas.estado);
+        let tinta = tema::alfa(base, alfa);
         let etiqueta = |texto: &str| {
-            rotulo(
-                texto.to_string(),
-                (13.0 * u).round(),
-                peso(Weight::Semibold),
-                alfa,
-            )
+            text(texto.to_string())
+                .size((13.0 * u).round())
+                .font(peso(Weight::Semibold))
+                .color(tinta)
         };
+        let dibujo = |icono: &Icono, color| pictograma(icono, lado, lado, Some(color));
 
         let mut fila = row![].spacing(6.0 * u).align_y(Center);
         if let Some(distribucion) = &self.teclado {
             fila = fila.push(
                 self.boton_estado(
-                    row![
-                        etiqueta(distribucion),
-                        con_sombra(&self.tecla, lado, alfa, u)
-                    ]
-                    .spacing(6.0 * u)
-                    .align_y(Center)
-                    .into(),
+                    row![etiqueta(distribucion), dibujo(&self.tecla, tinta)]
+                        .spacing(6.0 * u)
+                        .align_y(Center)
+                        .into(),
                     Panel::Idioma,
                     false,
                 ),
             );
         }
-        if let Some((icono, (ancho, alto), cifra, tinta)) = &self.bateria {
-            let cifra: Elemento<'_> = if *tinta == Color::WHITE {
-                etiqueta(cifra)
-            } else {
-                text(cifra)
-                    .size((13.0 * u).round())
-                    .font(peso(Weight::Semibold))
-                    .color(tema::alfa(*tinta, alfa))
-                    .into()
+        if let Some((icono, cifra, _)) = &self.bateria {
+            // El color va dentro del dibujo: sin teñir, el alfa hay que dárselo.
+            let pila: Elemento<'_> = match icono {
+                Icono::Svg(pila) => svg(pila.clone())
+                    .width(28.0 * u)
+                    .height(28.0 * u)
+                    .opacity(alfa)
+                    .into(),
+                Icono::Raster(_) => pictograma(icono, 28.0 * u, 28.0 * u, None),
             };
             fila = fila.push(
                 self.boton_estado(
-                    row![pictograma(icono, ancho * u, alto * u, None), cifra]
+                    row![pila, etiqueta(cifra)]
                         .spacing(5.0 * u)
                         .align_y(Center)
                         .into(),
@@ -686,16 +809,12 @@ impl Acceso {
             Some(Network {
                 kind: Link::Cable,
                 up: true,
-            }) => propio("panel/cable", lado, blanco(alfa)),
-            Some(Network { up: true, .. }) => con_sombra(&self.wifi, lado, alfa, u),
-            _ => con_sombra(&self.wifi, lado, 0.35 * alfa, u),
+            }) => propio("panel/cable", lado, tinta),
+            Some(Network { up: true, .. }) => dibujo(&self.wifi, tinta),
+            _ => dibujo(&self.wifi, tema::alfa(base, 0.45 * alfa)),
         };
         fila = fila.push(self.boton_estado(icono_red, Panel::Red, true));
-        fila = fila.push(self.boton_estado(
-            con_sombra(&self.encendido, lado, alfa, u),
-            Panel::Energia,
-            true,
-        ));
+        fila = fila.push(self.boton_estado(dibujo(&self.encendido, tinta), Panel::Energia, true));
         container(fila)
             .width(Fill)
             .align_x(Right)
@@ -714,43 +833,34 @@ impl Acceso {
             Panel::Bateria => (self.menu_de_bateria(alfa), ANCHO_PANEL),
             Panel::Red => (self.menu_de_red(alfa), ANCHO_PANEL),
         };
-        let borde = tema::borde();
-        let color_borde = tema::alfa(borde, borde.a * alfa);
-        let tarjeta = container(contenido)
-            .width(ancho * u)
-            .padding(if escritorio { MARGEN_PANEL * u } else { 0.0 })
-            .clip(true)
-            .style(move |_| {
-                if escritorio {
-                    container::Style {
-                        background: Some(tema::alfa(tema::card(), alfa).into()),
-                        border: Border {
-                            radius: (tema::R_POPOVER * u).into(),
-                            width: u.round().max(1.0),
-                            color: color_borde,
-                        },
-                        ..Default::default()
-                    }
-                } else {
-                    container::Style {
-                        background: Some(fondo_campo(0.94 * alfa).into()),
-                        border: Border {
-                            radius: (tema::R_TARJETA * u).into(),
-                            width: if tema::es_claro() { u.round() } else { 0.0 },
-                            color: color_borde,
-                        },
-                        ..Default::default()
-                    }
-                }
-            });
+        let radio = if escritorio {
+            tema::R_POPOVER
+        } else {
+            tema::R_TARJETA
+        } * u;
+        let derecha = (MARGEN - (BOTON_ESTADO - ICONO_ESTADO) / 2.0) * u;
+        let arriba = (MARGEN + BOTON_ESTADO + 6.0) * u;
+        let tarjeta = self.superficie(
+            container(contenido)
+                .width(ancho * u)
+                .padding(if escritorio { MARGEN_PANEL * u } else { 0.0 })
+                .clip(true)
+                .into(),
+            radio,
+            self.material_menu(),
+            alfa,
+            // Con el menú en su sitio: baja 18 al abrirse, y rehacer el cristal
+            // en cada fotograma por eso no se nota y cuesta.
+            move |t| (self.pantalla.width - derecha - t.width, arriba),
+        );
         // El clic dentro de la tarjeta no debe cerrar el emergente.
         let protegida = mouse_area(tarjeta).on_press(Mensaje::Fotograma);
         container(protegida)
             .width(Fill)
             .align_x(Right)
             .padding(Padding {
-                top: ((MARGEN + BOTON_ESTADO + 6.0 - (1.0 - avance) * 18.0) * u).max(0.0),
-                right: (MARGEN - (BOTON_ESTADO - ICONO_ESTADO) / 2.0) * u,
+                top: (arriba - (1.0 - avance) * 18.0 * u).round().max(0.0),
+                right: derecha,
                 ..Padding::ZERO
             })
             .into()
@@ -1822,8 +1932,7 @@ impl Acceso {
             background: Some(tema::card().into()),
             border: Border {
                 radius: (34.0 * u).into(),
-                width: u.round(),
-                color: tema::borde(),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -1848,223 +1957,315 @@ impl Acceso {
         .into()
     }
 
+    /// Lo que va en el centro: la fila de cuentas, el nombre de la elegida, su
+    /// campo y el mensaje. `vivo` es el alfa de lo que se va al entrar, y
+    /// `visible` el de quien entra.
     // 0.1.1
-    fn lista_de_usuarios(&self, entrada: f32) -> Elemento<'_> {
+    // modificado en la 0.2.4 -- una sola pantalla en vez de la lista y luego el acceso
+    fn centro<'a>(
+        &'a self,
+        mut capas: Stack<'a, Mensaje, iced::Theme, iced::Renderer>,
+        vivo: f32,
+        visible: f32,
+        carga: Option<(&'a str, f32)>,
+    ) -> Stack<'a, Mensaje, iced::Theme, iced::Renderer> {
         let u = self.escala;
-        let (filas, k, arriba) = self.lista();
-        let foco = match self.foco {
-            Foco::Ninguno => None,
-            Foco::Puntero(y) => Some(y),
-            Foco::Fila(i) => {
-                Some(i as f32 * (lente::ALTO + lente::HUECO) * k + lente::ALTO * k / 2.0)
-            }
+        let base = bloqueo::tinta_foto(self.tintas.acceso);
+        let caida = if carga.is_some() {
+            0.0
+        } else {
+            ((1.0 - vivo) * 22.0 * u).round()
         };
-        let puestas = lente::disponer(filas, foco, k, self.fuerza.valor());
-        let primera = puestas.first().map_or(0.0, |fila| fila.0);
-        let mut lista = column![].spacing(lente::HUECO * k).align_x(Left);
-        for (i, (_, escala)) in puestas.into_iter().enumerate() {
-            // La fila señalada se sale hacia la izquierda y las vecinas la
-            // siguen a medias: la lista se curva como el canto de una rueda
-            // que gira bajo el puntero.
-            let sangria = (SALIENTE * k * (1.0 - lente::cercania(escala))).round();
-            lista = lista.push(row![
-                Space::new().width(sangria),
-                self.fila(i, escala * k, entrada)
-            ]);
+        let centro = self.centro_fila() + caida;
+        // Al entrar, el elegido no se va con los demás.
+        let quieto = if carga.is_some() { visible } else { vivo };
+
+        if self.manual {
+            let lado = (AVATAR * u).round();
+            let (opaco, velo) = self.material_campo();
+            let glifo = container(propio(
+                "usuario-simple",
+                44.0 * u,
+                tinta_campo(quieto),
+            ))
+            .center_x(lado)
+            .center_y(lado);
+            let sitio = move |t: Size| ((self.pantalla.width - t.width) / 2.0, centro - lado / 2.0);
+            capas = capas.push(
+                container(self.superficie(glifo.into(), lado / 2.0, (opaco, velo), quieto, sitio))
+                    .width(Fill)
+                    .align_x(Center)
+                    .padding(Padding::ZERO.top(centro - lado / 2.0)),
+            );
+        } else {
+            let puestas = self.fila_puesta();
+            let mut avatares = row![].height((AVATAR * u).round()).align_y(Center);
+            let mut nombres = row![];
+            let (mut x, mut x_nombre) = (0.0, 0.0);
+            for puesta in &puestas {
+                let persona = &self.personas[puesta.cual];
+                let suyo = if puesta.cual == self.señalada {
+                    quieto
+                } else {
+                    vivo
+                };
+                let izquierda = puesta.centro - puesta.lado / 2.0;
+                avatares = avatares
+                    .push(Space::new().width((izquierda - x).max(0.0)))
+                    .push(
+                        mouse_area(avatar(persona, puesta.lado, puesta.alfa * suyo))
+                            .interaction(iced::mouse::Interaction::Pointer),
+                    );
+                x = izquierda + puesta.lado;
+
+                let alfa = puesta.nombre * vivo;
+                if alfa <= 0.01 {
+                    continue;
+                }
+                let ancho = (PASO * u).round();
+                let izquierda = puesta.centro - ancho / 2.0;
+                let mut rotulo = column![
+                    // Dos líneas: la tercera llega a la altura del campo.
+                    text(bookos_shell::recortar_texto(&persona.nombre, PASO * 1.7, 13.0))
+                        .size((13.0 * u).round())
+                        .font(peso(Weight::Medium))
+                        .align_x(Center)
+                        .color(tema::alfa(base, alfa)),
+                ]
+                .width(ancho)
+                .align_x(Center);
+                if self.abiertas.contains(&persona.cuenta) {
+                    rotulo = rotulo.push(
+                        text(self.idioma.t("Sesión abierta", "Signed in"))
+                            .size((12.0 * u).round())
+                            .color(tema::alfa(base, alfa)),
+                    );
+                }
+                nombres = nombres
+                    .push(Space::new().width((izquierda - x_nombre).max(0.0)))
+                    .push(container(rotulo).max_height(52.0 * u).clip(true));
+                x_nombre = izquierda + ancho;
+            }
+            capas = capas
+                .push(column![alto(centro - AVATAR / 2.0 * u), avatares])
+                .push(column![alto(centro + 36.0 * u), nombres]);
         }
-        let mut capa = column![
-            alto(arriba + primera + (1.0 - entrada) * 22.0 * u),
-            // La columna no se centra por su contenido: una fila que crece
-            // movería a las demás de lado. Ancho fijo y filas a la izquierda.
-            // El saliente se reserva a los dos lados para que la lista en
-            // reposo siga centrada.
-            row![
-                container(lista).width((ANCHO_LISTA + SALIENTE) * k),
-                Space::new().width(SALIENTE * k),
-            ],
+
+        let nombre = match (&self.estado, self.personas.get(self.señalada)) {
+            (_, Some(persona)) if !self.manual => persona.nombre.as_str(),
+            (Estado::Usuario, _) => self.idioma.t("Otro usuario", "Other user"),
+            _ => self.usuario.as_str(),
+        };
+        let ancho = 400.0 * u;
+        let bajo_nombre = centro + (66.0 + 27.0 + 13.0) * u;
+        let alto_campo = bloqueo::ALTO_CAMPO * u;
+        let mut col = column![
+            alto(centro + 66.0 * u),
+            // Alto fijo: un nombre más alto por sus tildes no puede mover el campo.
+            container(
+                text(nombre)
+                    .size((20.0 * u).round())
+                    .font(peso(Weight::Bold))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(tema::alfa(base, visible * quieto)),
+            )
+            .height(27.0 * u)
+            .center_y(27.0 * u)
+            .max_width(ancho)
+            .clip(true),
+            alto(13.0 * u),
         ]
         .width(Fill)
         .align_x(Center);
-        if let Some(error) = &self.error {
-            capa = capa.push(alto(10.0 * u)).push(self.pildora_aviso(
-                error,
-                Some(tema::rojo()),
-                entrada,
-            ));
+        if let Some((texto, alfa)) = carga {
+            let tinta = tema::alfa(base, alfa);
+            col = col.push(
+                container(
+                    row![
+                        self.rueda_de_carga(18.0 * u, tinta),
+                        text(texto)
+                            .size((14.0 * u).round())
+                            .font(peso(Weight::Medium))
+                            .color(tinta),
+                    ]
+                    .spacing(10.0 * u)
+                    .align_y(Center),
+                )
+                .center_y(alto_campo),
+            );
+            if vivo <= 0.002 {
+                return capas.push(col);
+            }
+            // El campo se va por debajo del texto que llega a su sitio.
+            return capas
+                .push(
+                    column![alto(bajo_nombre), self.acceso(vivo, bajo_nombre)]
+                        .width(Fill)
+                        .align_x(Center),
+                )
+                .push(col);
         }
-        capa.into()
+        col = col
+            .push(self.acceso(vivo, bajo_nombre))
+            .push(alto(12.0 * u))
+            .push(self.mensaje(vivo, bajo_nombre + alto_campo + 12.0 * u));
+        capas = capas.push(col);
+        if !self.personas.is_empty() {
+            capas = capas.push(self.otro_usuario(vivo));
+        }
+        capas
     }
 
-    /// Avatar y nombre sueltos sobre el fondo, como en la ventana de acceso de
-    /// macOS. `s` ya trae la escala de pantalla y el aumento de la lente.
-    // 0.1.1
-    fn fila(&self, i: usize, s: f32, alfa: f32) -> Elemento<'_> {
-        let persona = self.personas.get(i);
-        // A píxeles enteros: la lente pasa por decenas de tamaños intermedios y
-        // cada cuerpo de letra distinto es una tanda nueva de glifos que
-        // rasterizar y guardar. Así son como mucho quince, y nítidos.
-        let lado = (AVATAR_FILA * s).round();
-        let cuerpo = (15.0 * s).round();
-        let acento = self.acento();
-        let sin_foto = match persona {
-            Some(persona) => text(persona.iniciales())
-                .size((lado * 0.38).round())
-                .font(peso(Weight::Semibold))
-                .color(blanco(alfa))
-                .into(),
-            None => propio("teclado", (lado * 0.5).round(), blanco(alfa)),
-        };
-        let con_teclado = matches!(self.foco, Foco::Fila(fila) if fila == i);
-        let aro = if con_teclado {
-            ((2.0 * self.escala).round(), acento)
+    /// Lo que se usa para entrar: el campo o, si no hay nada que escribir, un
+    /// botón.
+    // añadido en la 0.2.4
+    fn acceso(&self, alfa: f32, y: f32) -> Elemento<'_> {
+        if !self.manual && matches!(self.estado, Estado::Usuario) {
+            self.boton_principal(alfa)
         } else {
-            (self.escala.round(), blanco(0.35))
+            self.campo(alfa, y)
+        }
+    }
+
+    /// Con la sesión abierta se vuelve a ella; si greetd rechazó la cuenta sin
+    /// preguntar nada, se reintenta.
+    // añadido en la 0.2.4
+    fn boton_principal(&self, alfa: f32) -> Elemento<'_> {
+        let u = self.escala;
+        let acento = self.acento();
+        let tinta = tema::alfa(self.tinta_de_acento(), alfa);
+        let rotulo = if self.sesion_abierta() {
+            self.idioma.t("Volver a tu sesión", "Return to your session")
+        } else {
+            self.idioma.t("Intentar de nuevo", "Try again")
         };
-        let otro = self.idioma.t("Otro usuario", "Other user");
-        let nombre = persona.map_or(otro, |p| p.nombre.as_str());
-        let contenido = row![
-            avatar(
-                persona.and_then(|p| p.miniatura.as_ref()),
-                sin_foto,
-                lado,
-                tema::alfa(acento, 0.55),
-                aro,
-                alfa
+        let alto_boton = bloqueo::ALTO_CAMPO * u;
+        button(
+            container(
+                text(rotulo)
+                    .size((14.0 * u).round())
+                    .font(peso(Weight::Semibold))
+                    .color(tinta),
+            )
+            .center_x(Fill)
+            .center_y(alto_boton),
+        )
+        .padding(0)
+        .width(ANCHO_CAMPO * u)
+        .on_press(Mensaje::Continuar)
+        .style(move |_, estado| button::Style {
+            background: Some(
+                tema::alfa(
+                    if estado == button::Status::Active {
+                        acento
+                    } else {
+                        tema::mezclar(acento, Color::WHITE, 0.10)
+                    },
+                    alfa,
+                )
+                .into(),
             ),
-            rotulo(
-                bookos_shell::recortar_texto(nombre, ANCHO_LISTA - AVATAR_FILA - 12.0, 15.0),
-                cuerpo,
-                peso(Weight::Semibold),
-                alfa
-            ),
-        ]
-        .spacing((12.0 * s).round())
-        .align_y(Center);
-        button(container(contenido).center_y(Fill))
-            .padding(0)
-            .height(lente::ALTO * s)
-            .on_press(Mensaje::Elegir(i))
-            .style(|_, _| sin_fondo())
+            border: Border {
+                radius: (alto_boton / 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+
+    // añadido en la 0.2.4
+    fn otro_usuario(&self, alfa: f32) -> Elemento<'_> {
+        let u = self.escala;
+        let base = bloqueo::tinta_foto(self.tintas.esquina);
+        let tinta = tema::alfa(base, alfa);
+        let (icono, rotulo, mensaje) = if self.manual {
+            (
+                "chevron-izquierda",
+                self.idioma.t("Volver", "Back"),
+                Mensaje::VolverALaFila,
+            )
+        } else {
+            (
+                "usuario-simple-mas",
+                self.idioma.t("Otro usuario", "Other user"),
+                Mensaje::Elegir(self.personas.len()),
+            )
+        };
+        let boton = button(
+            container(
+                row![
+                    propio(icono, 20.0 * u, tinta),
+                    text(rotulo)
+                        .size((14.0 * u).round())
+                        .font(peso(Weight::Semibold))
+                        .color(tinta),
+                ]
+                .spacing(10.0 * u)
+                .align_y(Center),
+            )
+            .center_y(44.0 * u),
+        )
+        .padding([0.0, 12.0 * u])
+        .on_press(mensaje)
+        .style(move |_, estado| button::Style {
+            background: (estado != button::Status::Active)
+                .then(|| tema::alfa(base, 0.14).into()),
+            border: Border {
+                radius: (tema::R_CONTROL * u).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        column![Space::new().height(Fill), boton]
+            // 50 hasta el icono: el relleno del botón se sale hacia fuera.
+            .padding(Padding::ZERO.left(38.0 * u).bottom(32.0 * u))
             .into()
     }
 
-    // 0.1.1
-    // modificado en la 0.2.4 -- el progreso empieza junto al punto donde se confirma el acceso
-    fn bloque_de_acceso<'a>(&'a self, entrada: f32, carga: Option<(&'a str, f32)>) -> Elemento<'a> {
-        let (u, config) = (self.escala, self.config());
-        let persona = self.persona().filter(|_| !self.manual);
-        // El estado ocupa el hueco bajo el campo durante todo el fundido.
-        let posicion = if carga.is_some() { 1.0 } else { entrada };
-        let lado = (config.avatar_tamano * u * (0.90 + 0.10 * posicion)).round();
-        let acento = self.acento();
-        let sin_foto = match persona {
-            Some(persona) => text(persona.iniciales())
-                .size(lado * 0.34)
-                .font(peso(Weight::Semibold))
-                .color(tema::alfa(bloqueo::tono_claro(acento), entrada))
-                .into(),
-            None => propio("teclado", lado * 0.4, blanco(entrada)),
+    /// El giro va dentro del SVG: `svg.rotation` no vale con tiny-skia, que saca
+    /// el tamaño de la matriz ya girada y encoge el dibujo hasta perderlo.
+    // añadido en la 0.2.4
+    fn rueda_de_carga<'a>(&self, lado: f32, tinta: Color) -> Elemento<'a> {
+        let paso = match (&self.carga_sesion, tema::efectos_reducidos()) {
+            (Some(carga), false) => {
+                (carga.desde.elapsed().as_secs_f32() / VUELTA_RUEDA * 8.0) as u32 % 8
+            }
+            _ => 0,
         };
-        let otro = self.idioma.t("Otro usuario", "Other user");
-        let nombre = match (persona, &self.estado) {
-            (Some(persona), _) => persona.nombre.as_str(),
-            (None, Estado::Usuario) => otro,
-            (None, _) => self.usuario.as_str(),
-        };
-        // Volver a la lista es pulsar en quien eres, como en macOS. Con PAM a
-        // medias no se ofrece: la cancelación tendría que esperar igual.
-        let volver = (!self.personas.is_empty() && !matches!(self.estado, Estado::Ocupado(_)))
-            .then_some(Mensaje::Cancelar);
-        let sacudida = self.sacudida();
-        // El reloj apilado o escrito en palabras también tiene que dejar sitio al avatar.
-        let bajo_el_reloj =
-            self.pantalla.height * config.reloj_y + (bloqueo::alto_reloj(&config) + 24.0) * u;
-        let arriba =
-            (self.pantalla.height * (config.acceso_y + config.avatar_dy)).max(bajo_el_reloj);
-        let aviso = match carga {
-            Some((texto, alfa)) => self.pildora_aviso(texto, None, alfa),
-            None => self.mensaje(entrada),
-        };
-        let mut col = column![
-            alto(arriba + (1.0 - posicion) * 30.0 * u),
-            button(avatar(
-                persona.and_then(|p| p.foto.as_ref()),
-                sin_foto,
-                lado,
-                bloqueo::tono_oscuro(acento),
-                ((2.0 * u).round(), tema::alfa(tema::tinta(), 0.35)),
-                entrada
-            ))
-            .padding(0)
-            .on_press_maybe(volver.clone())
-            .style(|_, _| sin_fondo()),
-        ]
-        .width(Fill)
-        .align_x(Center);
-        if config.nombre || self.manual || self.personas.len() > 1 {
-            col = col.push(alto(8.0 * u)).push(
-                button(
-                    text(nombre)
-                        .size(15.0 * u)
-                        .font(peso(Weight::Semibold))
-                        .color(blanco(entrada)),
-                )
-                .padding(0)
-                .on_press_maybe(volver.clone())
-                .style(|_, _| sin_fondo()),
-            );
+        let rueda = include_str!("../../bookos-shell/assets/iconos/cargando.svg")
+            .replacen("<g ", &format!("<g transform=\"rotate({} 12 12)\"><g ", paso * 45), 1)
+            .replacen("</g>", "</g></g>", 1);
+        svg(svg::Handle::from_memory(rueda.into_bytes()))
+            .width(lado)
+            .height(lado)
+            .opacity(tinta.a)
+            .style(move |_, _| svg::Style {
+                color: Some(Color { a: 1.0, ..tinta }),
+            })
+            .into()
+    }
+
+    // añadido en la 0.2.4
+    fn tinta_de_acento(&self) -> Color {
+        let (acento, sobre) = (self.acento(), self.sobre_acento());
+        if tema::contraste(sobre, acento) >= 4.5 {
+            sobre
+        } else if tema::contraste(Color::WHITE, acento) >= 4.5 {
+            Color::WHITE
+        } else {
+            Color::BLACK
         }
-        col = col
-            .push(alto(16.0 * u))
-            .push(self.campo(entrada))
-            .push(alto(10.0 * u))
-            .push(container(aviso).width(bloqueo::CAMPO * u).align_x(Center));
-        if self.personas.len() > 1
-            && let Some(accion_volver) = volver
-        {
-            col = col.push(alto(10.0 * u)).push(
-                button(
-                    container(
-                        text(self.idioma.t("Cambiar de usuario", "Switch user"))
-                            .size(12.0 * u)
-                            .font(peso(Weight::Medium))
-                            .color(tinta_campo(0.88 * entrada)),
-                    )
-                    .padding([5.0 * u, 12.0 * u]),
-                )
-                .padding(0)
-                .on_press(accion_volver)
-                .style(move |_, estado| button::Style {
-                    background: Some(
-                        fondo_campo(
-                            if estado != button::Status::Active {
-                                0.92
-                            } else {
-                                0.72
-                            } * entrada,
-                        )
-                        .into(),
-                    ),
-                    border: Border {
-                        radius: (tema::R_PILL * u).into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
-        }
-        let ancho = (bloqueo::CAMPO * u).max(lado).min(self.pantalla.width);
-        let espacio = self.pantalla.width - ancho;
-        let izquierda = (espacio * config.avatar_x + sacudida).clamp(0.0, espacio);
-        row![Space::new().width(izquierda), container(col).width(ancho)].into()
     }
 
     // 0.1.1
-    fn campo(&self, alfa: f32) -> Elemento<'_> {
+    // modificado en la 0.2.4 -- sin borde: el error lo dicen el mensaje y la sacudida
+    fn campo(&self, alfa: f32, y: f32) -> Elemento<'_> {
         let u = self.escala;
         let acento = self.acento();
         let tinta = tinta_campo(alfa);
-        let comprobando = matches!(self.estado, Estado::Ocupado(Operacion::Autenticar));
+        let comprobando = matches!(self.estado, Estado::Ocupado(Operacion::Autenticar))
+            && !self.escribible();
         let estilo = move |_: &iced::Theme, estado| text_input::Style {
             background: Color::TRANSPARENT.into(),
             border: Border::default(),
@@ -2085,7 +2286,7 @@ impl Acceso {
                     &self.usuario,
                 )
                 .id("usuario")
-                .size(15.0 * u)
+                .size(14.0 * u)
                 .padding(0)
                 .on_input(Mensaje::Usuario)
                 .on_submit(Mensaje::Continuar)
@@ -2093,8 +2294,14 @@ impl Acceso {
                 .into(),
                 !self.usuario.trim().is_empty(),
             ),
-            Estado::Pregunta { tipo, .. } => {
-                let secreta = matches!(tipo, TipoEntrada::Secreta);
+            _ if self.escribible() => {
+                let secreta = !matches!(
+                    self.estado,
+                    Estado::Pregunta {
+                        tipo: TipoEntrada::Visible,
+                        ..
+                    }
+                );
                 es_secreta = secreta;
                 let con_puntos = secreta && !self.mostrar_respuesta;
                 let ocultar = con_puntos && !self.respuesta.is_empty();
@@ -2121,7 +2328,7 @@ impl Acceso {
                     )
                     .id("respuesta")
                     .secure(secreta && !self.mostrar_respuesta)
-                    .size(15.0 * u)
+                    .size(14.0 * u)
                     .padding(0)
                     .on_input(Mensaje::Respuesta)
                     .on_submit(Mensaje::Continuar)
@@ -2130,9 +2337,9 @@ impl Acceso {
                     !self.respuesta.is_empty(),
                 )
             }
-            Estado::Aviso(_) | Estado::Ocupado(_) => (Space::new().width(Fill).into(), false),
+            _ => (Space::new().width(Fill).into(), false),
         };
-        let caben = ((bloqueo::CAMPO - 120.0) / (bloqueo::PUNTO + 6.0)) as usize;
+        let caben = ((ANCHO_CAMPO - 120.0) / (bloqueo::PUNTO + 6.0)) as usize;
         let dentro: Elemento<'_> = if (es_secreta && !self.mostrar_respuesta)
             || (comprobando && self.ultimo_escritos > 0)
         {
@@ -2216,30 +2423,13 @@ impl Acceso {
         } else {
             dentro
         };
-        let borde = match self.estado {
-            Estado::Aviso(_) | Estado::Ocupado(_) => Some(tinta_campo(0.35)),
-            _ if self.error.is_some() => Some(tema::rojo()),
-            _ => None,
-        };
-        let ancho_borde = if (listo || comprobando) && self.error.is_none() {
-            1.0
-        } else {
-            2.0
-        };
-        let (lado_boton, alto_campo) = (bloqueo::BOTON * u, bloqueo::ALTO_CAMPO * u);
-        let sobre_acento = self.sobre_acento();
-        let tinta_flecha = if tema::contraste(sobre_acento, acento) >= 4.5 {
-            sobre_acento
-        } else if tema::contraste(Color::WHITE, acento) >= 4.5 {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        };
+        let (lado_boton, alto_campo) = (BOTON_CAMPO * u, bloqueo::ALTO_CAMPO * u);
+        let tinta_flecha = self.tinta_de_acento();
         let boton = button(
             container(pictograma(
                 &self.flecha,
-                18.0 * u,
-                18.0 * u,
+                16.0 * u,
+                16.0 * u,
                 Some(tema::alfa(tinta_flecha, alfa)),
             ))
             .center_x(lado_boton)
@@ -2295,111 +2485,110 @@ impl Acceso {
             Space::new().width(lado_boton).into()
         };
         fila_campo = fila_campo.push(derecha);
-        container(fila_campo)
-            .width(bloqueo::CAMPO * u)
+        let ancho = ANCHO_CAMPO * u;
+        let caja = container(fila_campo)
+            .width(ancho)
             .height(alto_campo)
-            .padding(Padding::ZERO.left(20.0 * u).right(4.0 * u))
-            .center_y(alto_campo)
-            .style(move |_| bloqueo::estilo_campo(borde, ancho_borde, alfa, u))
-            .into()
+            .padding(Padding::ZERO.left(20.0 * u).right(6.0 * u))
+            .center_y(alto_campo);
+        let izquierda = ((self.pantalla.width - ancho) / 2.0).round();
+        let campo = self.superficie(
+            caja.into(),
+            alto_campo / 2.0,
+            self.material_campo(),
+            alfa,
+            move |_| (izquierda, y),
+        );
+        // La sacudida va en el relleno de una fila del ancho de la pantalla: el
+        // cristal se mueve con el campo, y en 520 ms no se nota que no cambia.
+        row![
+            Space::new().width((izquierda + self.sacudida()).round().max(0.0)),
+            campo
+        ]
+        .width(Fill)
+        .into()
     }
 
-    /// Píldora de estado bajo el campo, igual que `bloqueo::aviso`.
-    fn pildora_aviso<'a>(&self, texto: &str, senal: Option<Color>, alfa: f32) -> Elemento<'a> {
+    /// El único mensaje bajo el campo: con dos a la vez no se sabía a cuál
+    /// atender.
+    // 0.1.1
+    // modificado en la 0.2.0 -- la pregunta de pam_bookos_huella invita a poner el dedo
+    // modificado en la 0.2.4 -- solo cuando hay algo que decir, y nunca dos
+    fn mensaje(&self, alfa: f32, y: f32) -> Elemento<'_> {
         let u = self.escala;
-        let alto_pildora = bloqueo::ALTO_MENSAJE * u;
-        let fondo = bloqueo::fondo_campo();
-        if texto.is_empty() {
-            return Space::new().height(alto_pildora).into();
-        }
-        let mut fila = row![].spacing(7.0 * u).align_y(Center);
-        if let Some(color) = senal {
-            fila = fila.push(
-                container(Space::new().width(7.0 * u).height(7.0 * u)).style(move |_| {
-                    container::Style {
-                        background: Some(tema::alfa(color, alfa).into()),
-                        border: Border {
-                            radius: (3.5 * u).into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                }),
-            );
+        let alto_pildora = ALTO_MENSAJE * u;
+        let (texto, icono) = match (&self.error, &self.estado) {
+            (Some(error), _) => (error.as_str(), Some(("aviso", rojo_aviso()))),
+            _ if self.caps_lock && !matches!(self.estado, Estado::Usuario) => (
+                self.idioma
+                    .t("Bloq Mayús está activado", "Caps Lock is on"),
+                Some(("bloq-mayusculas", tinta_campo(1.0))),
+            ),
+            (_, Estado::Usuario) if self.sesion_abierta() => {
+                // Sin píldora: no es un aviso, es cómo está la cuenta.
+                return container(
+                    text(
+                        self.idioma
+                            .t("Tu sesión sigue abierta", "Your session is still open"),
+                    )
+                    .size((13.0 * u).round())
+                    .font(peso(Weight::Medium))
+                    .color(tema::alfa(
+                        bloqueo::tinta_foto(self.tintas.acceso),
+                        alfa,
+                    )),
+                )
+                .center_y(alto_pildora)
+                .into();
+            }
+            (
+                _,
+                Estado::Pregunta {
+                    texto,
+                    tipo: TipoEntrada::Visible,
+                },
+            ) => (texto.as_str(), None),
+            (_, Estado::Aviso(aviso)) => (aviso.as_str(), None),
+            _ => return Space::new().height(alto_pildora).into(),
+        };
+        let mut fila = row![].spacing(8.0 * u).align_y(Center);
+        if let Some((nombre, color)) = icono {
+            fila = fila.push(propio(nombre, 14.0 * u, tema::alfa(color, alfa)));
         }
         fila = fila.push(
-            text(texto.to_string())
-                .size(13.0 * u)
+            text(texto)
+                .size((13.0 * u).round())
+                .font(peso(Weight::Medium))
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .color(tinta_campo(alfa)),
         );
-        container(fila)
-            .padding([4.5 * u, 12.0 * u])
-            .style(move |_| container::Style {
-                background: Some(tema::alfa(fondo, fondo.a * alfa).into()),
-                border: Border {
-                    radius: (alto_pildora / 2.0).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .into()
+        let caja = container(fila)
+            .max_width(400.0 * u)
+            .padding([5.0 * u, 14.0 * u]);
+        self.superficie(
+            caja.into(),
+            alto_pildora / 2.0,
+            self.material_campo(),
+            alfa,
+            move |t| ((self.pantalla.width - t.width) / 2.0, y),
+        )
     }
+}
 
-    // 0.1.1
-    // modificado en la 0.2.0 -- la pregunta de pam_bookos_huella invita a poner el dedo
-    // modificado en la 0.2.4 -- píldora con fondo y punto indicador, igual que `bloqueo.rs`
-    fn mensaje(&self, alfa: f32) -> Elemento<'_> {
-        let u = self.escala;
-        let (texto, senal) = match (&self.error, &self.estado) {
-            (Some(error), _) => (error.as_str(), Some(tema::rojo())),
-            (None, Estado::Usuario) => (
-                self.idioma
-                    .t("Escribe tu nombre de usuario", "Enter your username"),
-                None,
-            ),
-            (None, Estado::Pregunta { texto, .. }) if texto == crate::PREGUNTA_HUELLA => (
-                self.idioma.t(
-                    "Escribe tu contraseña o pon el dedo",
-                    "Enter your password or use your fingerprint",
-                ),
-                None,
-            ),
-            (
-                None,
-                Estado::Pregunta {
-                    tipo: TipoEntrada::Secreta,
-                    ..
-                },
-            ) => ("", None),
-            (None, Estado::Pregunta { texto, .. }) => (texto.as_str(), None),
-            (None, Estado::Aviso(aviso)) => (aviso.as_str(), None),
-            (None, Estado::Ocupado(Operacion::Autenticar)) => {
-                (self.idioma.t("Comprobando…", "Checking…"), None)
-            }
-            (None, Estado::Ocupado(Operacion::Iniciar)) => (
-                self.idioma.t("Entrando en BookOS…", "Signing in…"),
-                None,
-            ),
-            (None, Estado::Ocupado(Operacion::Cancelar)) => {
-                (self.idioma.t("Cancelando…", "Cancelling…"), None)
-            }
-        };
-        let principal = self.pildora_aviso(texto, senal, alfa);
-        if self.caps_lock {
-            column![
-                principal,
-                alto(4.0 * u),
-                self.pildora_aviso(
-                    self.idioma
-                        .t("Bloq Mayús está activado", "Caps Lock is on"),
-                    Some(tema::amarillo()),
-                    alfa,
-                ),
-            ]
-            .into()
-        } else {
-            principal
-        }
-    }
+/// Las losas de un fondo. Con `alfa` por debajo de 1 cada una se mezcla con lo
+/// que tiene debajo, que es bastante más caro que copiarla.
+// añadido en la 0.2.4
+fn losas(fondo: &crate::usuarios::Fondo, alfa: f32) -> Elemento<'_> {
+    column(fondo.losas.iter().map(|fila| {
+        row(fila.iter().map(|(losa, ancho, alto)| {
+            image(losa.clone())
+                .width(*ancho)
+                .height(*alto)
+                .filter_method(image::FilterMethod::Nearest)
+                .opacity(alfa)
+                .into()
+        }))
+        .into()
+    }))
+    .into()
 }

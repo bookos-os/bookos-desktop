@@ -34,6 +34,7 @@ fn base(clase: Clase) -> Estado {
         subtitulo: "La Habitación Roja".into(),
         posicion_ms: 78_000,
         duracion_ms: 214_000,
+        transferencia: Default::default(),
         restante_ms: 154_000,
         volumen: 65,
         nivel: 0.7,
@@ -219,8 +220,13 @@ fn pinta_varias_a_escala(
         ..Config::default()
     };
     let mut shell = Shell::con_config(1646, escala, config);
+    let varias = estados.len() > 1;
     for estado in estados {
         shell.publicar_actividad(estado);
+    }
+    if varias {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        shell.avanzar_relevo_actividad();
     }
     for (x, y) in clics {
         shell.actividad_pulsar(*x, *y);
@@ -392,6 +398,54 @@ fn main() {
             ],
             &[],
         );
+        let mut shell = Shell::con_config(
+            1646,
+            ESCALA,
+            Config {
+                tema,
+                ..Config::default()
+            },
+        );
+        shell.publicar_actividad(base(Clase::Player));
+        shell.alternar_actividad();
+        for _ in 0..5 {
+            shell.tecla_actividad(&bookos_shell::TeclaPulsada::Tabulador);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        shell.avanzar_relevo_actividad();
+        let (w, h) = shell
+            .actividad_buffer_size()
+            .expect("reproductor publicado");
+        let mut buf = vec![0; (w * h * 4) as usize];
+        shell.draw_actividad(&mut buf);
+        volcar(&format!("foco-{etiqueta}"), &buf, w, h);
+
+        use bookos_shell::actividad::Transferencia;
+        for (nombre, resultado) in [
+            ("completa", Transferencia::Completada),
+            ("cancelada", Transferencia::Cancelada),
+            ("error", Transferencia::Error),
+            ("varias", Transferencia::EnCurso(3)),
+        ] {
+            let mut e = transferencia();
+            e.app_id = "com.bookos.explorer".into();
+            e.transferencia = resultado;
+            if !matches!(resultado, Transferencia::EnCurso(_)) {
+                e.subtitulo.clear();
+                pinta(
+                    &format!("archivos-{nombre}-compacta-{etiqueta}"),
+                    tema,
+                    e.clone(),
+                    &[],
+                );
+            }
+            pinta(
+                &format!("archivos-{nombre}-{etiqueta}"),
+                tema,
+                e,
+                &[(180.0, 55.0)],
+            );
+        }
         for (nombre, estado) in [
             ("transferencia", transferencia()),
             ("clase", clase()),

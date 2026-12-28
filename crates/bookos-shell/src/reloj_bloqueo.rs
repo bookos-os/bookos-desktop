@@ -55,7 +55,7 @@ pub fn vista<'a, Mensaje: 'a>(
 
 /// Lo ancho que sale el bloque: la más larga de sus líneas y su holgura.
 // añadido en la 0.2.4 -- aparte de `vista_con_tinta` para saber qué trozo de foto tapa
-pub(crate) fn ancho_bloque(
+pub fn ancho_bloque(
     config: &Bloqueo,
     hora: &str,
     fecha: &str,
@@ -102,7 +102,7 @@ pub(crate) fn ancho_bloque(
 /// lleva un tono algo más claro que la fecha, que es más fina.
 // añadido en la 0.2.4
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn vista_con_tinta<'a, Mensaje: 'a>(
+pub fn vista_con_tinta<'a, Mensaje: 'a>(
     config: &Bloqueo,
     hora: &str,
     fecha: &str,

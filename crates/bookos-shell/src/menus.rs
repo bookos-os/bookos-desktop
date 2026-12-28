@@ -796,7 +796,8 @@ pub(crate) fn informacion(esc: &Escritorio) -> Option<crate::emergente::dialogo:
 /// La vista rápida: imágenes y la primera página de un PDF se ven; un texto,
 /// sus primeras líneas; lo demás, el icono en grande con su tipo.
 // añadido en la 0.2.3
-pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<crate::emergente::dialogo::Dialogo> {
+// modified 0.2.4 -- aquí solo se apunta qué enseñar; el archivo lo lee `PedidoVista::leer`
+pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<PedidoVista> {
     let mut sel = esc.seleccionados();
     let (Some(e), None) = (sel.next(), sel.next()) else {
         return None;
@@ -805,9 +806,67 @@ pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<crate::emergente::dialogo
         return None;
     }
     let peso = std::fs::metadata(&e.ruta).map_or(0, |m| m.len());
-    let detalle = format!("{} · {}", tipo_legible(e), tamano_legible(peso));
-    let ext = e
-        .ruta
+    Some(PedidoVista {
+        ruta: e.ruta.clone(),
+        nombre: e.nombre.clone(),
+        detalle: format!("{} · {}", tipo_legible(e), tamano_legible(peso)),
+        peso,
+        icono: e.icono().cloned(),
+    })
+}
+
+/// Lo que hay que leer para la vista rápida.
+// añadido en la 0.2.4
+pub struct PedidoVista {
+    ruta: std::path::PathBuf,
+    nombre: String,
+    detalle: String,
+    peso: u64,
+    icono: Option<crate::icono::Icono>,
+}
+
+/// La vista rápida ya leída, a falta de abrirla.
+// añadido en la 0.2.4
+pub struct VistaLeida {
+    nombre: String,
+    detalle: String,
+    imagen: Option<(Vec<u8>, u32, u32)>,
+    texto: Option<String>,
+    icono: Option<crate::icono::Icono>,
+}
+
+impl VistaLeida {
+    pub(crate) fn dialogo(self) -> crate::emergente::dialogo::Dialogo {
+        crate::emergente::dialogo::Dialogo::vista(
+            &self.nombre,
+            &self.detalle,
+            self.imagen,
+            self.texto.as_deref(),
+            self.icono,
+        )
+    }
+}
+
+impl PedidoVista {
+    /// Lee el archivo. Fuera del hilo que pinta: una foto de 32 MB o un PDF
+    /// complicado tardan lo que quieran, y ahí dentro paraban el escritorio.
+    // añadido en la 0.2.4
+    pub fn leer(self) -> VistaLeida {
+        let (imagen, texto) = leer_archivo(&self.ruta, self.peso);
+        VistaLeida {
+            nombre: self.nombre,
+            detalle: self.detalle,
+            imagen,
+            texto,
+            icono: self.icono,
+        }
+    }
+}
+
+type Pixeles = (Vec<u8>, u32, u32);
+
+fn leer_archivo(ruta: &std::path::Path, peso: u64) -> (Option<Pixeles>, Option<String>) {
+    let ext = ruta
         .extension()
         .map(|x| x.to_string_lossy().to_lowercase())
         .unwrap_or_default();
@@ -823,13 +882,15 @@ pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<crate::emergente::dialogo
     let imagen = match ext.as_str() {
         // Los mismos códecs que ya trae el crate `image` del shell.
         "png" | "jpg" | "jpeg" | "webp" if peso <= 32 * 1024 * 1024 => {
-            std::fs::read(&e.ruta).ok().and_then(|b| decodificar(&b))
+            std::fs::read(ruta).ok().and_then(|b| decodificar(&b))
         }
         // La primera página con `pdftoppm` (poppler), a 720 px de ancho: lo
-        // que cabe en el diálogo a escala 2.
-        "pdf" if peso <= 64 * 1024 * 1024 => std::process::Command::new("pdftoppm")
+        // que cabe en el diálogo a escala 2. Con `timeout`, para que uno que
+        // no acaba enseñe el icono y no se quede el proceso para siempre.
+        "pdf" if peso <= 64 * 1024 * 1024 => std::process::Command::new("timeout")
+            .args(["5", "pdftoppm"])
             .args(["-png", "-f", "1", "-l", "1", "-scale-to", "720", "--"])
-            .arg(&e.ruta)
+            .arg(ruta)
             .output()
             .ok()
             .filter(|s| s.status.success())
@@ -841,15 +902,9 @@ pub(crate) fn vista_rapida(esc: &Escritorio) -> Option<crate::emergente::dialogo
         | "ini"
             if peso < 1_000_000 =>
         {
-            std::fs::read_to_string(&e.ruta).ok()
+            std::fs::read_to_string(ruta).ok()
         }
         _ => None,
     };
-    Some(crate::emergente::dialogo::Dialogo::vista(
-        &e.nombre,
-        &detalle,
-        imagen,
-        texto.as_deref(),
-        e.icono().cloned(),
-    ))
+    (imagen, texto)
 }

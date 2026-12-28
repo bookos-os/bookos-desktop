@@ -29,6 +29,7 @@ use iced_tiny_skia::Renderer;
 pub mod accesible;
 pub mod actividad;
 mod apps;
+pub use apps::lanzador_para_notificacion;
 pub mod bloqueo;
 mod reloj_bloqueo;
 pub mod captura;
@@ -121,7 +122,8 @@ pub use emergente::mantener_despierto;
 pub use emergente::recortar_texto;
 pub use emergente::t;
 mod menus;
-pub use apps::{LanzadorMime, poner_al_iniciar, visor_imagenes};
+pub use menus::{PedidoVista, VistaLeida};
+pub use apps::{LanzadorMime, hay_zenith, poner_al_iniciar, visor_imagenes};
 /// El icono ya cargado de una aplicación. Sale al exterior porque el conmutador
 /// lo arma el compositor, que conoce las ventanas pero no el tema de iconos.
 pub use dock::MARGEN_REALCE as DOCK_MARGEN_REALCE;
@@ -415,7 +417,7 @@ pub enum Accion {
     /// Retirar varias a la vez: la ✕ de una pila o de un grupo de la misma app.
     // añadido en la 0.2.1
     CerrarNotificaciones(Vec<u32>),
-    /// Activar un botón ofrecido por una notificación.
+    /// `default` abre el aviso. Las demás claves son botones ofrecidos por la aplicación.
     NotificacionAccion {
         id: u32,
         clave: String,
@@ -479,6 +481,9 @@ pub enum Accion {
     /// compositor es quien lo sabe aplicar a la isla y a los avisos.
     // añadido en la 0.2.0
     NoMolestar(bool),
+    /// «No molestar» durante un rato, desde las duraciones de esa píldora.
+    // añadido en la 0.2.4
+    NoMolestarDurante(std::time::Duration),
     /// Reprogramar las alarmas de inactividad al cambiar el inhibidor del shell.
     MantenerDespierto,
     PerfilEnergia(&'static str),
@@ -605,6 +610,7 @@ impl Accion {
                 | Self::MantenerDespierto
                 // Un conmutador del centro: se mira el estado y se sigue.
                 | Self::NoMolestar(_)
+                | Self::NoMolestarDurante(_)
                 | Self::PerfilEnergia(_)
                 | Self::Actividad(_)
                 // Anclar arrastrando **no** cierra el launchpad: la mano está
@@ -942,10 +948,15 @@ pub fn es_de_la_app(actividad: &str, ventana: &str) -> bool {
     mismo_programa(actividad, ventana) || nombre(actividad) == nombre(ventana)
 }
 
-/// El binario de una app sin `.desktop` (el Monitor del sistema publica como
-/// `com.bookos.systemmonitor` y se instala como `bookos-system-monitor` sin
-/// fichero de lanzador). Se busca en el `PATH` con la misma comparación que la
-/// ventana. Solo corre al pulsar «Abrir», no al pintar.
+fn lanzador_actividad(app_id: &str) -> Option<apps::App> {
+    if app_id == "com.bookos.systemmonitor" {
+        return apps::por_app_id("bookos-system-monitor");
+    }
+    let cola = app_id.rsplit('.').next().unwrap_or(app_id);
+    apps::por_app_id(app_id).or_else(|| apps::por_app_id(&format!("bookos-{cola}")))
+}
+
+/// En instalaciones sin lanzador se busca el binario solo al pulsar «Abrir».
 // añadido en la 0.2.2
 fn programa_de_actividad(app_id: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
@@ -1871,6 +1882,7 @@ impl Shell {
                     subtitulo: elegido.subtitulo.clone(),
                     posicion_ms: elegido.posicion_ms,
                     duracion_ms: elegido.duracion_ms,
+                    transferencia: elegido.transferencia,
                     restante_ms: elegido.restante_ms,
                     pausado: elegido.pausado,
                     activo: elegido.activo,
@@ -2094,18 +2106,26 @@ impl Shell {
             .unwrap_or(0) as i32;
         let n = orden.len() as i32;
         let siguiente = (actual + paso).rem_euclid(n) as usize;
-        let desplegada = self.actividad.as_ref().is_some_and(|(a, _)| a.desplegada());
-        self.actividad_principal = Some(orden[siguiente].clone());
+        self.pasar_a_actividad(orden[siguiente].clone());
+        true
+    }
+
+    /// Cambia la actividad que se ve sin abrir ni recoger la isla: la nueva
+    /// nace en píldora, y quien elige otra desde la tarjeta quiere verla ahí.
+    // añadido en la 0.2.4
+    fn pasar_a_actividad(&mut self, app_id: String) {
+        let desplegada = self.actividad_abierta();
+        self.actividad_principal = Some(app_id);
         self.sincronizar_actividad();
         if desplegada && let Some((a, canvas)) = self.actividad.as_mut() {
             a.seguir_desplegada();
             let (w, h) = a.size();
             *canvas = Canvas::new(Size::new(w, h), self.escala);
         }
-        true
     }
 
     // 0.1.0
+    // modificado en la 0.2.4 -- elegir otra desde su icono no recoge la tarjeta
     pub fn actividad_pulsar(&mut self, x: f32, y: f32) -> Option<Accion> {
         let elegida = self
             .actividad
@@ -2113,8 +2133,7 @@ impl Shell {
             .and_then(|(a, _)| a.burbuja_en(x, y))
             .map(str::to_string);
         if let Some(app_id) = elegida {
-            self.actividad_principal = Some(app_id);
-            self.sincronizar_actividad();
+            self.pasar_a_actividad(app_id);
             return None;
         }
         let (accion, size) = {
@@ -2142,9 +2161,7 @@ impl Shell {
             actividad::ISLA_ABRIR => {
                 // La app pasa al frente: la isla vuelve a píldora para no taparla.
                 self.recoger_actividad();
-                let cola = a.app_id.rsplit('.').next().unwrap_or(&a.app_id);
-                let exec = apps::por_app_id(&a.app_id)
-                    .or_else(|| apps::por_app_id(&format!("bookos-{cola}")))
+                let exec = lanzador_actividad(&a.app_id)
                     .map(|app| app.exec)
                     .or_else(|| programa_de_actividad(&a.app_id))
                     .unwrap_or_default();
@@ -2164,6 +2181,14 @@ impl Shell {
                 Some(Accion::Lanzar("bookos-settings --page avanzadas".into()))
             }
             actividad::ISLA_OCULTAR => {
+                if self.actividades.get(&a.app_id).is_some_and(|e| {
+                    e.clase == actividad::Clase::Transfer
+                        && !matches!(e.transferencia, actividad::Transferencia::EnCurso(_))
+                }) {
+                    // Otra copia puede empezar antes de que expire el resultado anterior.
+                    self.cerrar_actividad(&a.app_id);
+                    return None;
+                }
                 self.actividades_ocultas.insert(a.app_id);
                 self.actividad_principal = None;
                 self.sincronizar_actividad();
@@ -2499,10 +2524,8 @@ impl Shell {
         self.toast(id).and_then(|(t, _)| t.accion_en(x, y))
     }
 
-    /// La acción `default` del aviso, que es lo que hace pulsar su cuerpo.
-    // 0.1.0
-    pub fn toast_accion_por_defecto(&self, id: u32) -> Option<String> {
-        self.toast(id).and_then(|(t, _)| t.accion_por_defecto())
+    pub fn toast_puede_abrirse(&self, id: u32) -> bool {
+        self.toast(id).is_some_and(|(t, _)| t.puede_abrirse())
     }
 
     // 0.1.0
@@ -2733,14 +2756,32 @@ impl Shell {
     /// justo el despertar de más que este compositor evita.
     // 0.1.0
     pub fn poner_no_molestar(&mut self, enabled: bool) {
-        self.silencio = enabled.then(|| (std::time::Instant::now(), None));
-        if self.widgets.no_molestar(enabled) {
+        self.poner_silencio(enabled.then_some(None));
+    }
+
+    /// «No molestar» durante un rato; caduca solo.
+    // añadido en la 0.2.4
+    pub fn no_molestar_durante(&mut self, cuanto: std::time::Duration) {
+        self.poner_silencio(Some(Some(cuanto)));
+    }
+
+    // añadido en la 0.2.4
+    fn poner_silencio(&mut self, cuanto: Option<Option<std::time::Duration>>) {
+        self.silencio = cuanto.map(|c| (std::time::Instant::now(), c));
+        if self.widgets.no_molestar(self.silencio.is_some()) {
             self.panel.painted_once = false;
         }
-        if let Some((Emergente::Notificaciones(n), canvas)) = self.emergente.as_mut() {
-            n.poner_silencio(self.silencio);
-            n.actualizar(self.notificaciones.lista().to_vec());
-            canvas.painted_once = false;
+        match self.emergente.as_mut() {
+            Some((Emergente::Notificaciones(n), canvas)) => {
+                n.poner_silencio(self.silencio);
+                n.actualizar(self.notificaciones.lista().to_vec());
+                canvas.painted_once = false;
+            }
+            Some((Emergente::Centro(c), canvas)) => {
+                c.poner_silencio(self.silencio);
+                canvas.painted_once = false;
+            }
+            _ => {}
         }
     }
 
@@ -3051,7 +3092,7 @@ impl Shell {
             n.actualizar(self.notificaciones.lista().to_vec());
         }
         if let Emergente::Centro(c) = &mut emergente {
-            c.poner_no_molestar(self.notificaciones_silenciadas());
+            c.poner_silencio(self.silencio);
         }
         if let Emergente::Privacidad(p) = &mut emergente {
             p.actualizar(self.privacidad_usos.clone());
@@ -4864,10 +4905,11 @@ impl Shell {
 
     // 0.1.0
     // modified 0.1.1 -- suelta la caché del renderer modal al desbloquear
-    pub fn desbloquear(&mut self) {
-        self.bloqueo = None;
+    pub fn desbloquear(&mut self) -> Option<u32> {
+        let aviso = self.bloqueo.take().and_then(|(b, _)| b.aviso_para_abrir);
         self.bloqueo_capas.clear();
         self.limpiar_cache_modal();
+        aviso
     }
 
     // 0.1.0
@@ -5255,12 +5297,17 @@ impl Shell {
     }
 
     /// La vista rápida de lo seleccionado (uno solo).
+    ///
+    /// Es solo el encargo: se lee en otro hilo y se enseña con
+    /// [`Self::abrir_vista_rapida`].
     // añadido en la 0.2.4
-    pub fn abrir_vista_rapida(&mut self) {
-        let Some(d) = menus::vista_rapida(&self.escritorio) else {
-            return;
-        };
-        self.abrir(Emergente::Dialogo(d));
+    pub fn pedir_vista_rapida(&self) -> Option<menus::PedidoVista> {
+        menus::vista_rapida(&self.escritorio)
+    }
+
+    // añadido en la 0.2.4
+    pub fn abrir_vista_rapida(&mut self, vista: menus::VistaLeida) {
+        self.abrir(Emergente::Dialogo(vista.dialogo()));
     }
 
     // añadido en la 0.2.4
@@ -5792,6 +5839,7 @@ mod pruebas_actividades {
             subtitulo: "Artista".into(),
             posicion_ms: 0,
             duracion_ms: 60_000,
+            transferencia: Default::default(),
             restante_ms: 0,
             volumen: 50,
             nivel: 0.0,
@@ -5809,6 +5857,106 @@ mod pruebas_actividades {
                 portada: portada_cola,
             }],
             metricas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn la_isla_del_monitor_se_retira_al_enfocarlo_y_vuelve_al_salir() {
+        let mut shell = Shell::con_config(1280, 1.0, Config::default());
+        let mut monitor = estado(None);
+        monitor.app_id = "com.bookos.systemmonitor".into();
+        monitor.clase = Clase::Monitor;
+        shell.publicar_actividad(monitor);
+        shell.poner_app_enfocada(Some("bookos-system-monitor".into()));
+        assert!(shell.actividad_app_id().is_none());
+        shell.poner_app_enfocada(None);
+        assert_eq!(shell.actividad_app_id(), Some("com.bookos.systemmonitor"));
+    }
+
+    #[test]
+    fn la_isla_expone_el_foco_y_ajusta_el_volumen_con_flechas() {
+        let mut shell = Shell::con_config(1280, 1.0, Config::default());
+        shell.publicar_actividad(estado(None));
+        shell.alternar_actividad();
+        let origenes = accesible::Origenes {
+            isla: Some((0.0, 0.0, 440.0, 300.0)),
+            ..Default::default()
+        };
+        let arbol = shell.arbol_accesible(&origenes);
+        let deslizadores: Vec<_> = arbol
+            .actualizacion
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == accesskit::Role::Slider)
+            .collect();
+        assert_eq!(deslizadores.len(), 2);
+        let volumen = deslizadores[1].0;
+        assert!(arbol.punto_deslizador(volumen, 70.0).is_some());
+        for _ in 0..arbol.actualizacion.nodes.len() {
+            shell.tecla_actividad(&TeclaPulsada::Tabulador);
+            if shell.arbol_accesible(&origenes).actualizacion.focus == volumen {
+                break;
+            }
+        }
+        assert_eq!(
+            shell.arbol_accesible(&origenes).actualizacion.focus,
+            volumen
+        );
+        let Some(Some(Accion::Actividad(accion))) = shell.tecla_actividad(&TeclaPulsada::Derecha)
+        else {
+            panic!("el volumen admite las flechas")
+        };
+        assert_eq!(accion.nombre, "volume");
+        assert_eq!(accion.valor, "55");
+        shell.tecla_actividad(&TeclaPulsada::Escape);
+        assert!(!shell.actividad_abierta());
+        assert!(!shell.arbol_accesible(&origenes).con_foco);
+    }
+
+    #[test]
+    fn cerrar_el_resultado_de_la_isla_no_oculta_la_siguiente_copia() {
+        let mut shell = Shell::con_config(1280, 1.0, Config::default());
+        let copia = |transferencia| Estado {
+            app_id: "com.bookos.explorer".into(),
+            clase: Clase::Transfer,
+            transferencia,
+            ..estado(None)
+        };
+        shell.publicar_actividad(copia(actividad::Transferencia::Cancelada));
+        shell.alternar_actividad();
+        for _ in 0..3 {
+            shell.tecla_actividad(&TeclaPulsada::Tabulador);
+        }
+        shell.tecla_actividad(&TeclaPulsada::Intro);
+        assert!(shell.actividades.is_empty());
+        shell.publicar_actividad(copia(actividad::Transferencia::EnCurso(1)));
+        assert_eq!(shell.actividad_app_id(), Some("com.bookos.explorer"));
+    }
+
+    #[test]
+    fn una_transferencia_terminada_ya_no_se_puede_cancelar() {
+        let mut shell = Shell::con_config(1280, 1.0, Config::default());
+        let mut copia = estado(None);
+        copia.app_id = "com.bookos.explorer".into();
+        copia.clase = Clase::Transfer;
+        for (fase, accion) in [
+            (actividad::Transferencia::EnCurso(2), "cancel"),
+            (actividad::Transferencia::Completada, "open-destination"),
+        ] {
+            copia.transferencia = fase;
+            shell.publicar_actividad(copia.clone());
+            if !shell.actividad_abierta() {
+                shell.alternar_actividad();
+            }
+            for _ in 0..3 {
+                shell.tecla_actividad(&TeclaPulsada::Tabulador);
+            }
+            let Some(Some(Accion::Actividad(orden))) = shell.tecla_actividad(&TeclaPulsada::Intro)
+            else {
+                panic!("la transferencia devuelve una orden")
+            };
+            assert_eq!(orden.nombre, accion);
+            shell.recoger_actividad();
         }
     }
 
@@ -5850,6 +5998,34 @@ mod pruebas_actividades {
         assert!(!shell.actividad_abierta());
     }
 
+    /// Lo mismo eligiéndola con un clic en su icono de la columna.
+    #[test]
+    fn elegir_otra_por_su_icono_con_la_isla_abierta_la_deja_abierta() {
+        let mut shell = Shell::con_config(1280, 1.0, Config::default());
+        shell.publicar_actividad(estado(None));
+        shell.publicar_actividad(Estado {
+            app_id: "com.bookos.clock".into(),
+            clase: Clase::Timer,
+            ..estado(None)
+        });
+        assert!(shell.alternar_actividad());
+        let antes = shell.actividad_app_id().expect("hay dos publicadas").to_string();
+        let (x, y, otra) = {
+            let (isla, _) = shell.actividad.as_ref().expect("hay dos publicadas");
+            let (w, h) = isla.size();
+            (0..h as i32)
+                .flat_map(|y| (0..w as i32).map(move |x| (x as f32, y as f32)))
+                .find_map(|(x, y)| {
+                    let id = isla.burbuja_en(x, y).filter(|id| *id != antes)?;
+                    Some((x, y, id.to_string()))
+                })
+                .expect("la columna enseña la otra actividad")
+        };
+        assert!(shell.actividad_pulsar(x, y).is_none());
+        assert_eq!(shell.actividad_app_id(), Some(otra.as_str()));
+        assert!(shell.actividad_abierta(), "sigue desplegada");
+    }
+
     #[test]
     fn zenith_sale_con_las_actividades_apagadas() {
         let mut shell = Shell::con_config(1280, 1.0, Config::default());
@@ -5887,12 +6063,16 @@ fn avisos_bloqueo(lista: &[notificaciones::Notificacion]) -> Vec<bloqueo::AvisoB
         if let Some((urgente, g)) = grupos.iter_mut().find(|(_, g)| g.app == n.app) {
             *urgente |= n.critica;
             g.cuantos += 1;
-            g.llegada = g.llegada.max(n.llegada);
+            if n.llegada > g.llegada {
+                g.llegada = n.llegada;
+                g.id = n.id;
+            }
             continue;
         }
         grupos.push((
             n.critica,
             bloqueo::AvisoBloqueo {
+                id: n.id,
                 app: n.app.clone(),
                 icono: n.icono.clone(),
                 llegada: n.llegada,

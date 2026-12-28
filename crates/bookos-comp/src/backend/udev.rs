@@ -23,11 +23,14 @@ use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::Duration;
 
+use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::{FrameError, FrameFlags};
+use smithay::backend::drm::compositor::{
+    FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameResult,
+};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, Framebuffer};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::element::default_primary_scanout_output_compare;
@@ -250,11 +253,7 @@ pub fn run(
         render_formats,
     );
 
-    if let Some((_, ref estado)) = relevo
-        && let Some((cx, cy)) = estado.cursor
-    {
-        state.pointer_location = (cx, cy).into();
-    }
+    let cursor_heredado = relevo.as_ref().and_then(|(_, estado)| estado.cursor);
     if relevo_activo {
         state.fondo = crate::fondo::Fondo::cargar(&state.fondo_config);
     }
@@ -282,6 +281,21 @@ pub fn run(
         .current_mode()
         .map(|m| m.size)
         .unwrap_or_default();
+    // Sin relevo nadie ha movido aún el ratón: en (0, 0) salía en la esquina,
+    // medio fuera de la pantalla de acceso.
+    // modificado en la 0.2.4
+    state.pointer_location = cursor_heredado.map_or_else(
+        || {
+            let tam = principal
+                .output
+                .current_transform()
+                .transform_size(modo)
+                .to_f64()
+                .to_logical(escala);
+            principal.output.current_location().to_f64() + Point::from((tam.w / 2.0, tam.h / 2.0))
+        },
+        Point::from,
+    );
     // Nada más abrir KMS, muestra la pantalla de carga de BookOS mientras se
     // inicializa el shell, los shaders y el fondo del escritorio. Con relevo KMS
     // el primer commit ya pintó el fondo sin pasar por negro.
@@ -309,6 +323,7 @@ pub fn run(
                 FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
             ) && !res.is_empty
             {
+                esperar_dibujo(&res);
                 let feedback = OutputPresentationFeedback::new(&salida.output);
                 if salida.surface.queue_frame(feedback).is_ok() {
                     salida.en_vuelo = true;
@@ -2105,6 +2120,23 @@ fn proximo_vblank(salidas: &[SalidaKms], ahora: std::time::Instant) -> std::time
     mejor.unwrap_or(ahora)
 }
 
+/// Espera a que termine el dibujo cuando KMS no puede hacerlo por su cuenta.
+///
+/// Si el driver no anuncia `SYNCOBJ` e `IN_FENCE_FD`, o EGL no tiene fences
+/// nativos, el cambio de página sale sin fence y la pantalla enseña el búfer a
+/// medio pintar: cortes y cuadros negros al mover ventanas. Que llvmpipe sí
+/// tenga fences nativos no lo evita: Smithay solo los exporta, y con ello espera,
+/// cuando KMS los admite. En ese caso `needs_sync` es falso y esto no bloquea.
+// añadido en la 0.2.4
+fn esperar_dibujo<B: Buffer, F: Framebuffer, E>(resultado: &RenderFrameResult<'_, B, F, E>) {
+    if resultado.needs_sync()
+        && let PrimaryPlaneElement::Swapchain(elemento) = &resultado.primary_element
+        && let Err(err) = elemento.sync.wait()
+    {
+        tracing::warn!("no se pudo esperar al dibujo antes de encolarlo: {err}");
+    }
+}
+
 fn dibujar_salida(
     state: &mut BookosComp,
     device: &DrmDevice,
@@ -2178,6 +2210,7 @@ fn dibujar_salida(
     let periodo = intervalo_vrr.map_or(periodo_modo, |v| periodo_modo.max(v));
 
     let cronometro = std::time::Instant::now();
+    let consumo = crate::metricas::Consumo::del_hilo();
     let mut elementos = crate::backend::escena(state, renderer, &salida.output);
     let origen: Point<i32, Physical> = salida
         .output
@@ -2343,6 +2376,7 @@ fn dibujar_salida(
         );
     }
 
+    esperar_dibujo(&resultado);
     match salida.surface.queue_frame(feedback) {
         Ok(()) => {
             salida.en_vuelo = true;
@@ -2389,12 +2423,17 @@ fn dibujar_salida(
     // (`queue_frame`). Solo por encima de 30 ms, que son pocos y no ensucian
     // el registro.
     if t_render > Duration::from_millis(30) {
+        let consumo = crate::metricas::Consumo::del_hilo().desde(consumo);
         tracing::info!(
             pantalla = %nombre,
             escena_ms = t_escena.as_secs_f32() * 1000.0,
             render_frame_ms = t_render_frame.as_secs_f32() * 1000.0,
             encolar_ms = (t_render - t_render_frame).as_secs_f32() * 1000.0,
             elementos = elementos.len(),
+            usuario_ms = consumo.usuario.as_secs_f32() * 1000.0,
+            sistema_ms = consumo.sistema.as_secs_f32() * 1000.0,
+            fallos = consumo.fallos,
+            expulsiones = consumo.expulsiones,
             "fotograma lento"
         );
     }

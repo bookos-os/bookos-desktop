@@ -1043,36 +1043,11 @@ fn ejecutar_peticion(state: &mut BookosComp, peticion: Peticion) {
         Peticion::InvocarAccionNotificacion { id, clave } => {
             if clave == "inline-reply" {
                 toque_fuera(state);
-                if let Some(shell) = state.shell.as_mut() {
-                    shell.abrir_respuesta(id);
-                }
-                state.needs_redraw = true;
-            } else {
-                if !crate::notificaciones::abrir_ruta_de_notificacion(state, id) {
-                    crate::notificaciones::accion_invocada(
-                        state.bus_notificaciones.as_ref(),
-                        id,
-                        &clave,
-                    );
-                }
-                if state
-                    .shell
-                    .as_mut()
-                    .is_some_and(|s| s.cerrar_notificacion(id))
-                {
-                    crate::notificaciones::cerrada(
-                        state.bus_notificaciones.as_ref(),
-                        id,
-                        crate::notificaciones::CERRADA_POR_EL_USUARIO,
-                    );
-                }
-                if clave == "default" {
-                    toque_fuera(state);
-                }
-                state.needs_redraw = true;
-                crate::notificaciones::despertar_para_la_salida(state);
-                enviar_notificaciones(state);
             }
+            crate::keybinds::hacer(
+                state,
+                bookos_shell::Accion::NotificacionAccion { id, clave },
+            );
         }
         Peticion::MarcarNotificacionesLeidas => {
             if state

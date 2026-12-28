@@ -80,6 +80,7 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
     let serial = SERIAL_COUNTER.next_serial();
     let pulsada = estado == KeyState::Pressed;
     let tapado = pulsada && crate::salvapantallas::actividad(state);
+    let enciende = pulsada && std::mem::take(&mut state.salvapantallas.tecla_enciende);
     // Cualquier tecla, pulsada o suelta, corta la repetición: si sigue
     // Retroceso mantenido, la pulsación siguiente la vuelve a armar.
     if let Some(token) = state.repeticion_retroceso.take() {
@@ -119,8 +120,8 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
         time,
         |state, modifiers, handle| {
             let _ = modifiers;
-            // Con el salvapantallas puesto solo pasa su propio atajo, que lo
-            // quita; el resto de teclas se las queda la capa.
+            // Con el salvapantallas puesto ninguna tecla llega a lo de debajo:
+            // lo quita y se queda en la capa.
             if tapado {
                 let accion =
                     crate::keybinds::resolver(modifiers, &handle, codigo.raw()).filter(|a| {
@@ -130,7 +131,21 @@ pub(crate) fn entregar_tecla(state: &mut BookosComp, codigo: Keycode, estado: Ke
                                 | crate::keybinds::Accion::SalvapantallasOtro
                         )
                     });
+                // Puesto con el atajo sigue aquí. Lo quita cualquier tecla menos
+                // los modificadores: Meta lo quitaría y la S que viene detrás lo
+                // volvería a poner.
+                if accion.is_none() && !handle.modified_sym().is_modifier_key() {
+                    crate::salvapantallas::retirar(state);
+                }
                 return FilterResult::Intercept(accion);
+            }
+            // La tecla que enciende la pantalla solo la enciende: pulsada a
+            // ciegas acababa escrita en la contraseña del bloqueo. Los atajos y
+            // las teclas de volumen o brillo sí valen a oscuras.
+            if enciende
+                && crate::keybinds::resolver(modifiers, &handle, codigo.raw()).is_none()
+            {
+                return FilterResult::Intercept(None);
             }
             let bloqueado = state.shell.as_ref().is_some_and(|s| s.esta_bloqueado());
             // Con el cuentagotas, igual que con la captura: Esc lo quita, su
@@ -984,7 +999,13 @@ pub fn handle<B: InputBackend>(state: &mut BookosComp, event: InputEvent<B>) {
     state.metricas.entrada(ahora);
     crate::atenuacion::actividad(state);
     state.idle_notifier_state.notify_activity(&state.seat);
+    let a_oscuras = !state.dpms_encendido;
     crate::backend::despertar_dpms(state);
+    if let InputEvent::Keyboard { event } = &event
+        && event.state() == KeyState::Pressed
+    {
+        state.salvapantallas.tecla_enciende = a_oscuras && state.dpms_encendido;
+    }
     // Mientras está el salvapantallas, el puntero y el tacto no llegan a nadie.
     // El teclado se filtra dentro de `tecla`, que deja pasar Meta+Alt+S.
     if matches!(
@@ -2166,8 +2187,10 @@ pub(crate) fn toque_arriba_normal(state: &mut BookosComp, slot: TouchSlot, time:
 
 // 0.1.1
 // modificado en la 0.2.0 -- perder el contacto no ejecuta la acción pendiente.
+// modificado en la 0.2.4 -- no esconde el cursor: el bloqueo también pasa por
+// aquí sin que haya habido ningún toque, y al volver salía la raya de gestos y
+// faltaba el ratón. Con un dedo de verdad ya lo escondió `toque_abajo`.
 pub(crate) fn toque_cancelar(state: &mut BookosComp, time: u32) {
-    ocultar_cursor_tactil(state);
     crate::tactil::cancelar_escritorio(state, time);
     cancelar_toques_cliente(state, time);
 }
@@ -2453,6 +2476,11 @@ pub fn boton(state: &mut BookosComp, button: u32, pulsado: ButtonState, time: u3
             state.needs_redraw = true;
         }
         return;
+    }
+    if pulsado == ButtonState::Pressed
+        && let Some(ventana) = state.ventana_con_foco()
+    {
+        crate::vigia::preguntar(state, &ventana);
     }
     // añadido en la 0.2.4 -- interacción continua con la miniatura flotante de captura.
     if pulsado == ButtonState::Pressed {

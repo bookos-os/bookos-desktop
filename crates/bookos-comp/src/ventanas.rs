@@ -281,8 +281,14 @@ pub fn progreso_encogido(e: Encogido) -> f32 {
 }
 
 // 0.1.0
+// modified 0.2.4 -- la vuelta arranca con el mismo impulso que la ida
 fn avance_encogido(t: f32, hacia_el_dock: bool) -> f32 {
-    tema::C_ENTRADA.eval(if hacia_el_dock { t } else { 1.0 - t })
+    // Se invierte el recorrido, no el reloj: `eval(1 - t)` ponía al principio la
+    // cola lenta de la curva, y la ventana pasaba 103 de los 280 ms por encima
+    // de 0,90 —donde el shader la desvanece— para salir después de golpe. Así
+    // son 50 ms, y frena al llegar a su sitio en vez de al salir del icono.
+    let s = tema::C_ENTRADA.eval(t);
+    if hacia_el_dock { s } else { 1.0 - s }
 }
 
 /// Dónde y a qué tamaño se dibuja una ventana que va —o viene— del dock.
@@ -3519,16 +3525,19 @@ mod tests {
     }
 
     #[test]
-    fn abrir_recorre_magic_lamp_exactamente_al_reves() {
+    fn abrir_recorre_magic_lamp_al_reves_y_se_ve_salir_del_dock() {
         for i in 0..=100 {
             let t = i as f32 / 100.0;
             let ida = avance_encogido(t, true);
-            let vuelta = avance_encogido(1.0 - t, false);
+            let vuelta = avance_encogido(t, false);
             assert!(
-                (ida - vuelta).abs() < 1e-5,
+                (ida + vuelta - 1.0).abs() < 1e-5,
                 "los recorridos divergen en t={t}"
             );
         }
+        // Por encima de 0,90 el shader desvanece la ventana: si a un cuarto del
+        // tiempo sigue ahí, la vuelta se lee como un salto y no como un genio.
+        assert!(avance_encogido(0.25, false) < 0.9);
         assert_eq!(avance_encogido(0.0, true), 0.0);
         assert_eq!(avance_encogido(1.0, true), 1.0);
         assert_eq!(avance_encogido(0.0, false), 1.0);

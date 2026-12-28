@@ -67,6 +67,7 @@ fn main() {
                         .iter()
                         .enumerate()
                         .map(|(i, app)| bookos_shell::bloqueo::AvisoBloqueo {
+                            id: i as u32 + 1,
                             app: (*app).into(),
                             icono: bookos_shell::icono::propio("notificaciones"),
                             llegada: ahora - std::time::Duration::from_secs(i as u64 * 700),

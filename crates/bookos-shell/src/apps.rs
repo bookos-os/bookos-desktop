@@ -148,6 +148,27 @@ pub(crate) fn catalogo_con_id() -> Vec<(String, App)> {
     apps
 }
 
+pub fn lanzador_para_notificacion(
+    desktop_entry: Option<&str>,
+    nombre: &str,
+) -> Option<(String, String)> {
+    let catalogo = catalogo_con_id();
+    let por_id = |id: &str| {
+        catalogo
+            .iter()
+            .find(|(base, _)| base.eq_ignore_ascii_case(id))
+    };
+    let (id, app) = desktop_entry
+        .and_then(por_id)
+        .or_else(|| por_id(nombre))
+        .or_else(|| {
+            catalogo
+                .iter()
+                .find(|(_, app)| app.nombre.eq_ignore_ascii_case(nombre))
+        })?;
+    Some((id.clone(), app.exec.clone()))
+}
+
 /// Busca un lanzador por su identificador `.desktop` (con o sin extensión),
 /// admitiendo entradas con `NoDisplay=true` cuando el portal las propone.
 pub(crate) fn por_desktop_id(id: &str) -> Option<App> {
@@ -437,6 +458,13 @@ pub fn existe_programa(programa: &str) -> bool {
     let encontrado = set.contains(programa);
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(((path, dirs_mtimes), set));
     encontrado
+}
+
+/// Zenith no viene con el escritorio: quien no lo tenga no debe ver ni sus
+/// filas en el buscador ni su atajo.
+// añadido en la 0.2.4
+pub fn hay_zenith() -> bool {
+    existe_programa("bookos-assistant")
 }
 
 /// Quita los códigos de campo de la especificación.

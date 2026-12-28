@@ -46,6 +46,51 @@ const INFORME: Duration = Duration::from_secs(5);
 /// tarde más de 250 ms (30 fotogramas a 120 Hz), que es lentitud de la app.
 const ENTRADA_SIN_EFECTO: Duration = Duration::from_millis(250);
 
+/// Lo que lleva gastado el hilo que pregunta. Restando dos se sabe por qué un
+/// tramo fue lento, que el tiempo de reloj no dice: `usuario` alto es trabajo
+/// nuestro o de Mesa; `sistema`, el kernel (buscar memoria, sobre todo);
+/// `fallos`, páginas que hubo que traer de disco o de zram; `expulsiones`, que
+/// otro proceso nos quitó el núcleo. Si nada de eso sube, se esperaba a la GPU
+/// o a un cerrojo.
+// añadido en la 0.2.4
+#[derive(Clone, Copy)]
+pub struct Consumo {
+    pub usuario: Duration,
+    pub sistema: Duration,
+    pub fallos: i64,
+    pub expulsiones: i64,
+}
+
+impl Consumo {
+    pub fn del_hilo() -> Self {
+        // SAFETY: `rusage` son enteros, vale a ceros, y el puntero es a una
+        // variable local viva.
+        let r = unsafe {
+            let mut r: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_THREAD, &mut r);
+            r
+        };
+        let tiempo = |t: libc::timeval| {
+            Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+        };
+        Self {
+            usuario: tiempo(r.ru_utime),
+            sistema: tiempo(r.ru_stime),
+            fallos: r.ru_majflt,
+            expulsiones: r.ru_nivcsw,
+        }
+    }
+
+    pub fn desde(self, antes: Self) -> Self {
+        Self {
+            usuario: self.usuario.saturating_sub(antes.usuario),
+            sistema: self.sistema.saturating_sub(antes.sistema),
+            fallos: self.fallos - antes.fallos,
+            expulsiones: self.expulsiones - antes.expulsiones,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Contadores {
     presentados: u64,
@@ -681,5 +726,20 @@ mod tests {
     fn la_cpu_del_proceso_se_lee() {
         let ticks = ticks_propios().expect("/proc/self/stat existe en Linux");
         assert!(ticks < 1_000_000, "ticks disparatados: {ticks}");
+    }
+
+    #[test]
+    fn el_consumo_distingue_trabajar_de_esperar() {
+        let antes = Consumo::del_hilo();
+        std::thread::sleep(Duration::from_millis(60));
+        let espera = Consumo::del_hilo().desde(antes);
+        assert!(espera.usuario + espera.sistema < Duration::from_millis(30));
+
+        let antes = Consumo::del_hilo();
+        let mut n = 0u64;
+        while Consumo::del_hilo().desde(antes).usuario < Duration::from_millis(20) {
+            n = std::hint::black_box(n + 1);
+        }
+        assert!(n > 0);
     }
 }

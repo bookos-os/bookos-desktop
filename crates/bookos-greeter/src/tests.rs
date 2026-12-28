@@ -41,8 +41,13 @@ impl Servidor {
             socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
             atender(socket)
         });
-        let (acceso, _) =
-            Acceso::nuevo(Some(ruta), "/usr/local/bin/bookos-session".into(), personas);
+        let (mut acceso, _) =
+            Acceso::nuevo(Some(ruta), "/usr/local/bin/bookos-session".into(), Vec::new());
+        // Con cuentas, `nuevo` abre ya la conversación de la primera; aquí las
+        // pone la prueba para que cada una diga con cuál empieza.
+        acceso.manual = personas.is_empty();
+        acceso.personas = personas;
+        acceso.abiertas.clear();
         Ok((
             acceso,
             Self {
@@ -112,7 +117,8 @@ fn comenzar(socket: &mut UnixStream) -> anyhow::Result<Request> {
     leer(socket)
 }
 
-fn intro_en_el_campo(acceso: &Acceso) -> Mensaje {
+/// Pide el foco para el campo, deja que `antes` cambie la pantalla y pulsa Intro.
+fn intro_tras(acceso: &mut Acceso, antes: impl FnOnce(&mut Acceso)) -> Vec<Mensaje> {
     use iced::keyboard::{
         Event, Key, Location, Modifiers,
         key::{Code, Named, Physical},
@@ -128,6 +134,9 @@ fn intro_en_el_campo(acceso: &Acceso) -> Mensaje {
         &mut renderer,
     );
     vista.operate(&renderer, &mut focusable::focus(Id::new("respuesta")));
+    let cache = vista.into_cache();
+    antes(acceso);
+    let mut vista = UserInterface::build(acceso.vista(), acceso.pantalla, cache, &mut renderer);
     let mut mensajes = Vec::new();
     let _ = vista.update(
         &[iced::Event::Keyboard(Event::KeyPressed {
@@ -144,8 +153,43 @@ fn intro_en_el_campo(acceso: &Acceso) -> Mensaje {
         &mut iced_runtime::core::clipboard::Null,
         &mut mensajes,
     );
+    mensajes
+}
+
+fn intro_en_el_campo(acceso: &mut Acceso) -> Mensaje {
+    let mut mensajes = intro_tras(acceso, |_| {});
     assert!(matches!(mensajes.as_slice(), [Mensaje::Continuar]));
     mensajes.remove(0)
+}
+
+/// Al encender, la foto tarda más que PAM: si al llegar cambiaba el sitio del
+/// campo, este perdía el foco y no se podía escribir sin hacer clic.
+// añadido en la 0.2.4
+#[test]
+fn el_campo_conserva_el_foco_al_llegar_el_fondo() -> anyhow::Result<()> {
+    let ruta = std::env::temp_dir().join(format!("bookos-foco-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(64, 40, image::Rgba([90, 120, 160, 255])).save(&ruta)?;
+    let personas = de_pega(&[("ana", "Ana"), ("luis", "Luis")]);
+    let (mut acceso, _) = Acceso::nuevo(None, "/usr/bin/true".into(), personas);
+    acceso.fondo = None;
+    let fondo = usuarios::cargar_fondo(
+        &ruta,
+        (64, 40),
+        1.0,
+        false,
+        bookos_shell::EncajeFondo::Rellenar,
+        usuarios::Acabado {
+            claro: false,
+            velo: true,
+            cristal: Some(0.34),
+            px: 1.0,
+        },
+    );
+    let _ = std::fs::remove_file(&ruta);
+    assert!(fondo.is_some(), "fondo de prueba");
+    let mensajes = intro_tras(&mut acceso, |acceso| acceso.fondo = fondo);
+    assert!(matches!(mensajes.as_slice(), [Mensaje::Continuar]));
+    Ok(())
 }
 
 #[test]
@@ -181,7 +225,7 @@ fn autentica_con_varias_preguntas_y_sale_solo_tras_arrancar() -> anyhow::Result<
         }
     ));
     let _ = acceso.actualizar(Mensaje::Respuesta("secreto".into()));
-    let intro = intro_en_el_campo(&acceso);
+    let intro = intro_en_el_campo(&mut acceso);
     let tarea = acceso.actualizar(intro);
     assert!(acceso.respuesta.is_empty());
     assert!(
@@ -377,7 +421,8 @@ fn de_pega(cuentas: &[(&str, &str)]) -> Vec<Persona> {
 
 #[test]
 // 0.1.1
-fn elegir_en_la_lista_abre_la_sesion_pam_de_esa_cuenta() -> anyhow::Result<()> {
+// modificado en la 0.2.4 -- la cuenta se elige pasando a ella, sin lista aparte
+fn pasar_a_otra_cuenta_abre_su_conversacion_pam() -> anyhow::Result<()> {
     let personas = de_pega(&[("daniel", "Daniel"), ("laura", "Laura")]);
     let (mut acceso, servidor) = Servidor::con_personas(personas, |mut socket| {
         assert!(
@@ -386,11 +431,83 @@ fn elegir_en_la_lista_abre_la_sesion_pam_de_esa_cuenta() -> anyhow::Result<()> {
         pregunta(&mut socket, AuthMessageType::Secret, "Contraseña:")?;
         Ok(())
     })?;
-    assert!(acceso.en_lista());
-    let _ = acceso.actualizar(Mensaje::Mover(1));
-    let mensaje = recibir(acceso.actualizar(Mensaje::Continuar));
+    let mensaje = recibir(acceso.actualizar(Mensaje::Flecha(1)));
     let _ = acceso.actualizar(mensaje);
     assert_eq!(acceso.usuario, "laura");
+    assert_eq!(acceso.fila.destino(), 1.0);
+    assert!(matches!(acceso.estado, Estado::Pregunta { .. }));
+
+    // Con algo escrito, las flechas son del texto.
+    let _ = acceso.actualizar(Mensaje::Respuesta("a".into()));
+    let _ = acceso.actualizar(Mensaje::Flecha(-1));
+    assert_eq!(acceso.usuario, "laura");
+    // Esc borra lo escrito y se queda en la misma cuenta.
+    let _ = acceso.actualizar(Mensaje::Cancelar);
+    assert!(acceso.respuesta.is_empty());
+    assert_eq!(acceso.usuario, "laura");
+    assert!(matches!(acceso.estado, Estado::Pregunta { .. }));
+    servidor.terminar()
+}
+
+#[test]
+// añadido en la 0.2.4
+fn cambiar_de_cuenta_con_pam_en_vuelo_solo_abre_la_ultima() -> anyhow::Result<()> {
+    let personas = de_pega(&[
+        ("daniel", "Daniel"),
+        ("laura", "Laura"),
+        ("alvaro", "Álvaro"),
+    ]);
+    let (mut acceso, servidor) = Servidor::con_personas(personas, |mut socket| {
+        assert!(
+            matches!(comenzar(&mut socket)?, Request::CreateSession { username } if username == "daniel")
+        );
+        // Aunque diga que sí, esa sesión ya no es la que se quiere.
+        escribir(&mut socket, &Response::Success)?;
+        assert!(
+            matches!(comenzar(&mut socket)?, Request::CreateSession { username } if username == "alvaro")
+        );
+        pregunta(&mut socket, AuthMessageType::Secret, "Contraseña:")?;
+        Ok(())
+    })?;
+    let primera = acceso.actualizar(Mensaje::Elegir(0));
+    let _ = acceso.actualizar(Mensaje::Elegir(1));
+    let _ = acceso.actualizar(Mensaje::Elegir(2));
+    // Se puede escribir ya, y no se pierde al llegar la pregunta.
+    let _ = acceso.actualizar(Mensaje::Respuesta("cla".into()));
+    let caducada = recibir(primera);
+    let buena = acceso.actualizar(caducada);
+    assert!(
+        acceso.carga_sesion.is_none(),
+        "el sí de la cuenta anterior no puede iniciar sesión"
+    );
+    let mensaje = recibir(buena);
+    let _ = acceso.actualizar(mensaje);
+    assert!(matches!(acceso.estado, Estado::Pregunta { .. }));
+    assert_eq!(acceso.usuario, "alvaro");
+    assert_eq!(acceso.respuesta, "cla");
+    servidor.terminar()
+}
+
+#[test]
+// añadido en la 0.2.4
+fn una_cuenta_con_la_sesion_abierta_no_abre_otra() -> anyhow::Result<()> {
+    let personas = de_pega(&[("daniel", "Daniel"), ("laura", "Laura")]);
+    let (mut acceso, servidor) = Servidor::con_personas(personas, |mut socket| {
+        assert!(
+            matches!(comenzar(&mut socket)?, Request::CreateSession { username } if username == "laura")
+        );
+        pregunta(&mut socket, AuthMessageType::Secret, "Contraseña:")?;
+        Ok(())
+    })?;
+    acceso.abiertas = vec!["laura".into()];
+    let _ = acceso.actualizar(Mensaje::Elegir(1));
+    assert!(acceso.sesion_abierta());
+    assert!(matches!(acceso.estado, Estado::Usuario));
+    assert!(!acceso.en_vuelo, "PAM no se abre para una sesión que ya existe");
+    // Se cerró justo antes de pulsar: se entra como siempre.
+    let mensaje =
+        recibir(acceso.actualizar(Mensaje::SesionRecuperada("laura".into(), false)));
+    let _ = acceso.actualizar(mensaje);
     assert!(matches!(acceso.estado, Estado::Pregunta { .. }));
     servidor.terminar()
 }
@@ -570,46 +687,100 @@ fn la_apariencia_publicada_viste_a_su_usuario() -> anyhow::Result<()> {
 
 #[test]
 // 0.1.1
-fn un_clic_sobre_una_fila_elige_esa_cuenta() {
-    use iced::mouse::{self, Cursor};
-    use iced::{Event, Font, Pixels, Point, Size};
-    use iced_runtime::user_interface::{Cache, UserInterface};
+// modificado en la 0.2.4 -- clic, arrastre y rueda sobre la fila de avatares
+fn la_fila_atiende_al_clic_al_arrastre_y_a_la_rueda() {
+    let personas = de_pega(&[
+        ("daniel", "Daniel"),
+        ("laura", "Laura"),
+        ("alvaro", "Álvaro"),
+    ]);
+    let (mut acceso, _) = Acceso::nuevo(None, "/sesion-no-utilizada".into(), personas);
+    acceso.pantalla = iced::Size::new(1280.0, 800.0);
+    let y = acceso.centro_fila();
+    let a = |x: f32| Mensaje::Puntero(Some(Point::new(x, y)));
+    assert_eq!(acceso.usuario, "daniel", "entra con una cuenta ya elegida");
 
+    // Clic en la de al lado, con el pulso de una mano.
+    let _ = acceso.actualizar(a(768.0));
+    let _ = acceso.actualizar(Mensaje::Pulsar(None));
+    let _ = acceso.actualizar(a(771.0));
+    let _ = acceso.actualizar(Mensaje::Soltar);
+    assert_eq!(acceso.usuario, "laura");
+
+    // Arrastrar la fila hacia la derecha trae la anterior.
+    acceso.fila.fijar(1.0);
+    let _ = acceso.actualizar(a(640.0));
+    let _ = acceso.actualizar(Mensaje::Pulsar(None));
+    let _ = acceso.actualizar(a(700.0));
+    let _ = acceso.actualizar(a(770.0));
+    assert!(acceso.fila.valor() < 0.5, "sigue al puntero");
+    let _ = acceso.actualizar(Mensaje::Soltar);
+    assert_eq!(acceso.usuario, "daniel");
+
+    // Un gesto de rueda es una cuenta, aunque mande muchos avisos.
+    for _ in 0..6 {
+        let _ = acceso.actualizar(Mensaje::Rueda(5.0));
+    }
+    assert_eq!(acceso.usuario, "laura");
+
+    // Fuera de la fila no se agarra nada.
+    let _ = acceso.actualizar(Mensaje::Pulsar(Some(Point::new(768.0, 100.0))));
+    assert!(acceso.arrastre.is_none());
+}
+
+#[test]
+// añadido en la 0.2.4
+fn otro_usuario_vuelve_a_la_cuenta_que_estaba_elegida() {
     let personas = de_pega(&[("daniel", "Daniel"), ("laura", "Laura")]);
     let (mut acceso, _) = Acceso::nuevo(None, "/sesion-no-utilizada".into(), personas);
-    acceso.pantalla = Size::new(1280.0, 800.0);
-    let (_, k, arriba) = acceso.lista();
-    // El centro del avatar de la segunda fila, con la lista en reposo.
-    let punto = Point::new(
-        (1280.0 - vista::ANCHO_LISTA * k) / 2.0 + 20.0,
-        arriba + (lente::ALTO + lente::HUECO) * k + lente::ALTO * k / 2.0,
-    );
-    let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
-    let mut interfaz = UserInterface::build(
-        acceso.vista(),
-        acceso.pantalla,
-        Cache::default(),
-        &mut renderer,
-    );
-    let mut mensajes = Vec::new();
-    let _ = interfaz.update(
-        &[
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ],
-        Cursor::Available(punto),
-        &mut renderer,
-        &mut iced_runtime::core::clipboard::Null,
-        &mut mensajes,
-    );
-    assert!(
-        matches!(mensajes[..], [Mensaje::Elegir(1)]),
-        "mensajes: {mensajes:?}"
-    );
-    drop(interfaz);
     let _ = acceso.actualizar(Mensaje::Elegir(1));
-    assert!(!acceso.en_lista());
+    let _ = acceso.actualizar(Mensaje::Elegir(2));
+    assert!(acceso.manual);
+    assert!(acceso.usuario.is_empty());
+    let _ = acceso.actualizar(Mensaje::VolverALaFila);
+    assert!(!acceso.manual);
     assert_eq!(acceso.usuario, "laura");
+}
+
+#[test]
+// añadido en la 0.2.4
+fn el_velo_y_la_tinta_dependen_de_lo_clara_que_es_la_foto() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("bookos-greeter-velo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let cargar = |gris: u8, claro: bool| -> anyhow::Result<usuarios::Fondo> {
+        let ruta = dir.join(format!("{gris}-{claro}.png"));
+        image::RgbaImage::from_pixel(320, 200, image::Rgba([gris, gris, gris, 255])).save(&ruta)?;
+        let acabado = usuarios::Acabado {
+            claro,
+            velo: true,
+            cristal: Some(0.34),
+            px: 1.0,
+        };
+        let encaje = bookos_shell::EncajeFondo::Rellenar;
+        usuarios::cargar_fondo(&ruta, (320, 200), 1.0, false, encaje, acabado)
+            .ok_or_else(|| anyhow::anyhow!("fondo de prueba"))
+    };
+    let abajo = [0.3, 0.7, 0.4, 0.2];
+    let arriba = [0.7, 0.0, 0.3, 0.1];
+    assert!(!cargar(60, false)?.pide_tinta_oscura(abajo));
+    // En claro el velo es de abajo: arriba manda la foto.
+    let medio = cargar(170, true)?;
+    assert!(medio.pide_tinta_oscura(arriba));
+    assert!(!medio.pide_tinta_oscura(abajo));
+    let blanco = cargar(250, true)?;
+    assert!(blanco.pide_tinta_oscura(abajo));
+
+    // El cristal sale con las esquinas recortadas y opaco por dentro.
+    let trozo = blanco
+        .vidrio((10, 10), (40, 20), 10.0, Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+        .expect("el fondo se cargó con cristal");
+    let iced::widget::image::Handle::Rgba { pixels, .. } = trozo else {
+        panic!("el cristal son píxeles");
+    };
+    assert_eq!(pixels[3], 0, "esquina");
+    assert_eq!(pixels[(10 * 40 + 20) * 4 + 3], 255, "centro");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
 }
 
 #[test]
@@ -632,6 +803,7 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
     let (ancho, alto, escala) = (2880, 1800, 2.0);
     let solo = std::env::var("BOOKOS_GREETER_PREVIEW_VISTA").ok();
     let publicada = std::env::var_os("BOOKOS_GREETER_PREVIEW_PUBLICADO").map(PathBuf::from);
+    let cristal = std::env::var_os("BOOKOS_GREETER_PREVIEW_CRISTAL").is_some();
     fn pregunta() -> Estado {
         Estado::Pregunta {
             texto: "Contraseña:".into(),
@@ -639,32 +811,36 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         }
     }
     for (nombre, tema_de, preparar) in [
-        ("lista", Tema::Oscuro, (|_| {}) as fn(&mut Acceso)),
-        ("lente", Tema::Oscuro, |a| {
-            a.foco = Foco::Fila(1);
-            a.fuerza.fijar(1.0);
+        ("fila", Tema::Oscuro, (|_| {}) as fn(&mut Acceso)),
+        ("fila-claro", Tema::Claro, |_| {}),
+        ("una", Tema::Oscuro, |a| {
+            a.personas.truncate(1);
+            a.señalada = 0;
+            a.fila.fijar(0.0);
         }),
-        ("lente-claro", Tema::Claro, |a| {
-            a.foco = Foco::Fila(1);
-            a.fuerza.fijar(1.0);
+        ("muchas", Tema::Oscuro, |a| {
+            a.personas.extend(de_pega(&[
+                ("marta", "Marta"),
+                ("nora", "Nora"),
+                ("hugo", "Hugo"),
+                ("iker", "Iker"),
+            ]));
         }),
-        ("acceso", Tema::Oscuro, |a| a.usuario = "laura".into()),
-        ("acceso-claro", Tema::Claro, |a| a.usuario = "laura".into()),
-        ("acceso-vacio", Tema::Oscuro, |a| {
-            a.usuario = "laura".into();
-            a.estado = pregunta();
+        ("a-medias", Tema::Oscuro, |a| a.fila.fijar(1.4)),
+        ("sesion", Tema::Oscuro, |a| {
+            a.abiertas = vec!["laura".into(), "daniel".into()];
+            a.estado = Estado::Usuario;
         }),
-        ("acceso-vacio-claro", Tema::Claro, |a| {
-            a.usuario = "laura".into();
-            a.estado = pregunta();
-        }),
+        ("mayusculas", Tema::Claro, |a| a.caps_lock = true),
+        ("acceso", Tema::Oscuro, |a| a.respuesta = "Prueba123".into()),
+        ("acceso-claro", Tema::Claro, |a| a.respuesta = "Prueba123".into()),
         ("fallo", Tema::Oscuro, |a| {
-            a.usuario = "laura".into();
+            a.respuesta = "Prueba123".into();
             a.estado = pregunta();
-            a.error = Some("No se pudo entrar. Inténtalo de nuevo.".into());
+            a.error = Some("Contraseña incorrecta".into());
         }),
         ("confirmar", Tema::Oscuro, |a| {
-            a.usuario = "laura".into();
+            a.respuesta = "Prueba123".into();
             a.confirmacion = Some((Peticion::Apagar, false));
         }),
         ("menu", Tema::Oscuro, |a| {
@@ -715,19 +891,25 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
             a.panel_visible = Some(Panel::Idioma);
             a.menu.fijar(1.0);
         }),
-        ("otro", Tema::Claro, |a| a.manual = true),
+        ("otro", Tema::Claro, |a| {
+            let _ = a.actualizar(Mensaje::Elegir(a.personas.len()));
+        }),
+        ("fundido", Tema::Oscuro, |a| {
+            // Lo peor de cambiar de cuenta: dos fondos enteros mezclados.
+            a.fondo_previo = a.fondo.clone().map(|f| (f, Some(Instant::now())));
+        }),
         ("apartando", Tema::Oscuro, |a| {
             // A media salida de la interfaz (D_TARJETA). La última pasada se
             // construye ~280 ms después de esto (medido), así que se adelanta
             // el inicio: la imagen es aproximada, depende de lo que tarde.
-            a.usuario = "laura".into();
+            a.respuesta = "Prueba123".into();
             a.estado = Estado::Ocupado(Operacion::Autenticar);
             a.mostrar_carga_sesion().desde = Instant::now() + Duration::from_millis(170);
         }),
         ("vuelta", Tema::Oscuro, |a| {
             // A media vuelta del formulario tras una contraseña mal; mismo
             // adelanto que «apartando».
-            a.usuario = "laura".into();
+            a.respuesta = "Prueba123".into();
             a.fallo_desde = Some(Instant::now());
             a.vuelta_desde = Some(Instant::now() - Duration::from_millis(60));
         }),
@@ -785,16 +967,29 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
                         densidad,
                         false,
                         bookos_shell::EncajeFondo::Rellenar,
+                        usuarios::Acabado {
+                            claro: tema_de == Tema::Claro,
+                            velo: true,
+                            cristal: bookos_shell::tema::cristal()
+                                .then(bookos_shell::tema::adaptacion_cristal),
+                            px: escala,
+                        },
                     )
                 })
         };
+        let _ = acceso.actualizar(Mensaje::Elegir(1));
+        acceso.fila.fijar(1.0);
+        acceso.cambio_desde -= std::time::Duration::from_secs(5);
+        // Al elegir se viste a la cuenta de mentira, que no trae nada publicado.
+        acceso.vestir(0);
+        bookos_shell::tema::aplicar(tema_de);
+        if publicada.is_none() {
+            bookos_shell::tema::aplicar_cristal(cristal);
+        }
         acceso.fondo = cargar(1.0);
+        acceso.tintar();
         acceso.teclado = Some("ES".into());
         preparar(&mut acceso);
-        if !acceso.usuario.is_empty() && matches!(acceso.estado, Estado::Usuario) {
-            acceso.estado = pregunta();
-            acceso.respuesta = "Prueba123".into();
-        }
         let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
         let viewport = Viewport::with_physical_size(Size::new(ancho, alto), 1.0);
         let mut pixmap = tiny_skia::Pixmap::new(ancho, alto)
@@ -804,7 +999,7 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         // caché; la segunda es lo que cuesta un fotograma de animación.
         for pasada in 0..3 {
             // La tercera repinta solo la zona de la lista, que es lo que hace
-            // el compositor de iced con el daño de un fotograma de la lente.
+            // el compositor de iced con el daño de un fotograma de la fila.
             let zona = if pasada == 2 {
                 Rectangle::new(iced::Point::new(1100.0, 1100.0), Size::new(700.0, 650.0))
             } else {
@@ -854,7 +1049,7 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
         // una fila y una columna que las cruzan todas delatan una costura o
         // una losa corrida un píxel.
         if let Some(carga) = &acceso.carga_sesion
-            && let Some(usuarios::Fondo { losas }) = cargar(64.0)
+            && let Some(usuarios::Fondo { losas, .. }) = cargar(64.0)
             && let iced::widget::image::Handle::Rgba { pixels, .. } = &losas[0][0].0
         {
             // El fondo sigue detrás, atenuado; al iniciar, camino del negro.
@@ -865,7 +1060,8 @@ fn renderiza_las_vistas_para_inspeccion() -> anyhow::Result<()> {
                 assert!(pintado < original / 2, "{nombre}: va hacia negro");
             }
         } else if acceso.vuelta_desde.is_none()
-            && let Some(usuarios::Fondo { losas }) = cargar(64.0)
+            && acceso.confirmacion.is_none()
+            && let Some(usuarios::Fondo { losas, .. }) = cargar(64.0)
             && let iced::widget::image::Handle::Rgba { pixels, .. } = &losas[0][0].0
         {
             let en = |x: u32, y: u32| ((y * ancho + x) * 4) as usize;

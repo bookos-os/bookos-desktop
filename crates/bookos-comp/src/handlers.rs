@@ -972,6 +972,9 @@ impl SeatHandler for BookosComp {
         set_data_device_focus(&self.display_handle, seat, cliente.clone());
         set_primary_focus(&self.display_handle, seat, cliente);
         let ventana = focused.and_then(|s| self.window_for_surface(s));
+        if let Some(ventana) = &ventana {
+            crate::vigia::preguntar(self, ventana);
+        }
         // WlSurface ya notificó a Wayland. X necesita su propio cambio de foco
         // incluso si la ventana anterior ya salió del espacio al minimizarse.
         let app = ventana.as_ref().and_then(app_id);

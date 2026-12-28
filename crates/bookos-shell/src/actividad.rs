@@ -31,6 +31,8 @@
 //! El título y el subtítulo no: los manda la aplicación que publica la
 //! actividad, en su idioma.
 
+mod controles;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -179,10 +181,16 @@ const ASIS_CUERPO_MAX: usize = 6;
 const PLAYER_COMPACTO_W: f32 = 150.0;
 /// Lo que cabe en la barra superior dejando `ARRIBA` por encima y por debajo.
 const PLAYER_COMPACTO_H: f32 = crate::PANEL_HEIGHT as f32 - ARRIBA * 2.0;
-/// La isla cerrada es un squircle, no una píldora: con la mitad del alto de
-/// radio se leía como un botón de cápsula. 10 es el radio de «botón pequeño» de
-/// la tabla del HIG, y a estos 26 px de alto deja esquinas claramente cuadradas.
-const RADIO_COMPACTO: f32 = 10.0;
+/// Cápsula, como la isla de música del bloqueo: el disco de la carátula queda
+/// concéntrico con el extremo. Fue un squircle de 10 hasta que las dos islas
+/// pasaron a compartir forma.
+// modificado en la 0.2.4 -- antes 10
+const RADIO_COMPACTO: f32 = PLAYER_COMPACTO_H / 2.0;
+/// El anillo de progreso y el disco de la carátula, con las proporciones del
+/// bloqueo (60 / 48 / 38) llevadas a los 26 px de la píldora.
+// añadido en la 0.2.4
+const ANILLO_COMPACTO: f32 = 22.0;
+const DISCO_COMPACTO: f32 = 16.0;
 /// La superficie de la isla, en el tono de control del tema (maqueta «Panel e
 /// isla»): en oscuro es `card()` (`#1C1C1E`: sobre el panel negro ya se ve
 /// dónde pulsar, y el negro puro desaparecía); en claro, `#D8D8DD`, un gris
@@ -317,6 +325,10 @@ const AUR_H: f32 = AUR_BOTON_Y + BOTON_H + PAD;
 /// Lado en píxeles de la carátula ya preparada: tres por punto del mayor
 /// tamaño al que se pinta (66), nítida hasta escala 3.
 const ARTE_PX: u32 = 198;
+/// El disco se pinta a 16 y tiny-skia reduce sin filtrar: sacado de los 198 de
+/// la grande salía con dientes. A escala 2 es justo su tamaño.
+// añadido en la 0.2.4
+const DISCO_PX: u32 = 32;
 /// Lo mismo para las miniaturas de 42 puntos de la cola.
 const MINIATURA_PX: u32 = 126;
 
@@ -434,6 +446,54 @@ pub struct ItemCola {
     pub portada: Option<Portada>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transferencia {
+    EnCurso(usize),
+    Completada,
+    Completadas,
+    Cancelada,
+    Error,
+}
+
+impl Default for Transferencia {
+    fn default() -> Self {
+        Self::EnCurso(1)
+    }
+}
+
+impl Transferencia {
+    fn resultado(self) -> Option<(&'static str, Color)> {
+        match self {
+            Self::EnCurso(_) => None,
+            Self::Completada | Self::Completadas => Some((
+                t("Transferencia completada", "Transfer complete"),
+                tema::resolver_tinta_en(tema::verde(), isla(), 4.5),
+            )),
+            Self::Cancelada => Some((
+                t("Transferencia cancelada", "Transfer cancelled"),
+                tema::resolver_tinta_en(tema::texto2(), isla(), 4.5),
+            )),
+            Self::Error => Some((
+                t("Error de transferencia", "Transfer failed"),
+                tema::rojo_en(isla()),
+            )),
+        }
+    }
+
+    fn boton(self) -> (&'static str, &'static str) {
+        match self {
+            Self::EnCurso(1) => (t("Cancelar", "Cancel"), "cancel"),
+            Self::EnCurso(_) => (t("Cancelar todas", "Cancel all"), "cancel"),
+            Self::Completada => (
+                t("Mostrar en Archivos", "Show in Files"),
+                "open-destination",
+            ),
+            Self::Completadas | Self::Error => (t("Abrir Archivos", "Open Files"), ISLA_ABRIR),
+            Self::Cancelada => (t("Cerrar", "Close"), ISLA_OCULTAR),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Estado {
     pub app_id: String,
@@ -445,6 +505,7 @@ pub struct Estado {
     pub posicion_ms: i64,
     pub duracion_ms: i64,
     pub restante_ms: i64,
+    pub transferencia: Transferencia,
     pub volumen: u8,
     pub nivel: f32,
     /// Reproducción aleatoria y repetición, para poder pintar encendidos sus
@@ -514,10 +575,11 @@ pub struct Actividad {
     /// Se prepara al recibir el estado y no al dibujar: recortar son 90 000
     /// píxeles por portada, y hacerlo en cada fotograma de una animación de
     /// 220 ms es pagarlo trece veces para ver lo mismo.
-    arte: Option<image::Handle>,
+    arte: Option<Arte>,
     /// Miniaturas de la cola por id de pista, ya recortadas y reducidas.
     miniaturas: HashMap<String, image::Handle>,
     burbujas: Vec<Burbuja>,
+    pub(crate) foco: Option<usize>,
     /// `--blue`, `--accent-2` y `--accent-3` de la paleta del fondo, para el
     /// asistente. Se leen al recibir estado, no al pintar cada paso de la onda.
     // añadido en la 0.2.0
@@ -558,7 +620,7 @@ impl Actividad {
     // 0.1.0
     // modified 0.1.1 -- se queda la portada sin copiarla
     pub fn nueva(mut estado: Estado, animaciones: bool) -> Self {
-        let arte = preparar_portada(estado.portada.take().as_ref(), ARTE_PX);
+        let arte = estado.portada.take().as_ref().and_then(Arte::nuevo);
         let mut a = Self {
             estado,
             vista: Vista::Compacta,
@@ -568,6 +630,7 @@ impl Actividad {
             arte,
             miniaturas: HashMap::new(),
             burbujas: Vec::new(),
+            foco: None,
             tonos: [Color::BLACK; 3],
             sobre_tono: Color::WHITE,
             cuerpo_asistente: String::new(),
@@ -606,7 +669,7 @@ impl Actividad {
             // una publicación a otra y llegan aquí en cada latido.
             if let Some(p) = item.portada.take()
                 && !self.miniaturas.contains_key(&item.id)
-                && let Some(h) = preparar_portada(Some(&p), MINIATURA_PX)
+                && let Some(h) = preparar_portada(&p, MINIATURA_PX, RADIO_PORTADA)
             {
                 self.miniaturas.insert(item.id.clone(), h);
             }
@@ -635,13 +698,17 @@ impl Actividad {
         // reproductor manda estado cada segundo para mover la barra de
         // progreso, y con la misma carátula.
         if let Some(portada) = estado.portada.take() {
-            self.arte = preparar_portada(Some(&portada), ARTE_PX);
+            self.arte = Arte::nuevo(&portada);
         } else if self.estado.titulo != estado.titulo && self.arte.is_some() {
             // Si el reproductor limpió explícitamente la carátula al cambiar de pista.
             self.arte = None;
         }
         let vista = self.vista;
         let cambia = self.estado.clase != estado.clase;
+        // Intro no debe activar un botón recién sustituido bajo el foco.
+        if cambia || self.estado.transferencia != estado.transferencia {
+            self.foco = None;
+        }
         // La burbuja minimizada vive en otro sitio de la pantalla: ir o volver
         // de ella con el pulso de un cambio de fase era teletransportarse.
         let minimizada = |c: Clase| c == Clase::Asistente(Fase::Minimizado);
@@ -862,6 +929,11 @@ impl Actividad {
     /// pantalla.
     // añadido en la 0.2.2
     pub fn rotulos(&self) -> (&str, &str) {
+        if self.estado.clase == Clase::Transfer
+            && let Some((resultado, _)) = self.estado.transferencia.resultado()
+        {
+            return (resultado, &self.estado.titulo);
+        }
         (&self.estado.titulo, &self.estado.subtitulo)
     }
 
@@ -953,8 +1025,7 @@ impl Actividad {
         self.burbujas = burbujas;
     }
 
-    /// Cuántas vivas hay además de la que se ve. Zenith no lleva contador:
-    /// su píldora es su propia conversación.
+    /// Zenith reserva todo el ancho para la conversación.
     // añadido en la 0.2.0
     fn otras(&self) -> usize {
         if matches!(self.estado.clase, Clase::Asistente(_)) {
@@ -977,7 +1048,25 @@ impl Actividad {
             Clase::Asistente(Fase::Minimizado) => ASIS_MINI,
             Clase::Asistente(_) => ASIS_COMPACTO_W,
         };
-        base + if self.otras() > 0 { CONTADOR_W } else { 0.0 }
+        base + self.ancho_indicadores()
+    }
+
+    fn ancho_indicadores(&self) -> f32 {
+        self.otras().min(3) as f32 * CONTADOR_W
+    }
+
+    fn indicadores(&self) -> impl Iterator<Item = &Burbuja> {
+        let otras = self.burbujas.iter().filter(|b| !b.actual);
+        let urgente = |b: &&Burbuja| matches!(b.clase, Clase::Recorder | Clase::Timer);
+        otras
+            .clone()
+            .filter(urgente)
+            .chain(otras.filter(move |b| !urgente(b)))
+            .take(2)
+    }
+
+    fn inicio_indicadores(&self) -> f32 {
+        self.ancho_pildora() - self.ancho_indicadores() - 12.0 + 4.0
     }
 
     // añadido en la 0.2.0
@@ -1045,6 +1134,16 @@ impl Actividad {
     // 0.1.0
     // modified 0.2.0 -- de las burbujas junto a la píldora a la columna de la abierta
     pub fn burbuja_en(&self, x: f32, y: f32) -> Option<&str> {
+        if self.vista == Vista::Compacta && self.otras() > 0 {
+            let x = x - MARGEN_SOMBRA - self.zona().0 - self.inicio_indicadores();
+            if x >= 0.0 && (MARGEN_SOMBRA..=MARGEN_SOMBRA + self.alto_pildora()).contains(&y) {
+                return self
+                    .indicadores()
+                    .nth((x / CONTADOR_W) as usize)
+                    .map(|b| b.app_id.as_str());
+            }
+            return None;
+        }
         if !self.con_columna() {
             return None;
         }
@@ -1341,7 +1440,7 @@ impl Actividad {
                     self.colapsar();
                     return None;
                 }
-                Some(self.accion("cancel", String::new()))
+                Some(self.accion(self.estado.transferencia.boton().1, String::new()))
             }
             Clase::Calendar => {
                 if y < CAL_BOTON_Y {
@@ -1482,7 +1581,8 @@ impl Actividad {
     /// está eligiendo algo, y Zenith se despide por su cuenta.
     // añadido en la 0.2.2
     pub fn recogible(&self) -> bool {
-        matches!(self.vista, Vista::Abierta | Vista::Cola)
+        self.foco.is_none()
+            && matches!(self.vista, Vista::Abierta | Vista::Cola)
             && !matches!(self.estado.clase, Clase::Asistente(_))
     }
 
@@ -1517,6 +1617,7 @@ impl Actividad {
         if self.vista == vista {
             return;
         }
+        self.foco = None;
         let antes = self.vista;
         let (tam0, radio0) = (self.tam_visible(), self.radio_visible());
         self.vista = vista;
@@ -1654,7 +1755,7 @@ impl Actividad {
         if let Some((r, _)) = self.avance_relevo() {
             return self.view_relevo(r, w, h);
         }
-        container(self.tarjeta())
+        container(self.con_foco(self.tarjeta()))
             .width(Length::Fixed(w))
             .height(Length::Fixed(h))
             .padding(MARGEN_SOMBRA)
@@ -1828,7 +1929,7 @@ impl Actividad {
         match self.estado.clase {
             // Informativo: el acento (HIG: «azul = interactivo o activo») no
             // se gasta en decorar una lectura de reojo.
-            Clase::Monitor | Clase::Auriculares => tema::TEXTO2,
+            Clase::Monitor | Clase::Auriculares => tema::texto2(),
             Clase::Asistente(_) => self.tonos[0],
             _ => tema::acento(),
         }
@@ -1845,6 +1946,36 @@ impl Actividad {
         self.pildora()
     }
 
+    /// La carátula de la píldora: un disco dentro del anillo de lo que lleva la
+    /// canción, el mismo de la isla del bloqueo.
+    // añadido en la 0.2.4
+    fn disco(&self, color: Color) -> PanelElement<'_> {
+        let progreso = if self.estado.duracion_ms > 0 {
+            self.estado.posicion_ms as f32 / self.estado.duracion_ms as f32
+        } else {
+            0.0
+        };
+        // El anillo mide unos 130 píxeles físicos de vuelta: con pasos más
+        // finos se rasterizaría un SVG nuevo sin que se notase.
+        let progreso = (progreso * 128.0).round() / 128.0;
+        let cara = match &self.arte {
+            Some(a) => image(a.disco.clone())
+                .width(DISCO_COMPACTO)
+                .height(DISCO_COMPACTO)
+                .into(),
+            None => caratula_vacia(DISCO_COMPACTO, tema::superficie_en_tarjeta(), 0.5),
+        };
+        iced_widget::stack![
+            icono::ver_propio(
+                crate::bloqueo::anillo(progreso, tema::alfa(tema::texto(), 0.18), color),
+                ANILLO_COMPACTO,
+                ANILLO_COMPACTO,
+            ),
+            container(cara).center(ANILLO_COMPACTO),
+        ]
+        .into()
+    }
+
     /// Las píldoras van todas igual: icono o portada, una identificación breve
     /// y el dato principal a la derecha, en un ancho fijo por clase para que
     /// cambiar una cifra no mueva nada.
@@ -1857,7 +1988,7 @@ impl Actividad {
         let (contenido, ancho, lados): (PanelElement<'_>, f32, u16) = match self.estado.clase {
             Clase::Player => (
                 row![
-                    caratula(self.arte.as_ref(), 18.0),
+                    self.disco(color),
                     Space::new().width(Length::Fill),
                     ondas(self.estado.nivel, self.sonando(), color, 14.0, 4, 2.5),
                 ]
@@ -1865,7 +1996,7 @@ impl Actividad {
                 .align_y(Vertical::Center)
                 .into(),
                 PLAYER_COMPACTO_W,
-                8,
+                12,
             ),
             Clase::Timer => (
                 row![
@@ -1885,24 +2016,35 @@ impl Actividad {
                 TIMER_COMPACTO_W,
                 12,
             ),
-            Clase::Transfer => (
-                fila_compacta(
-                    icono_teñido(icono_inline(DOCUMENTO), 16.0, tema::texto()),
-                    &self.estado.titulo,
-                    TRANSFER_COMPACTO_W - 40.0,
-                    format!("{:.0} %", self.estado.nivel.clamp(0.0, 1.0) * 100.0),
-                    tema::TEXTO2,
-                ),
-                TRANSFER_COMPACTO_W,
-                12,
-            ),
+            Clase::Transfer => {
+                let (titulo, tinta, dato, ancho) = match self.estado.transferencia.resultado() {
+                    Some((texto, color)) => (texto, color, String::new(), TRANSFER_COMPACTO_W),
+                    None => (
+                        self.estado.titulo.as_str(),
+                        tema::texto(),
+                        format!("{:.0} %", self.estado.nivel.clamp(0.0, 1.0) * 100.0),
+                        TRANSFER_COMPACTO_W - 40.0,
+                    ),
+                };
+                (
+                    fila_compacta(
+                        icono_teñido(icono_inline(DOCUMENTO), 16.0, tinta),
+                        titulo,
+                        ancho,
+                        dato,
+                        tema::texto2(),
+                    ),
+                    TRANSFER_COMPACTO_W,
+                    12,
+                )
+            }
             Clase::Calendar => (
                 fila_compacta(
                     icono_teñido(icono_inline(CALENDARIO), 16.0, tema::texto()),
                     &self.estado.titulo,
                     CALENDARIO_COMPACTO_W - 64.0,
                     cuenta_atras(self.estado.restante_ms),
-                    tema::TEXTO2,
+                    tema::texto2(),
                 ),
                 CALENDARIO_COMPACTO_W,
                 12,
@@ -1946,7 +2088,7 @@ impl Actividad {
                         if peor.is_some_and(|m| m.critica) {
                             tema::rojo()
                         } else {
-                            tema::TEXTO2
+                            tema::texto2()
                         },
                     ),
                     AURICULARES_COMPACTO_W,
@@ -1977,32 +2119,43 @@ impl Actividad {
                 12,
             ),
         };
-        // Se ve una, pero las demás siguen ahí: el «+N» lo dice sin quitarle
-        // sitio a la principal, que conserva su ancho fijo.
-        let (contenido, ancho) = match self.otras() {
-            0 => (contenido, ancho),
-            n => (
-                row![
-                    container(contenido).width(Length::Fill),
-                    text(format!("+{n}"))
-                        .size(11)
-                        .font(negrita())
-                        .color(tema::TEXTO2)
-                        .width(Length::Fixed(CONTADOR_W - 8.0))
-                        .align_x(Horizontal::Right),
-                ]
-                .spacing(8)
-                .align_y(Vertical::Center)
-                .into(),
-                ancho + CONTADOR_W,
-            ),
+        let ancho = ancho + self.ancho_indicadores();
+        let mut fila = row![container(contenido).width(Length::Fill)]
+            .spacing(8)
+            .align_y(Vertical::Center);
+        for b in self.indicadores() {
+            fila = fila.push(if b.clase == Clase::Recorder && b.activa {
+                container(punto(true, tema::rojo(), 9.0))
+                    .center(16.0)
+                    .into()
+            } else {
+                icono_columna(b, 16.0)
+            });
+        }
+        if self.otras() > 2 {
+            fila = fila.push(
+                text(format!("+{}", self.otras() - 2))
+                    .size(11)
+                    .font(negrita())
+                    .color(tema::texto2())
+                    .width(16.0),
+            );
+        }
+        let contenido = fila.into();
+        // El anillo de la música, a la misma distancia del borde por los tres
+        // lados: es lo que lo hace concéntrico con la cápsula.
+        let (v, izquierda) = if self.estado.clase == Clase::Player {
+            let aire = (PLAYER_COMPACTO_H - ANILLO_COMPACTO) / 2.0;
+            (aire, aire)
+        } else {
+            (4.0, lados as f32)
         };
-        tarjeta(
+        tarjeta_v(
             contenido,
             ancho,
             PLAYER_COMPACTO_H,
             RADIO_COMPACTO,
-            [4, lados],
+            [v, lados as f32, v, izquierda],
         )
     }
 
@@ -2081,7 +2234,7 @@ impl Actividad {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
                     Space::new().height(Length::Fixed(2.0)),
-                    container(text(estado).size(13).color(tema::TEXTO2))
+                    container(text(estado).size(13).color(tema::texto2()))
                         .width(Length::Fill)
                         .height(Length::Fixed(ESTADO_H))
                         .align_x(Horizontal::Center),
@@ -2112,6 +2265,48 @@ impl Actividad {
             Clase::Transfer => {
                 let f = self.estado.nivel.clamp(0.0, 1.0);
                 let ancho_texto = ancho_util - 44.0 - 14.0;
+                let detalle: PanelElement<'_> =
+                    if let Some((resultado, color)) = self.estado.transferencia.resultado() {
+                        container(text(resultado).font(negrita()).size(14).color(color))
+                            .height(Length::Fixed(BARRA_GRUESO + 10.0 + TRANSFER_INFO_H))
+                            .align_y(Vertical::Center)
+                            .into()
+                    } else {
+                        column![
+                            // Verde y no acento: la barra informa, no se toca.
+                            barra(f, tema::verde()),
+                            Space::new().height(Length::Fixed(10.0)),
+                            container(
+                                row![
+                                    text(match self.estado.transferencia {
+                                        Transferencia::EnCurso(n) if n > 1 => format!(
+                                            "{n} {} · {:.0} %",
+                                            t("operaciones", "operations"),
+                                            f * 100.0
+                                        ),
+                                        _ => format!("{:.0} %", f * 100.0),
+                                    })
+                                    .size(12)
+                                    .font(negrita()),
+                                    Space::new().width(Length::Fill),
+                                    text(if self.estado.restante_ms >= 0 {
+                                        format!(
+                                            "{} {}",
+                                            t("Quedan", "Left:"),
+                                            formato_corto(self.estado.restante_ms)
+                                        )
+                                    } else {
+                                        String::new()
+                                    })
+                                    .size(12)
+                                    .color(tema::texto2()),
+                                ]
+                                .align_y(Vertical::Center)
+                            )
+                            .height(Length::Fixed(TRANSFER_INFO_H)),
+                        ]
+                        .into()
+                    };
                 column![
                     container(
                         row![
@@ -2131,7 +2326,7 @@ impl Actividad {
                                     12.0
                                 ))
                                 .size(12)
-                                .color(tema::TEXTO2)
+                                .color(tema::texto2())
                                 .wrapping(iced_core::text::Wrapping::None),
                             ]
                             .spacing(3),
@@ -2141,30 +2336,9 @@ impl Actividad {
                     )
                     .height(Length::Fixed(TRANSFER_CAB_H)),
                     Space::new().height(Length::Fixed(18.0)),
-                    // Verde y no acento: la barra informa, no se toca.
-                    barra(f, tema::verde()),
-                    Space::new().height(Length::Fixed(10.0)),
-                    container(
-                        row![
-                            text(format!("{:.0} %", f * 100.0)).size(12).font(negrita()),
-                            Space::new().width(Length::Fill),
-                            text(if self.estado.restante_ms >= 0 {
-                                format!(
-                                    "{} {}",
-                                    t("Quedan", "Left:"),
-                                    formato_corto(self.estado.restante_ms)
-                                )
-                            } else {
-                                String::new()
-                            })
-                            .size(12)
-                            .color(tema::TEXTO2),
-                        ]
-                        .align_y(Vertical::Center)
-                    )
-                    .height(Length::Fixed(TRANSFER_INFO_H)),
+                    detalle,
                     Space::new().height(Length::Fixed(18.0)),
-                    boton(t("Cancelar", "Cancel"), Boton::Secundario),
+                    boton(self.estado.transferencia.boton().0, Boton::Secundario),
                 ]
                 .into()
             }
@@ -2199,14 +2373,14 @@ impl Actividad {
                             14.0
                         ))
                         .size(14)
-                        .color(tema::TEXTO2)
+                        .color(tema::texto2())
                         .wrapping(iced_core::text::Wrapping::None)
                     )
                     .height(Length::Fixed(CAL_SUB_H)),
                     Space::new().height(Length::Fixed(12.0)),
                     container(
                         row![
-                            icono_teñido(icono_inline(RELOJ), 16.0, tema::TEXTO2),
+                            icono_teñido(icono_inline(RELOJ), 16.0, tema::texto2()),
                             text(if en_curso {
                                 t("Ya ha empezado", "Already started").to_string()
                             } else {
@@ -2217,7 +2391,7 @@ impl Actividad {
                                 )
                             })
                             .size(13)
-                            .color(tema::TEXTO2),
+                            .color(tema::texto2()),
                         ]
                         .spacing(8)
                         .align_y(Vertical::Center)
@@ -2374,7 +2548,7 @@ impl Actividad {
             if mas_activo {
                 tema::texto()
             } else {
-                tema::TEXTO2
+                tema::texto2()
             },
         ))
         .width(Length::Fixed(MAS_W))
@@ -2382,8 +2556,7 @@ impl Actividad {
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .style(move |_| container::Style {
-            background: mas_activo
-                .then(|| tema::relieve_interior(Color::from_rgb8(0x1c, 0x1c, 0x1e)).into()),
+            background: mas_activo.then(|| tema::superficie_en_tarjeta().into()),
             border: Border {
                 radius: (MAS_H / 2.0).into(),
                 ..Default::default()
@@ -2405,7 +2578,7 @@ impl Actividad {
                 text(self.app_nombre.clone())
                     .size(12)
                     .font(negrita())
-                    .color(tema::TEXTO2)
+                    .color(tema::texto2())
                     .wrapping(iced_core::text::Wrapping::None),
                 Space::new().width(Length::Fixed(7.0)),
                 icono_teñido(icono_propio("chevron-derecha"), 12.0, apagado(0.6)),
@@ -2430,10 +2603,14 @@ impl Actividad {
     fn menu(&self) -> PanelElement<'_> {
         let primera = self.es_la_primera();
         let fila = |svg: &str, etiqueta: String, apagada: bool| -> PanelElement<'static> {
-            let tinta = if apagada { tema::TEXTO2 } else { tema::texto() };
+            let tinta = if apagada {
+                tema::texto2()
+            } else {
+                tema::texto()
+            };
             container(
                 row![
-                    icono_teñido(icono_inline(svg), 18.0, tema::TEXTO2),
+                    icono_teñido(icono_inline(svg), 18.0, tema::texto2()),
                     text(etiqueta).size(14.5).font(medio()).color(tinta),
                 ]
                 .spacing(10)
@@ -2722,7 +2899,7 @@ impl Actividad {
                         t("Respuesta", "Answer")
                     })
                     .size(11)
-                    .color(tema::mezclar(tema::texto(), tema::TEXTO2, 0.75)),
+                    .color(tema::mezclar(tema::texto(), tema::texto2(), 0.75)),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2762,7 +2939,7 @@ impl Actividad {
                     .size(tema::T_CUERPO)
                     .line_height(iced_core::text::LineHeight::Absolute(ASIS_LINEA_H.into()))
                     .wrapping(iced_core::text::Wrapping::None)
-                    .color(tema::mezclar(tema::texto(), tema::TEXTO2, 0.75))
+                    .color(tema::mezclar(tema::texto(), tema::texto2(), 0.75))
             )
             .height(self.alto_cuerpo_asistente()),
             Space::new().height(20),
@@ -2791,7 +2968,7 @@ impl Actividad {
     fn cabecera_player(&self) -> PanelElement<'_> {
         let ancho = ABIERTO_W - PAD * 2.0 - ARTE - 16.0;
         row![
-            caratula(self.arte.as_ref(), ARTE),
+            caratula(self.arte.as_ref().map(|a| &a.cuadro), ARTE),
             column![
                 text(crate::emergente::recortar_texto(
                     &self.estado.titulo,
@@ -2807,7 +2984,7 @@ impl Actividad {
                     14.0
                 ))
                 .size(14)
-                .color(tema::TEXTO2)
+                .color(tema::texto2())
                 .wrapping(iced_core::text::Wrapping::None),
             ]
             .spacing(4)
@@ -2821,7 +2998,7 @@ impl Actividad {
     // 0.1.0
     fn controles(&self, color: Color) -> PanelElement<'_> {
         let central = if self.estado.pausado { PLAY } else { PAUSA };
-        let plano = |activo: bool| if activo { color } else { tema::TEXTO2 };
+        let plano = |activo: bool| if activo { color } else { tema::texto2() };
         container(
             row![
                 icono_teñido(icono_inline(ALEATORIO), 20.0, plano(self.estado.aleatorio)),
@@ -2871,7 +3048,7 @@ impl Actividad {
         } else {
             0.0
         };
-        let tiempo = |ms: i64| text(formato_corto(ms)).size(12).color(tema::TEXTO2);
+        let tiempo = |ms: i64| text(formato_corto(ms)).size(12).color(tema::texto2());
         container(
             row![
                 container(tiempo(pos)).width(Length::Fixed(TIEMPO_W)),
@@ -2880,7 +3057,7 @@ impl Actividad {
                 container(
                     text(format!("-{}", formato_corto((total - pos).max(0))))
                         .size(12)
-                        .color(tema::TEXTO2)
+                        .color(tema::texto2())
                 )
                 .width(Length::Fixed(TIEMPO_W))
                 .align_x(Horizontal::Right),
@@ -2903,7 +3080,7 @@ impl Actividad {
         } else if self.vista == Vista::Cola {
             color
         } else {
-            tema::TEXTO2
+            tema::texto2()
         };
         container(
             row![
@@ -2920,7 +3097,7 @@ impl Actividad {
                 )
                 .width(Length::Fixed(ABIERTO_W / 2.0 - PAD)),
                 Space::new().width(Length::Fixed(16.0)),
-                icono_teñido(icono_inline(VOLUMEN), ICONO_FILA, tema::TEXTO2),
+                icono_teñido(icono_inline(VOLUMEN), ICONO_FILA, tema::texto2()),
                 Space::new().width(Length::Fixed(10.0)),
                 deslizador(self.estado.volumen, color),
             ]
@@ -2938,7 +3115,7 @@ impl Actividad {
                 text(t("A continuación", "Up next"))
                     .size(12)
                     .font(medio())
-                    .color(tema::TEXTO2)
+                    .color(tema::texto2())
             )
             .height(Length::Fixed(COLA_CAB_H))
             .align_y(Vertical::Center),
@@ -2953,10 +3130,10 @@ impl Actividad {
                         // cargar.
                         match self.miniaturas.get(&item.id) {
                             Some(m) => caratula(Some(m), 42.0),
-                            None if actual => caratula(self.arte.as_ref(), 42.0),
+                            None if actual => caratula(self.arte.as_ref().map(|a| &a.cuadro), 42.0),
                             // Sobre el gris de la cola, el hueco va del color
                             // de la tarjeta: con el mismo gris desaparecía.
-                            None => caratula_vacia(42.0, tema::card()),
+                            None => caratula_vacia(42.0, tema::card(), RADIO_PORTADA),
                         },
                         column![
                             text(crate::emergente::recortar_texto(
@@ -2967,7 +3144,11 @@ impl Actividad {
                             .size(14)
                             .font(negrita())
                             .wrapping(iced_core::text::Wrapping::None)
-                            .color(if actual { color } else { tema::texto() }),
+                            .color(if actual {
+                                color
+                            } else {
+                                tema::texto()
+                            }),
                             text(crate::emergente::recortar_texto(
                                 &item.artista,
                                 ABIERTO_W - PAD * 2.0 - 125.0,
@@ -2975,7 +3156,7 @@ impl Actividad {
                             ))
                             .size(12)
                             .wrapping(iced_core::text::Wrapping::None)
-                            .color(tema::TEXTO2),
+                            .color(tema::texto2()),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
@@ -2985,7 +3166,7 @@ impl Actividad {
                             String::new()
                         })
                         .size(12)
-                        .color(tema::TEXTO2),
+                        .color(tema::texto2()),
                         icono_teñido(
                             icono_inline(if item.favorita {
                                 CORAZON_LLENO
@@ -3059,18 +3240,6 @@ fn recortar_final(texto: &str, ancho: f32, tamaño: f32, fuente: Font) -> String
     let i = cortes.partition_point(|&i| medir(&texto[i..]) > limite);
     let i = cortes.get(i).copied().unwrap_or(texto.len());
     format!("…{}", texto[i..].trim_start())
-}
-
-// 0.1.0
-fn tarjeta<'a>(
-    contenido: PanelElement<'a>,
-    w: f32,
-    h: f32,
-    radio: f32,
-    padding: [u16; 2],
-) -> PanelElement<'a> {
-    let (v, hh) = (padding[0] as f32, padding[1] as f32);
-    tarjeta_v(contenido, w, h, radio, [v, hh, v, hh])
 }
 
 /// La tarjeta, con el padding por lados.
@@ -3224,22 +3393,42 @@ fn orbe(tonos: [Color; 3], lado: f32) -> PanelElement<'static> {
         .into()
 }
 
+/// Radio de la carátula como fracción de su lado. El mismo con portada y sin
+/// ella, para que las dos tengan la misma curva a cualquier tamaño.
+const RADIO_PORTADA: f32 = 0.22;
+
+/// La carátula en las dos formas en que sale.
+// añadido en la 0.2.4
+struct Arte {
+    cuadro: image::Handle,
+    disco: image::Handle,
+}
+
+impl Arte {
+    fn nuevo(p: &Portada) -> Option<Self> {
+        Some(Self {
+            cuadro: preparar_portada(p, ARTE_PX, RADIO_PORTADA)?,
+            disco: preparar_portada(p, DISCO_PX, 0.5)?,
+        })
+    }
+}
+
 /// La carátula, o un cuadrado de superficie con una nota cuando no hay
 /// ninguna. Sin sombra de color: era un halo que cambiaba con cada disco.
 // 0.1.0
 fn caratula(arte: Option<&image::Handle>, lado: f32) -> PanelElement<'static> {
     match arte {
         Some(h) => image(h.clone()).width(lado).height(lado).into(),
-        None => caratula_vacia(lado, tema::superficie_en_tarjeta()),
+        None => caratula_vacia(lado, tema::superficie_en_tarjeta(), RADIO_PORTADA),
     }
 }
 
 // 0.1.0
-fn caratula_vacia(lado: f32, fondo: Color) -> PanelElement<'static> {
+fn caratula_vacia(lado: f32, fondo: Color, radio: f32) -> PanelElement<'static> {
     container(icono_teñido(
         icono_propio("musica"),
         lado * 0.46,
-        tema::TEXTO2,
+        tema::texto2(),
     ))
     .width(Length::Fixed(lado))
     .height(Length::Fixed(lado))
@@ -3248,7 +3437,7 @@ fn caratula_vacia(lado: f32, fondo: Color) -> PanelElement<'static> {
     .style(move |_| container::Style {
         background: Some(fondo.into()),
         border: Border {
-            radius: (lado * 0.22).into(),
+            radius: (lado * radio).into(),
             ..Default::default()
         },
         ..Default::default()
@@ -3385,7 +3574,7 @@ fn boton_con(rotulo: &'static str, relleno: Color, tinta: Color) -> PanelElement
 
 // 0.1.0
 fn rotulo(t: &'static str) -> PanelElement<'static> {
-    container(text(t).size(12).font(medio()).color(tema::TEXTO2))
+    container(text(t).size(12).font(medio()).color(tema::texto2()))
         .height(Length::Fixed(ROTULO_H))
         .align_y(Vertical::Center)
         .into()
@@ -3428,7 +3617,7 @@ fn filas_metricas(
             filas = filas.push(divisor());
         }
         let (valor, c) = if cero_desconocido && desconocida(m) {
-            ("—".to_string(), tema::TEXTO2)
+            ("—".to_string(), tema::texto2())
         } else if m.critica {
             (m.texto.clone(), tema::rojo())
         } else {
@@ -3505,10 +3694,6 @@ fn deslizador(volumen: u8, color: Color) -> PanelElement<'static> {
     .into()
 }
 
-/// Un icono de la columna: círculo del color de su actividad con el glifo en
-/// blanco. Las que no son la actual se apagan hacia el negro de la isla (32 %
-/// de su color): se adivinan sin competir con la que se mira.
-// añadido en la 0.2.0
 /// Órdenes de la isla misma, no de la app: las intercepta el shell.
 // añadido en la 0.2.2
 pub const ISLA_ABRIR: &str = "isla:abrir";
@@ -3525,9 +3710,7 @@ fn nombre_app(estado: &Estado) -> String {
     if estado.clase == Clase::Auriculares {
         return t("Ajustes", "Settings").into();
     }
-    let cola = estado.app_id.rsplit('.').next().unwrap_or(&estado.app_id);
-    crate::apps::por_app_id(&estado.app_id)
-        .or_else(|| crate::apps::por_app_id(&format!("bookos-{cola}")))
+    crate::lanzador_actividad(&estado.app_id)
         .map(|a| a.nombre)
         .unwrap_or_else(|| {
             match estado.clase {
@@ -3558,13 +3741,15 @@ const MODOS_RUIDO: [u8; 3] = [0, 2, 1];
 /// El segmentado del HIG (§9): fondo r12 con 3 de relleno, pestañas r10 de
 /// 13/600; la activa con la pareja blanca/negra de la isla.
 // añadido en la 0.2.2
+// modificado en la 0.2.4 -- la pista sale del tema: fija en #1C1C1E era una
+// mancha negra en la isla clara y no se distinguía de la tarjeta en la oscura.
 fn segmentado_ruido(modo: u8) -> PanelElement<'static> {
     let pestana = |m: u8, etiqueta: &'static str| -> PanelElement<'static> {
         let activa = m == modo;
         container(text(etiqueta).size(13).font(negrita()).color(if activa {
             Color::BLACK
         } else {
-            tema::TEXTO2
+            tema::texto2()
         }))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -3595,7 +3780,7 @@ fn segmentado_ruido(modo: u8) -> PanelElement<'static> {
     .height(Length::Fixed(BOTON_H))
     .padding(3)
     .style(|_| container::Style {
-        background: Some(Color::from_rgb8(0x1c, 0x1c, 0x1e).into()),
+        background: Some(tema::superficie_en_tarjeta().into()),
         border: Border {
             radius: 12.0.into(),
             ..Default::default()
@@ -3606,15 +3791,16 @@ fn segmentado_ruido(modo: u8) -> PanelElement<'static> {
 }
 
 fn icono_columna(b: &Burbuja, lado: f32) -> PanelElement<'static> {
-    let fondo = if b.actual {
+    let destacado = b.actual || b.clase == Clase::Timer && b.color == tema::rojo();
+    let fondo = if destacado {
         b.color
     } else {
         tema::mezclar(isla(), b.color, 0.32)
     };
-    let tinta = if b.actual {
+    let tinta = if destacado {
         Color::WHITE
     } else {
-        tema::mezclar(isla(), Color::WHITE, 0.45)
+        tema::texto()
     };
     let px = lado * 0.55;
     let dentro: PanelElement<'static> = match b.clase {
@@ -3646,7 +3832,7 @@ fn icono_columna(b: &Burbuja, lado: f32) -> PanelElement<'static> {
 /// El punto de la grabadora, liso: el rojo ya basta para llamar la atención.
 // 0.1.0
 fn punto(activa: bool, color: Color, lado: f32) -> PanelElement<'static> {
-    let c = if activa { color } else { tema::TEXTO2 };
+    let c = if activa { color } else { tema::texto2() };
     container(Space::new())
         .width(Length::Fixed(lado))
         .height(Length::Fixed(lado))
@@ -3852,8 +4038,9 @@ const ALEATORIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 // 0.1.0
 pub fn color_burbuja(e: &Estado) -> Color {
     match e.clase {
+        Clase::Timer if e.restante_ms < 0 => tema::rojo(),
         Clase::Recorder => tema::rojo(),
-        Clase::Monitor | Clase::Auriculares => tema::TEXTO2,
+        Clase::Monitor | Clase::Auriculares => tema::texto2(),
         Clase::Player | Clase::Timer | Clase::Transfer | Clase::Calendar => tema::acento(),
         Clase::Asistente(_) => tema::roles_paleta(["blue"]).map_or(tema::acento(), |[c]| c),
     }
@@ -3866,8 +4053,7 @@ pub fn color_burbuja(e: &Estado) -> Color {
 /// que el radio del borde no la recorta y la carátula salía con las cuatro
 /// esquinas cuadradas dentro de una tarjeta redondeada.
 // 0.1.0
-fn preparar_portada(portada: Option<&Portada>, lado: u32) -> Option<image::Handle> {
-    let p = portada?;
+fn preparar_portada(p: &Portada, lado: u32, radio: f32) -> Option<image::Handle> {
     if p.width == 0 || p.height == 0 {
         return None;
     }
@@ -3899,15 +4085,13 @@ fn preparar_portada(portada: Option<&Portada>, lado: u32) -> Option<image::Handl
         width: lado,
         height: lado,
     };
-    let r = redondear(&p);
+    let r = redondear(&p, radio);
     Some(image::Handle::from_rgba(r.width, r.height, r.rgba))
 }
 
 // 0.1.0
-fn redondear(p: &Portada) -> Portada {
-    // El mismo 22 % de radio que usa la carátula sin portada, para que las dos
-    // tengan la misma curva a cualquier tamaño.
-    let radio = p.width.min(p.height) as f32 * 0.22;
+fn redondear(p: &Portada, radio: f32) -> Portada {
+    let radio = p.width.min(p.height) as f32 * radio;
     let mut rgba = p.rgba.clone();
     crate::redondear_esquinas(&mut rgba, p.width, p.height, radio, crate::Alfa::Recto);
     Portada {
@@ -4055,6 +4239,7 @@ mod tests {
             subtitulo: "Autor".into(),
             posicion_ms: 30_000,
             duracion_ms: 120_000,
+            transferencia: Default::default(),
             restante_ms: 30_000,
             volumen: 70,
             nivel: 0.5,
@@ -4765,7 +4950,7 @@ mod tests {
             width: 100,
             height: 100,
         };
-        let r = redondear(&p);
+        let r = redondear(&p, RADIO_PORTADA);
         let alfa = |x: usize, y: usize| r.rgba[(y * 100 + x) * 4 + 3];
         assert_eq!(alfa(50, 50), 255, "el centro se mantiene opaco");
         assert_eq!(alfa(0, 0), 0, "la esquina se recorta");
@@ -4823,8 +5008,7 @@ mod tests {
         }
     }
 
-    /// Una actividad a la vez: con otras vivas la píldora solo crece lo del
-    /// «+N», y en la compacta no hay nada más que pulsar.
+    /// La actividad principal conserva su espacio al aparecer un indicador.
     #[test]
     fn la_compacta_es_una_sola_actividad() {
         let mut a = Actividad::nueva(estado(Clase::Player), false);
@@ -4842,6 +5026,25 @@ mod tests {
             a.burbuja_en(MARGEN_SOMBRA + 10.0, MARGEN_SOMBRA + 10.0),
             None
         );
+    }
+
+    #[test]
+    fn la_isla_compacta_prioriza_los_indicadores_de_grabacion_y_reloj() {
+        let mut a = Actividad::nueva(estado(Clase::Player), false);
+        a.poner_burbujas(vec![
+            Burbuja {
+                actual: true,
+                ..burbuja("musica", Clase::Player)
+            },
+            burbuja("copia", Clase::Transfer),
+            burbuja("micro", Clase::Recorder),
+            burbuja("reloj", Clase::Timer),
+        ]);
+        let x = MARGEN_SOMBRA + a.inicio_indicadores() + CONTADOR_W / 2.0;
+        let y = MARGEN_SOMBRA + a.alto_pildora() / 2.0;
+        assert_eq!(a.burbuja_en(x, y), Some("micro"));
+        assert_eq!(a.burbuja_en(x + CONTADOR_W, y), Some("reloj"));
+        assert_eq!(a.burbuja_en(x + 2.0 * CONTADOR_W, y), None);
     }
 
     /// Abierta, la columna va en su propio hueco (la tarjeta crece lo que mide)

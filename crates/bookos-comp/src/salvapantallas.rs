@@ -151,8 +151,8 @@ struct Disco {
     ultimo: Option<Punto>,
 }
 
-/// Quién lo puso decide qué lo quita. Puesto a mano, solo el mismo atajo: es
-/// un «déjalo así» deliberado. Por inactividad, como en una tele, cualquier
+/// Quién lo puso decide qué lo quita. Puesto a mano, solo el teclado: es un
+/// «déjalo así» deliberado y rozar el ratón no cuenta. Por inactividad, como en una tele, cualquier
 /// tecla o movimiento: si no, volver al ordenador obligaría a saberse el atajo
 /// para llegar a la contraseña del bloqueo que tiene debajo. La vista previa
 /// también sale con la entrada, para poder volver directamente a Ajustes.
@@ -169,6 +169,9 @@ pub struct Estado {
     pub inactividad: Duration,
     /// Inactividad tras la que se apaga la pantalla, con o sin salvapantallas.
     pub apagado: Duration,
+    /// La pulsación en curso acaba de encender la pantalla: no se escribe.
+    // añadido en la 0.2.4
+    pub tecla_enciende: bool,
     alarma: Option<RegistrationToken>,
     alarma_apagado: Option<RegistrationToken>,
     fotograma: Option<RegistrationToken>,
@@ -182,6 +185,7 @@ impl Estado {
             estilo,
             inactividad: Duration::from_secs(segundos),
             apagado: Duration::from_secs(apagado),
+            tecla_enciende: false,
             alarma: None,
             alarma_apagado: None,
             fotograma: None,

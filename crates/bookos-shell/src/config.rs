@@ -1826,10 +1826,14 @@ fn lanzador(spec: &str) -> Option<Lanzador> {
     if exec == LAUNCHPAD && icono == "launchpad-cohete" {
         icono = crate::icono::LAUNCHPAD.into();
     }
+    let mut app_id = o_exec(iter.next());
+    if exec == "bookos-system-monitor" && app_id == "com.org.bookos" {
+        app_id = exec.clone();
+    }
     Some(Lanzador {
         etiqueta,
         icono,
-        app_id: o_exec(iter.next()),
+        app_id,
         exec,
     })
 }
@@ -2326,6 +2330,17 @@ pub fn ruta() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conserva_el_anclaje_antiguo_del_monitor() {
+        let monitor =
+            lanzador("bookos-system-monitor:Monitor:bookos-system-monitor:com.org.bookos")
+                .expect("lanzador con ejecutable");
+        assert!(crate::es_de_la_app(
+            "com.bookos.systemmonitor",
+            &monitor.app_id
+        ));
+    }
 
     #[test]
     fn los_usos_admiten_un_igual_en_el_exec() {

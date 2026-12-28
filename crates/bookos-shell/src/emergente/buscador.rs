@@ -517,6 +517,10 @@ pub struct Buscador {
     cursor: usize,
     // añadido en la 0.2.2
     ambito: Ambito,
+    /// Zenith se distribuye aparte: sin él, sus filas y su píldora mandarían la
+    /// consulta a un socket que no existe.
+    // añadido en la 0.2.4
+    zenith: bool,
     /// Búsqueda de archivos pendiente de debounce (evita lanzar un `plocate`
     /// por cada tecla cuando se escribe rápido).
     pendiente_archivos: Option<(u64, String, std::time::Instant)>,
@@ -591,6 +595,7 @@ impl Buscador {
             consulta: String::new(),
             cursor: 0,
             ambito: Ambito::Todo,
+            zenith: apps::hay_zenith(),
             pendiente_archivos: None,
             en_curso: None,
             busqueda_gen: 0,
@@ -715,7 +720,7 @@ impl Buscador {
             .then(|| self.consulta.strip_prefix('@'))
             .flatten()
             .filter(|resto| !resto.contains(char::is_whitespace))
-            .map(menciones);
+            .map(|resto| menciones(resto, self.zenith));
         let mut nombre_archivo: Option<String> = None;
         self.resultados = match self.ambito {
             _ if mencion.is_some() => mencion.unwrap_or_default(),
@@ -728,7 +733,7 @@ impl Buscador {
                     &self.consulta,
                 );
                 self.promover_intencion_directa(&mut lista);
-                lista.extend(puertas(&self.consulta, lista.len()));
+                lista.extend(puertas(&self.consulta, lista.len(), self.zenith));
                 if let Some(nivel) = self.nivel_para() {
                     // El atajo que abre la tarjeta del mismo nombre sobra: la
                     // fila de nivel ya hace más.
@@ -1315,7 +1320,9 @@ impl Buscador {
             T::Caracter(' ')
                 if self.ambito == Ambito::Todo && self.cursor == self.consulta.len() =>
             {
-                match Ambito::por_palabra(self.consulta.trim()) {
+                match Ambito::por_palabra(self.consulta.trim())
+                    .filter(|a| self.zenith || *a != Ambito::Zenith)
+                {
                     Some(ambito) => self.entrar(ambito, String::new()),
                     None => self.insertar_cadena(" "),
                 }
@@ -2211,7 +2218,8 @@ fn pildora(nombre: &str, colores: Colores) -> PanelElement<'_> {
 /// A quién se le puede hablar con «@»: los que empiezan por lo escrito tras la
 /// arroba. Con solo «@» salen todos.
 // añadido en la 0.2.2
-fn menciones(prefijo: &str) -> Vec<Resultado> {
+// modificado en la 0.2.4 -- sin Zenith instalado no se ofrece
+fn menciones(prefijo: &str, zenith: bool) -> Vec<Resultado> {
     let p = apps::normalizar(prefijo);
     let todas: [(Ambito, &[&str], &'static str, Option<Icono>); 2] = [
         (
@@ -2235,6 +2243,7 @@ fn menciones(prefijo: &str) -> Vec<Resultado> {
     ];
     todas
         .into_iter()
+        .filter(|(ambito, ..)| zenith || *ambito != Ambito::Zenith)
         .filter(|(_, palabras, ..)| palabras.iter().any(|w| w.starts_with(&p)))
         .map(|(ambito, _, detalle, icono)| Resultado::Mencion {
             ambito,
@@ -2248,13 +2257,14 @@ fn menciones(prefijo: &str) -> Vec<Resultado> {
 /// lista del ámbito general. Zenith solo con dos palabras o más: una sola
 /// es casi siempre el nombre de una app y la fila estorbaría.
 // añadido en la 0.2.2
-fn puertas(consulta: &str, ocupadas: usize) -> Vec<Resultado> {
+// modificado en la 0.2.4 -- sin Zenith instalado no se ofrece
+fn puertas(consulta: &str, ocupadas: usize, zenith: bool) -> Vec<Resultado> {
     let texto = consulta.trim();
     if texto.chars().count() < 3 || texto.starts_with('>') {
         return Vec::new();
     }
     let mut lista = Vec::new();
-    if texto.split_whitespace().nth(1).is_some() {
+    if zenith && texto.split_whitespace().nth(1).is_some() {
         lista.push(Resultado::Ambito {
             ambito: Ambito::Zenith,
             texto: texto.to_string(),
@@ -3859,6 +3869,7 @@ mod pruebas {
     fn la_palabra_y_el_tabulador_abren_el_ambito() {
         use crate::TeclaPulsada as T;
         let mut b = Buscador::new((1440.0, 900.0), Vec::new());
+        b.zenith = true;
         for c in "zenith ".chars() {
             b.tecla(T::Caracter(c));
         }
@@ -3902,11 +3913,39 @@ mod pruebas {
     }
 
     fn buscador_con(consulta: &str) -> Buscador {
+        buscador_segun(consulta, true)
+    }
+
+    /// Con `zenith` fijo: si no, el resultado dependería de lo que tenga
+    /// instalado quien pasa los tests.
+    fn buscador_segun(consulta: &str, zenith: bool) -> Buscador {
         let mut b = Buscador::new((1440.0, 900.0), Vec::new());
+        b.zenith = zenith;
         for c in consulta.chars() {
             b.tecla(crate::TeclaPulsada::Caracter(c));
         }
         b
+    }
+
+    #[test]
+    fn sin_zenith_instalado_el_buscador_no_lo_ofrece() {
+        for consulta in ["@", "@zen", "pon música tranquila", "brillo 30"] {
+            let b = buscador_segun(consulta, false);
+            assert!(
+                !b.resultados.iter().any(|r| matches!(
+                    r,
+                    Resultado::Ambito { ambito: Ambito::Zenith, .. }
+                        | Resultado::Mencion { ambito: Ambito::Zenith, .. }
+                )),
+                "«{consulta}» ofrece Zenith"
+            );
+        }
+        for consulta in ["zenith ", "@z ", "? "] {
+            let b = buscador_segun(consulta, false);
+            assert_eq!(b.ambito, Ambito::Todo, "«{consulta}» entra en Zenith");
+            assert_eq!(b.consulta, consulta, "el espacio se escribe como en cualquier palabra");
+        }
+        assert_eq!(buscador_segun("archivos ", false).ambito, Ambito::Archivos);
     }
 
     /// «@» a secas lista a quién hablar; con letras filtra; Intro pone la píldora.

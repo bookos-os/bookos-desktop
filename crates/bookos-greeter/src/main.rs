@@ -1,5 +1,4 @@
 mod ipc;
-mod lente;
 mod protocolo;
 mod sistema;
 mod usuarios;
@@ -18,6 +17,13 @@ use sistema::{EstadoBateria, EstadoWifi, Idioma, RedWifi};
 use usuarios::Persona;
 
 const SACUDIDA: Duration = Duration::from_millis(520);
+/// Lo que hay que mover el ratón, en lógicos, para que sea arrastre y no clic.
+const UMBRAL_ARRASTRE: f32 = 10.0;
+/// Lo que se arrastra, en lógicos, para pasar una cuenta.
+const PASO_ARRASTRE: f32 = 116.0;
+/// Un touchpad manda decenas de avisos por gesto: tras un paso, la rueda calla
+/// este rato para que un gesto sea una cuenta y no cinco.
+const PAUSA_RUEDA: Duration = Duration::from_millis(260);
 
 // 0.1.1
 // modified 0.2.4 -- el prototipo comparte el fondo sin abrir otro compositor
@@ -103,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 usuarios::leer()
             };
             if previa {
-                // Con una sola cuenta la lente no tiene vecinas que mover.
+                // Con una sola cuenta la fila no tiene vecinas que mover.
                 for nombre in ["Laura", "Álvaro"]
                     .iter()
                     .skip(personas.len().saturating_sub(1))
@@ -164,13 +170,36 @@ fn entrada(
     _: iced::window::Id,
 ) -> Option<Mensaje> {
     use iced::keyboard::{Event as Tecla, Key, key::Named};
-    use iced::{Event, mouse};
+    use iced::{Event, mouse, touch};
     let libre = estado == iced::event::Status::Ignored;
     match evento {
         Event::Mouse(mouse::Event::CursorMoved { position }) => {
             Some(Mensaje::Puntero(Some(position)))
         }
         Event::Mouse(mouse::Event::CursorLeft) => Some(Mensaje::Puntero(None)),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if libre => {
+            Some(Mensaje::Pulsar(None))
+        }
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Mensaje::Soltar),
+        Event::Mouse(mouse::Event::WheelScrolled { delta }) if libre => {
+            // Una muesca de rueda es un paso entero; el touchpad se acumula.
+            let (x, y, paso) = match delta {
+                mouse::ScrollDelta::Lines { x, y } => (x, y, 16.0),
+                mouse::ScrollDelta::Pixels { x, y } => (x, y, 1.0),
+            };
+            Some(Mensaje::Rueda(
+                -paso * if x.abs() > y.abs() { x } else { y },
+            ))
+        }
+        Event::Touch(touch::Event::FingerPressed { position, .. }) if libre => {
+            Some(Mensaje::Pulsar(Some(position)))
+        }
+        Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+            Some(Mensaje::Puntero(Some(position)))
+        }
+        Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+            Some(Mensaje::Soltar)
+        }
         Event::Keyboard(Tecla::KeyPressed {
             key,
             modifiers,
@@ -192,10 +221,10 @@ fn entrada(
                 }
                 Key::Named(Named::Tab) if libre => Some(Mensaje::FocoSiguiente),
                 Key::Named(Named::Enter) if libre => Some(Mensaje::Continuar),
-                Key::Named(Named::ArrowLeft) if libre => Some(Mensaje::ConfirmarFoco(false)),
-                Key::Named(Named::ArrowRight) if libre => Some(Mensaje::ConfirmarFoco(true)),
-                Key::Named(Named::ArrowUp) if libre => Some(Mensaje::Mover(-1)),
-                Key::Named(Named::ArrowDown) if libre => Some(Mensaje::Mover(1)),
+                // El campo se queda las flechas aunque esté vacío, así que no se
+                // mira `libre`: decide `actualizar`, que sabe si hay algo escrito.
+                Key::Named(Named::ArrowLeft) => Some(Mensaje::Flecha(-1)),
+                Key::Named(Named::ArrowRight) => Some(Mensaje::Flecha(1)),
                 _ => text.map(|t| Mensaje::TeclaTexto(t.to_string(), modifiers.shift())),
             }
         }
@@ -373,8 +402,20 @@ enum Mensaje {
     FocoSiguiente,
     Recibido(Operacion, Result<Respuesta, String>),
     Elegir(usize),
-    Mover(i32),
+    /// Sale de «Otro usuario» y vuelve a la cuenta que estaba elegida.
+    VolverALaFila,
+    Flecha(i32),
+    Rueda(f32),
     Puntero(Option<Point>),
+    /// Con el ratón no trae el sitio: es el último `Puntero`.
+    Pulsar(Option<Point>),
+    Soltar,
+    /// Qué cuentas tienen la sesión abierta.
+    Abiertas(Vec<String>),
+    /// Si se pudo saltar a la sesión abierta de esa cuenta.
+    SesionRecuperada(String, bool),
+    /// El fondo sin velo, para el relevo.
+    FondoLimpio(Option<usuarios::Fondo>),
     Pantalla(Size),
     Fondo(usize, (u32, u32), Option<usuarios::Fondo>),
     Densidad(f32),
@@ -428,15 +469,27 @@ impl std::fmt::Debug for Mensaje {
     }
 }
 
-/// Dónde está el centro de la lente de la lista.
-#[derive(Clone, Copy)]
-enum Foco {
-    Ninguno,
-    /// Altura del puntero, medida desde el borde de arriba de la lista.
-    Puntero(f32),
-    /// La fila elegida con las flechas.
-    Fila(usize),
+/// La fila de cuentas, agarrada con el ratón o el dedo.
+struct Arrastre {
+    x: f32,
+    /// Dónde estaba la fila al agarrarla, en cuentas.
+    posicion: f32,
+    movido: bool,
+    /// Los últimos puntos, para saber con qué velocidad se suelta.
+    rastro: Vec<(Instant, f32)>,
 }
+
+/// Qué partes de la pantalla van con tinta oscura porque la foto es clara ahí.
+#[derive(Clone, Copy, Default)]
+struct Tintas {
+    reloj: bool,
+    estado: bool,
+    acceso: bool,
+    esquina: bool,
+}
+
+/// Posición, tamaño, radio y velo de un cristal ya recortado.
+type ClaveVidrio = ((i32, i32), (u32, u32), u32, [u8; 4]);
 
 struct Acceso {
     cliente: Option<ipc::Cliente>,
@@ -457,11 +510,23 @@ struct Acceso {
     /// una contraseña mala y se vuelve a preguntar; uno antes es que la cuenta
     /// no puede entrar, y repetirlo sería un bucle.
     respondido: bool,
+    /// Hay una petición a greetd sin contestar. Nunca hay dos: con la segunda
+    /// en cola, no se sabría de cuál es cada respuesta.
+    en_vuelo: bool,
+    /// Se cambió de cuenta con una petición en vuelo: su respuesta es de la
+    /// cuenta anterior y se tira.
+    caducada: bool,
+    /// La cuenta elegida de la fila.
     señalada: usize,
     /// De quién son el tema y el fondo que se ven.
     de: usize,
-    foco: Foco,
-    fuerza: Transicion,
+    /// Qué cuenta está en el centro. A medio camino, un número con decimales.
+    fila: Transicion,
+    arrastre: Option<Arrastre>,
+    puntero: Point,
+    rueda: f32,
+    rueda_en: Option<Instant>,
+    abiertas: Vec<String>,
     menu: Transicion,
     pulgar: Transicion,
     wifi_switch: Transicion,
@@ -475,7 +540,9 @@ struct Acceso {
     carga_sesion: Option<CargaSesion>,
     hora: String,
     fecha: String,
-    bateria: Option<(Icono, (f32, f32), String, iced::Color)>,
+    pila: Option<Battery>,
+    bateria: Option<(Icono, String, iced::Color)>,
+    tintas: Tintas,
     bateria_detalle: EstadoBateria,
     red: Option<Network>,
     wifi_estado: EstadoWifi,
@@ -502,12 +569,23 @@ struct Acceso {
     densidad: f32,
     fondo: Option<usuarios::Fondo>,
     fondo_pedido: Option<(usize, (u32, u32))>,
+    /// De qué cuenta es el fondo puesto: solo se funde al cambiar de cuenta, no
+    /// al rehacerlo a otro tamaño.
+    fondo_de: usize,
+    /// El fondo de antes, mientras el nuevo aparece encima. El fundido no empieza
+    /// hasta que la fila se para: mezclar dos fondos a 2880×1800 cuesta 56 ms por
+    /// fotograma (medido) y la fila iría a tirones.
+    fondo_previo: Option<(usuarios::Fondo, Option<Instant>)>,
+    fondo_limpio: Option<usuarios::Fondo>,
+    vidrios: std::cell::RefCell<Vec<(ClaveVidrio, iced::widget::image::Handle)>>,
     entrada_desde: Instant,
     cambio_desde: Instant,
     /// Cuándo volvió el formulario tras la carga (contraseña mal, otra
     /// pregunta de PAM): repite la entrada escalonada y quita el atenuado,
     /// sin el velo negro del arranque, que sería un fogonazo.
     vuelta_desde: Option<Instant>,
+    /// Lo negra que estaba la pantalla al empezar a volver.
+    negro_al_volver: f32,
     fallo_desde: Option<Instant>,
     flecha: Icono,
     huella: Icono,
@@ -547,10 +625,20 @@ impl Acceso {
             estado: Estado::Usuario,
             error: None,
             respondido: false,
+            en_vuelo: false,
+            caducada: false,
             señalada: 0,
             de: 0,
-            foco: Foco::Ninguno,
-            fuerza: Transicion::nueva(0.0, tema::M_RAPIDO),
+            fila: Transicion::nueva(0.0, tema::M_SUAVE),
+            arrastre: None,
+            puntero: Point::ORIGIN,
+            rueda: 0.0,
+            rueda_en: None,
+            abiertas: if previa {
+                Vec::new()
+            } else {
+                sistema::sesiones_abiertas()
+            },
             menu: Transicion::nueva(0.0, tema::M_SUAVE),
             pulgar: Transicion::nueva(1.0, tema::M_SEGMENTADO),
             wifi_switch: Transicion::nueva(1.0, tema::M_RAPIDO),
@@ -567,7 +655,9 @@ impl Acceso {
             carga_sesion: None,
             hora: Shell::hora_bloqueo(),
             fecha: idioma.fecha_hoy(),
+            pila: None,
             bateria: None,
+            tintas: Tintas::default(),
             bateria_detalle: EstadoBateria {
                 dato: None,
                 tope: None,
@@ -627,8 +717,13 @@ impl Acceso {
             densidad: 1.0,
             fondo: None,
             fondo_pedido: None,
+            fondo_de: 0,
+            fondo_previo: None,
+            fondo_limpio: None,
+            vidrios: std::cell::RefCell::default(),
             entrada_desde: ahora,
             vuelta_desde: None,
+            negro_al_volver: 0.0,
             cambio_desde: ahora,
             fallo_desde: None,
             flecha: bookos_shell::icono::desde_svg(bookos_shell::bloqueo::FLECHA),
@@ -652,16 +747,16 @@ impl Acceso {
                 iced::window::scale_factor(id).map(Mensaje::Densidad),
             ])
         });
-        let inicio = if !previa {
-            let indice = sistema::leer_ultimo_usuario()
-                .and_then(|u| acceso.personas.iter().position(|p| p.cuenta == u))
-                .or_else(|| (acceso.personas.len() == 1).then_some(0));
-            match indice {
-                Some(i) => acceso.elegir(i),
-                None => iced::widget::operation::focus("usuario"),
-            }
-        } else {
+        let inicio = if acceso.personas.is_empty() {
             iced::widget::operation::focus("usuario")
+        } else {
+            let ultima = (!previa)
+                .then(sistema::leer_ultimo_usuario)
+                .flatten()
+                .and_then(|u| acceso.personas.iter().position(|p| p.cuenta == u))
+                .unwrap_or(0);
+            acceso.fila.fijar(ultima as f32);
+            acceso.elegir(ultima)
         };
         (acceso, Task::batch([ventana, inicio]))
     }
@@ -693,7 +788,7 @@ impl Acceso {
     // modified 0.2.4 -- mantiene los fotogramas hasta que entra el último elemento
     fn animando(&self) -> bool {
         let reducidos = tema::efectos_reducidos();
-        self.fuerza.animando()
+        self.fila.animando()
             || self.menu.animando()
             || self.pulgar.animando()
             || self.wifi_switch.animando()
@@ -705,6 +800,7 @@ impl Acceso {
                     || self.entrada_desde.elapsed()
                         < Duration::from_millis(180) + tema::D_PAGINA
                     || self.cambio_desde.elapsed() < tema::D_PAGINA
+                    || self.fondo_previo.is_some()
                     || self.vuelta_desde.is_some_and(|t| {
                         t.elapsed() < Duration::from_millis(180) + tema::D_PAGINA
                     })
@@ -714,34 +810,79 @@ impl Acceso {
                     || self.fallo_desde.is_some_and(|d| d.elapsed() < SACUDIDA)))
     }
 
-    // 0.1.1
-    fn en_lista(&self) -> bool {
-        matches!(self.estado, Estado::Usuario) && !self.manual
+    /// La fila atiende al ratón, la rueda y las flechas.
+    // añadido en la 0.2.4
+    fn fila_viva(&self) -> bool {
+        !self.manual
+            && self.carga_sesion.is_none()
+            && self.confirmacion.is_none()
+            && self.panel_abierto.is_none()
+    }
+
+    /// La cuenta elegida ya tiene la sesión abierta en otro terminal.
+    // añadido en la 0.2.4
+    fn sesion_abierta(&self) -> bool {
+        !self.manual
+            && self
+                .personas
+                .get(self.señalada)
+                .is_some_and(|p| self.abiertas.contains(&p.cuenta))
+    }
+
+    /// Se puede escribir la contraseña: o PAM la ha pedido, o está a punto.
+    /// Abrir la conversación tarda, y lo tecleado mientras no se puede perder.
+    // añadido en la 0.2.4
+    fn escribible(&self) -> bool {
+        match self.estado {
+            Estado::Pregunta { .. } => true,
+            Estado::Ocupado(Operacion::Autenticar) => {
+                !self.manual && !self.respondido && self.carga_sesion.is_none()
+            }
+            _ => false,
+        }
     }
 
     // 0.1.1
     fn leer_estado(&mut self) {
-        self.bateria = Battery::read(false)
-            .as_ref()
-            .map(bookos_shell::bateria_sobre_fondo);
+        self.pila = Battery::read(false);
         self.red = Network::read();
+        self.tintar();
+    }
+
+    /// Mira lo clara que es la foto detrás de cada texto suelto.
+    // añadido en la 0.2.4
+    fn tintar(&mut self) {
+        if let Some(fondo) = &self.fondo {
+            let (w, h) = (self.pantalla.width.max(1.0), self.pantalla.height.max(1.0));
+            let en = |x: f32, y: f32, ancho: f32, alto: f32| {
+                fondo.pide_tinta_oscura([x / w, y / h, ancho / w, alto / h])
+            };
+            let u = self.escala;
+            self.tintas = Tintas {
+                reloj: {
+                    let (x, y, ancho, alto) = self.zona_reloj();
+                    en(x, y, ancho, alto)
+                },
+                estado: en(w - 260.0 * u, 0.0, 260.0 * u, 56.0 * u),
+                acceso: en(
+                    w / 2.0 - 200.0 * u,
+                    self.centro_fila() + 36.0 * u,
+                    400.0 * u,
+                    170.0 * u,
+                ),
+                esquina: en(38.0 * u, h - 76.0 * u, 200.0 * u, 44.0 * u),
+            };
+        }
+        self.bateria = self
+            .pila
+            .as_ref()
+            .map(|b| bookos_shell::bloqueo::bateria_foto(b, self.tintas.estado));
     }
 
     // 0.1.1
     fn fijar_teclado(&mut self, codigo: String) {
         self.teclado_codigo = codigo.trim().to_lowercase();
         self.teclado = (!self.teclado_codigo.is_empty()).then(|| self.teclado_codigo.to_uppercase());
-    }
-
-    /// Filas, factor de encogido y borde de arriba de la lista en reposo.
-    // 0.1.1
-    fn lista(&self) -> (usize, f32, f32) {
-        let filas = self.personas.len() + 1;
-        let reposo = lente::alto_en_reposo(filas, 1.0);
-        let k = (self.pantalla.height * 0.45 / reposo).min(self.escala);
-        let arriba = (self.pantalla.height * 0.80 - reposo * k / 2.0)
-            .min(self.pantalla.height - 32.0 * self.escala - reposo * k);
-        (filas, k, arriba)
     }
 
     /// Pone el tema y el acento de una persona. El fondo llega después.
@@ -764,6 +905,7 @@ impl Acceso {
     }
 
     // 0.1.1
+    // modificado en la 0.2.4 -- con el velo y el cristal de esa cuenta
     fn pedir_fondo(&mut self) -> Task<Mensaje> {
         let px = (
             (self.pantalla.width * self.densidad).round() as u32,
@@ -774,6 +916,29 @@ impl Acceso {
             return Task::none();
         }
         self.fondo_pedido = Some(pedido);
+        self.cargar_fondo(px, true, move |fondo| {
+            Mensaje::Fondo(pedido.0, pedido.1, fondo)
+        })
+    }
+
+    /// En el relevo la sesión recoge la pantalla con el fondo tal cual, así que
+    /// el último fotograma no puede llevar el velo. Se pide al enviar la
+    /// contraseña para tenerlo cuando PAM conteste.
+    // añadido en la 0.2.4
+    fn pedir_fondo_limpio(&self) -> Task<Mensaje> {
+        match self.fondo_pedido {
+            Some((_, px)) if self.relevo => self.cargar_fondo(px, false, Mensaje::FondoLimpio),
+            _ => Task::none(),
+        }
+    }
+
+    // añadido en la 0.2.4 -- sale de `pedir_fondo`, que ya no es el único que carga
+    fn cargar_fondo(
+        &self,
+        px: (u32, u32),
+        velo: bool,
+        mensaje: impl Fn(Option<usuarios::Fondo>) -> Mensaje + Send + 'static,
+    ) -> Task<Mensaje> {
         let apariencia = self.personas.get(self.de).map(|p| &p.apariencia);
         let tema_de = apariencia.map_or_else(tema::actual, |a| a.tema);
         let automatico = apariencia.is_some_and(|a| a.acento == tema::Acento::Automatico);
@@ -785,47 +950,46 @@ impl Acceso {
         ];
         let encaje = apariencia.map_or(bookos_shell::EncajeFondo::Rellenar, |a| a.fondo_encaje);
         let densidad = self.densidad;
+        let acabado = usuarios::Acabado {
+            claro: tema_de == tema::Tema::Claro,
+            velo,
+            cristal: (velo && tema::cristal()).then(tema::adaptacion_cristal),
+            px: self.escala * densidad,
+        };
         Task::perform(
             async move {
-                rutas
-                    .iter()
-                    .flatten()
-                    .find_map(|ruta| usuarios::cargar_fondo(ruta, px, densidad, automatico, encaje))
+                rutas.iter().flatten().find_map(|ruta| {
+                    usuarios::cargar_fondo(ruta, px, densidad, automatico, encaje, acabado)
+                })
             },
-            move |fondo| Mensaje::Fondo(pedido.0, pedido.1, fondo),
+            mensaje,
         )
     }
 
     // 0.1.1
+    // modificado en la 0.2.4 -- la fila cambia al momento y PAM la sigue: solo se
+    // abre conversación con la última cuenta en la que se para
     fn elegir(&mut self, i: usize) -> Task<Mensaje> {
         self.error = None;
+        self.respuesta.clear();
+        self.respondido = false;
         self.mostrar_respuesta = false;
         self.cambio_desde = Instant::now();
         let Some(persona) = self.personas.get(i) else {
             self.manual = true;
             self.usuario.clear();
-            return iced::widget::operation::focus("usuario");
+            return Task::batch([
+                self.soltar_conversacion(),
+                iced::widget::operation::focus("usuario"),
+            ]);
         };
-        // Cambio rápido de usuario: si esa cuenta ya tiene sesión en otro
-        // terminal, se va a ella (su bloqueo pide la contraseña) en vez de
-        // abrirle una segunda sesión que se pelearía con la primera por el
-        // bus, el audio y los ajustes. Síncrono: son dos llamadas a loginctl,
-        // y mientras tanto no hay nada que pintar.
-        if self.cliente.is_some()
-            && std::process::Command::new("/usr/local/bin/bookos-cambiar-usuario")
-                .args(["--solo-sesion", &persona.cuenta])
-                .status()
-                .is_ok_and(|estado| estado.success())
-        {
-            return Task::none();
-        }
+        self.manual = false;
         self.usuario = persona.cuenta.clone();
         self.señalada = i;
+        self.fila.ir_a(i as f32);
         self.vestir(i);
         let fondo = self.pedir_fondo();
-        let acceso = if self.cliente.is_some() {
-            self.autenticar()
-        } else {
+        if self.cliente.is_none() {
             self.estado = Estado::Pregunta {
                 texto: self
                     .idioma
@@ -836,15 +1000,91 @@ impl Acceso {
                     .into(),
                 tipo: TipoEntrada::Secreta,
             };
-            iced::widget::operation::focus("respuesta")
+            return Task::batch([fondo, iced::widget::operation::focus("respuesta")]);
+        }
+        // Con la sesión ya abierta no se crea otra, que se pelearía con ella por
+        // el bus, el audio y los ajustes. Tampoco se salta sola: pasar por
+        // encima en la fila no puede cambiar de terminal.
+        let acceso = if self.sesion_abierta() {
+            self.soltar_conversacion()
+        } else {
+            self.autenticar()
         };
-        Task::batch([fondo, acceso])
+        Task::batch([
+            fondo,
+            acceso,
+            self.mirar_sesiones(),
+            iced::widget::operation::focus("respuesta"),
+        ])
+    }
+
+    // añadido en la 0.2.4
+    fn mirar_sesiones(&self) -> Task<Mensaje> {
+        if self.cliente.is_none() {
+            return Task::none();
+        }
+        Task::perform(
+            async { sistema::sesiones_abiertas() },
+            Mensaje::Abiertas,
+        )
+    }
+
+    /// Cierra la conversación con PAM sin esperar a que greetd conteste.
+    // añadido en la 0.2.4
+    fn soltar_conversacion(&mut self) -> Task<Mensaje> {
+        let habia = !matches!(self.estado, Estado::Usuario);
+        self.estado = Estado::Usuario;
+        if self.en_vuelo {
+            self.caducada = true;
+            return Task::none();
+        }
+        if habia {
+            self.cancelar_callando()
+        } else {
+            Task::none()
+        }
+    }
+
+    // añadido en la 0.2.4
+    fn cancelar_callando(&mut self) -> Task<Mensaje> {
+        let Some(cliente) = &self.cliente else {
+            return Task::none();
+        };
+        self.en_vuelo = true;
+        Task::perform(
+            cliente.enviar(Request::CancelSession, self.idioma),
+            |resultado| Mensaje::Recibido(Operacion::Cancelar, resultado.map(Respuesta::from)),
+        )
+    }
+
+    /// Va a la sesión abierta de la cuenta elegida. Su bloqueo pide la
+    /// contraseña.
+    // añadido en la 0.2.4 -- antes lo hacía `elegir`, en síncrono
+    fn volver_a_la_sesion(&self) -> Task<Mensaje> {
+        let cuenta = self.usuario.clone();
+        Task::perform(
+            async move {
+                let hecho = std::process::Command::new("/usr/local/bin/bookos-cambiar-usuario")
+                    .args(["--solo-sesion", &cuenta])
+                    .status()
+                    .is_ok_and(|estado| estado.success());
+                (cuenta, hecho)
+            },
+            |(cuenta, hecho)| Mensaje::SesionRecuperada(cuenta, hecho),
+        )
     }
 
     // 0.1.1
+    // modificado en la 0.2.4 -- espera a que greetd conteste lo de la cuenta anterior
     fn autenticar(&mut self) -> Task<Mensaje> {
         self.carga_sesion = None;
         self.respondido = false;
+        if self.en_vuelo {
+            self.caducada = true;
+            self.error = None;
+            self.estado = Estado::Ocupado(Operacion::Autenticar);
+            return Task::none();
+        }
         self.enviar(
             Operacion::Autenticar,
             Request::CreateSession {
@@ -899,6 +1139,7 @@ impl Acceso {
         };
         self.estado = Estado::Ocupado(operacion);
         self.error = None;
+        self.en_vuelo = true;
         Task::perform(cliente.enviar(peticion, self.idioma), move |resultado| {
             Mensaje::Recibido(operacion, resultado.map(Respuesta::from))
         })
@@ -907,18 +1148,24 @@ impl Acceso {
     /// Devuelve el formulario animado si se estaba viendo la carga.
     // añadido en la 0.2.4
     fn soltar_carga(&mut self) {
-        if self.carga_sesion.take().is_some() {
+        if let Some(carga) = self.carga_sesion.take() {
             self.vuelta_desde = Some(Instant::now());
+            // Con PAM sin confirmar el fondo no llegó a oscurecerse.
+            self.negro_al_volver = if self.relevo {
+                0.0
+            } else {
+                carga.progreso_confirmado(Instant::now())
+            };
         }
+        self.fondo_limpio = None;
     }
 
-    /// Cuánto queda del atenuado de la carga al volver el formulario, de
-    /// `ATENUADO` a 0.
+    /// Cuánto queda del negro de la carga al volver el formulario.
     // añadido en la 0.2.4
     fn atenuado_de_vuelta(&self) -> f32 {
         match self.vuelta_desde {
             Some(desde) if !tema::efectos_reducidos() => {
-                vista::ATENUADO
+                self.negro_al_volver
                     * (1.0 - tema::C_ENTRADA.eval(tema::avance(desde.elapsed(), tema::D_PAGINA)))
             }
             _ => 0.0,
@@ -999,6 +1246,88 @@ impl Acceso {
         Task::none()
     }
 
+    /// Coloca la fila según el puntero que la arrastra.
+    // añadido en la 0.2.4
+    fn arrastrar(&mut self) {
+        let (x, u) = (self.puntero.x, self.escala);
+        let ultima = self.personas.len().saturating_sub(1) as f32;
+        let Some(arrastre) = &mut self.arrastre else {
+            return;
+        };
+        let ahora = Instant::now();
+        if !arrastre.movido {
+            let corrido = x - arrastre.x;
+            if corrido.abs() < UMBRAL_ARRASTRE * u {
+                return;
+            }
+            arrastre.movido = true;
+            // Sin descontar el umbral, la fila daría un salto al arrancar.
+            arrastre.x += UMBRAL_ARRASTRE * u * corrido.signum();
+        }
+        arrastre
+            .rastro
+            .retain(|(t, _)| ahora.duration_since(*t) < Duration::from_millis(80));
+        arrastre.rastro.push((ahora, x));
+        let libre = arrastre.posicion - (x - arrastre.x) / (PASO_ARRASTRE * u);
+        let dentro = libre.clamp(0.0, ultima);
+        self.fila.fijar(dentro + (libre - dentro) * 0.3);
+    }
+
+    /// Suelta la fila: si se arrastró, cae en la cuenta a la que iba con el
+    /// impulso que llevaba; si no, era un clic.
+    // añadido en la 0.2.4
+    fn soltar_fila(&mut self) -> Task<Mensaje> {
+        let Some(arrastre) = self.arrastre.take() else {
+            return Task::none();
+        };
+        if !arrastre.movido {
+            let radio = 6.0 * self.escala;
+            let pulsada = self.fila_puesta().into_iter().find(|a| {
+                let (dx, dy) = (
+                    self.puntero.x - a.centro,
+                    self.puntero.y - self.centro_fila(),
+                );
+                dx.hypot(dy) <= a.lado / 2.0 + radio
+            });
+            return match pulsada {
+                Some(a) if a.cual != self.señalada => self.elegir(a.cual),
+                Some(_) => iced::widget::operation::focus("respuesta"),
+                None => Task::none(),
+            };
+        }
+        let velocidad = match (arrastre.rastro.first(), arrastre.rastro.last()) {
+            (Some((t0, x0)), Some((t1, x1))) if t1 > t0 => {
+                (x1 - x0) / t1.duration_since(*t0).as_secs_f32()
+            }
+            _ => 0.0,
+        };
+        let paso = PASO_ARRASTRE * self.escala;
+        let ultima = self.personas.len().saturating_sub(1) as f32;
+        let destino = (self.fila.valor() - velocidad * 0.2 / paso)
+            .round()
+            .clamp(0.0, ultima) as usize;
+        if destino == self.señalada {
+            self.fila.ir_a(destino as f32);
+            return Task::none();
+        }
+        self.elegir(destino)
+    }
+
+    /// Pasa a la cuenta de al lado.
+    // 0.1.1
+    // modificado en la 0.2.4 -- la elige, en vez de solo señalarla
+    fn mover(&mut self, paso: i32) -> Task<Mensaje> {
+        let ultima = self.personas.len().saturating_sub(1);
+        let destino = self
+            .señalada
+            .saturating_add_signed(paso as isize)
+            .min(ultima);
+        if !self.fila_viva() || destino == self.señalada {
+            return Task::none();
+        }
+        self.elegir(destino)
+    }
+
     fn recalcular_escala(&mut self) {
         if self.escala_fijada || self.densidad > 1.01 {
             self.escala = 1.0;
@@ -1021,6 +1350,14 @@ impl Acceso {
     // 0.1.1
     // modified 0.2.4 -- otra pregunta de PAM también devuelve el formulario con fundido
     fn actualizar(&mut self, mensaje: Mensaje) -> Task<Mensaje> {
+        let quieta = !self.fila.animando() && self.arrastre.is_none();
+        match &mut self.fondo_previo {
+            Some((_, Some(desde))) if desde.elapsed() >= tema::D_TEMA => {
+                self.fondo_previo = None;
+            }
+            Some((_, desde @ None)) if quieta => *desde = Some(Instant::now()),
+            _ => {}
+        }
         match mensaje {
             Mensaje::FotogramaCarga(ahora) => {
                 if let Some(carga) = self.carga_sesion.as_mut()
@@ -1066,12 +1403,13 @@ impl Acceso {
                 self.respondido = true;
                 self.respuesta.clear();
                 self.mostrar_respuesta = false;
-                return self.enviar(
+                let contestar = self.enviar(
                     Operacion::Autenticar,
                     Request::PostAuthMessageResponse {
                         response: Some(String::new()),
                     },
                 );
+                return Task::batch([contestar, self.pedir_fondo_limpio()]);
             }
             Mensaje::Huella(estado) if estado.starts_with("no-coincide") => {
                 self.error = Some(
@@ -1093,16 +1431,19 @@ impl Acceso {
                 self.aplicar_traduccion_teclado(&mut valor);
                 self.usuario = valor;
             }
-            Mensaje::Respuesta(mut valor) if matches!(self.estado, Estado::Pregunta { .. }) => {
+            Mensaje::Respuesta(mut valor) if self.escribible() => {
                 self.aplicar_traduccion_teclado(&mut valor);
                 self.respuesta = valor;
+                // El aviso habla del intento anterior.
+                self.error = None;
             }
             Mensaje::Continuar => {
                 if let Some((_, aceptar)) = self.confirmacion {
                     return self.actualizar(Mensaje::ConfirmarEnergia(aceptar));
                 }
                 match &self.estado {
-                    Estado::Usuario if !self.manual => return self.elegir(self.señalada),
+                    Estado::Usuario if self.sesion_abierta() => return self.volver_a_la_sesion(),
+                    Estado::Usuario if !self.manual => return self.autenticar(),
                     Estado::Usuario if !self.usuario.trim().is_empty() => {
                         self.ultimo_escritos = 0;
                         self.comprobando_desde = Some(Instant::now());
@@ -1117,10 +1458,11 @@ impl Acceso {
                         self.ultimo_escritos = self.respuesta.chars().count();
                         self.comprobando_desde = Some(Instant::now());
                         let response = Some(std::mem::take(&mut self.respuesta));
-                        return self.enviar(
+                        let contestar = self.enviar(
                             Operacion::Autenticar,
                             Request::PostAuthMessageResponse { response },
                         );
+                        return Task::batch([contestar, self.pedir_fondo_limpio()]);
                     }
                     Estado::Usuario | Estado::Aviso(_) | Estado::Ocupado(_) => {}
                 }
@@ -1142,24 +1484,44 @@ impl Acceso {
             Mensaje::Cancelar if self.menu.destino() > 0.0 => {
                 return self.abrir_o_cerrar_panel(None);
             }
-            Mensaje::Cancelar
-                if matches!(self.estado, Estado::Pregunta { .. } | Estado::Aviso(_)) =>
-            {
+            // Con una cuenta de la fila no hay adónde volver: Esc borra lo escrito.
+            Mensaje::Cancelar if !self.manual => {
+                self.respuesta.clear();
+                self.error = None;
+            }
+            Mensaje::Cancelar if matches!(self.estado, Estado::Pregunta { .. }) => {
                 self.respuesta.clear();
                 self.mostrar_respuesta = false;
                 return self.enviar(Operacion::Cancelar, Request::CancelSession);
             }
-            Mensaje::Cancelar
-                if matches!(self.estado, Estado::Usuario)
-                    && self.manual
-                    && !self.personas.is_empty() =>
+            Mensaje::Cancelar if matches!(self.estado, Estado::Aviso(_)) => {
+                return Task::batch([
+                    self.soltar_conversacion(),
+                    iced::widget::operation::focus("usuario"),
+                ]);
+            }
+            Mensaje::Cancelar | Mensaje::VolverALaFila
+                if self.manual && self.carga_sesion.is_none() && !self.personas.is_empty() =>
             {
-                self.manual = false;
-                self.error = None;
-                self.cambio_desde = Instant::now();
+                return self.elegir(self.señalada);
             }
             Mensaje::Recibido(operacion, resultado) => {
-                self.respuesta.clear();
+                self.en_vuelo = false;
+                if std::mem::take(&mut self.caducada) {
+                    return if matches!(self.estado, Estado::Ocupado(Operacion::Autenticar)) {
+                        self.autenticar()
+                    } else {
+                        self.cancelar_callando()
+                    };
+                }
+                if matches!(operacion, Operacion::Cancelar)
+                    && !matches!(self.estado, Estado::Ocupado(Operacion::Cancelar))
+                {
+                    return Task::none();
+                }
+                // Lo tecleado mientras se abría la conversación sirve de
+                // contraseña, pero no de respuesta a otra cosa.
+                let adelantado = std::mem::take(&mut self.respuesta);
                 self.mostrar_respuesta = false;
                 self.comprobando_desde = None;
                 match resultado {
@@ -1182,6 +1544,9 @@ impl Acceso {
                     },
                     Ok(Respuesta::Pregunta { texto, tipo }) => {
                         self.soltar_carga();
+                        if !self.respondido && matches!(tipo, TipoEntrada::Secreta) {
+                            self.respuesta = adelantado;
+                        }
                         self.estado = Estado::Pregunta { texto, tipo };
                         return iced::widget::operation::focus("respuesta");
                     }
@@ -1198,7 +1563,11 @@ impl Acceso {
                         return tarea;
                     }
                     Ok(Respuesta::Rechazo { auth, detalle }) => {
-                        let error = if auth {
+                        let error = if auth && self.respondido {
+                            self.idioma
+                                .t("Contraseña incorrecta", "Incorrect password")
+                                .into()
+                        } else if auth {
                             self.idioma
                                 .t(
                                     "No se pudo entrar. Inténtalo de nuevo.",
@@ -1228,38 +1597,64 @@ impl Acceso {
                 }
                 return iced::widget::operation::focus("usuario");
             }
-            Mensaje::Elegir(i) if self.en_lista() => return self.elegir(i),
-            Mensaje::Mover(paso) if self.en_lista() => {
-                let ultima = self.personas.len() as i32;
-                self.señalada = (self.señalada as i32 + paso).clamp(0, ultima) as usize;
-                self.foco = Foco::Fila(self.señalada);
-                self.fuerza
-                    .ir_a(if tema::efectos_reducidos() { 0.0 } else { 1.0 });
+            Mensaje::Elegir(i) if self.carga_sesion.is_none() => return self.elegir(i),
+            Mensaje::Flecha(paso) if self.confirmacion.is_some() => {
+                return self.actualizar(Mensaje::ConfirmarFoco(paso > 0));
             }
-            Mensaje::Puntero(puntero) if self.en_lista() => {
-                let (filas, k, arriba) = self.lista();
-                let alcance = lente::ALTO * k;
-                let dentro = puntero.filter(|p| {
-                    (p.x - self.pantalla.width / 2.0).abs() <= vista::ANCHO_LISTA * k
-                        && p.y >= arriba - alcance
-                        && p.y <= arriba + lente::alto_en_reposo(filas, k) + alcance
-                });
-                match dentro {
-                    Some(p) => {
-                        self.foco = Foco::Puntero(p.y - arriba);
-                        if let Some(i) = lente::fila_en(filas, p.y - arriba, k) {
-                            self.señalada = i;
-                        }
-                        self.fuerza
-                            .ir_a(if tema::efectos_reducidos() { 0.0 } else { 1.0 });
-                    }
-                    // Con el foco puesto por las flechas, un ratón que pasa
-                    // lejos no tiene por qué apagar la lente.
-                    None if matches!(self.foco, Foco::Fila(_)) => {}
-                    None => {
-                        self.fuerza.ir_a(0.0);
-                    }
+            Mensaje::Flecha(paso) if self.respuesta.is_empty() => return self.mover(paso),
+            Mensaje::Rueda(cuanto) if self.fila_viva() => {
+                if self.rueda_en.is_some_and(|t| t.elapsed() < PAUSA_RUEDA) {
+                    self.rueda = 0.0;
+                    return Task::none();
                 }
+                self.rueda += cuanto;
+                if self.rueda.abs() >= 8.0 {
+                    let paso = self.rueda.signum() as i32;
+                    self.rueda = 0.0;
+                    self.rueda_en = Some(Instant::now());
+                    return self.mover(paso);
+                }
+            }
+            Mensaje::Puntero(Some(punto)) => {
+                self.puntero = punto;
+                self.arrastrar();
+            }
+            Mensaje::Pulsar(donde) if self.fila_viva() => {
+                if let Some(punto) = donde {
+                    self.puntero = punto;
+                }
+                if (self.puntero.y - self.centro_fila()).abs() <= 60.0 * self.escala {
+                    self.arrastre = Some(Arrastre {
+                        x: self.puntero.x,
+                        posicion: self.fila.valor(),
+                        movido: false,
+                        rastro: Vec::new(),
+                    });
+                }
+            }
+            Mensaje::Soltar | Mensaje::Puntero(None) => return self.soltar_fila(),
+            Mensaje::Abiertas(abiertas) => {
+                let antes = self.sesion_abierta();
+                self.abiertas = abiertas;
+                match (antes, self.sesion_abierta()) {
+                    (false, true) if self.escribible() && self.respuesta.is_empty() => {
+                        return self.soltar_conversacion();
+                    }
+                    (true, false) if matches!(self.estado, Estado::Usuario) => {
+                        return self.autenticar();
+                    }
+                    _ => {}
+                }
+            }
+            // Se cerró entre que se miró y se pulsó: se entra como siempre.
+            Mensaje::SesionRecuperada(cuenta, false) => {
+                self.abiertas.retain(|abierta| *abierta != cuenta);
+                if self.usuario == cuenta && matches!(self.estado, Estado::Usuario) {
+                    return self.autenticar();
+                }
+            }
+            Mensaje::FondoLimpio(fondo) if self.carga_sesion.is_some() => {
+                self.fondo_limpio = fondo;
             }
             Mensaje::Pantalla(tamano) => {
                 self.pantalla = tamano;
@@ -1274,7 +1669,18 @@ impl Acceso {
                 return self.pedir_fondo();
             }
             Mensaje::Fondo(de, px, Some(fondo)) if self.fondo_pedido == Some((de, px)) => {
-                self.fondo = Some(fondo);
+                let previo = self.fondo.replace(fondo);
+                if self.fondo_de != de && !tema::efectos_reducidos() {
+                    // Pasando deprisa, el que se ve sigue siendo el de antes.
+                    let visto = match self.fondo_previo.take() {
+                        Some((viejo, None)) => Some(viejo),
+                        _ => previo,
+                    };
+                    self.fondo_previo = visto.map(|fondo| (fondo, None));
+                }
+                self.fondo_de = de;
+                self.vidrios.borrow_mut().clear();
+                self.tintar();
             }
             Mensaje::AbrirPanel(panel) => {
                 return self.abrir_o_cerrar_panel(panel);
@@ -1323,8 +1729,9 @@ impl Acceso {
                 );
             }
             Mensaje::BateriaActualizada(detalle) => {
-                if let Some(bat) = &detalle.dato {
-                    self.bateria = Some(bookos_shell::bateria_sobre_fondo(bat));
+                if detalle.dato.is_some() {
+                    self.pila = detalle.dato;
+                    self.tintar();
                 }
                 self.bateria_detalle = detalle;
                 self.pulgar.ir_a(self.indice_perfil());
@@ -1536,6 +1943,7 @@ impl Acceso {
                 self.hora = Shell::hora_bloqueo();
                 self.fecha = self.idioma.fecha_hoy();
                 self.leer_estado();
+                return self.mirar_sesiones();
             }
             _ => {}
         }
@@ -1613,11 +2021,13 @@ impl Acceso {
         (1.0 - tema::C_ENTRADA.eval(t)).clamp(0.0, 1.0)
     }
 
-    /// Avance escalonado de entrada [reloj, centro, estado] igual que `bloqueo.rs`.
+    /// Avance escalonado de entrada [reloj, nombre, estado, campo] igual que
+    /// `bloqueo.rs`. El nombre va aparte porque cambia con cada cuenta: el campo
+    /// es el mismo y no tiene por qué parpadear.
     // modified 0.2.4 -- conserva el escalonado cuando reaparece el formulario
-    fn entradas(&self) -> [f32; 3] {
+    fn entradas(&self) -> [f32; 4] {
         if tema::efectos_reducidos() {
-            return [1.0; 3];
+            return [1.0; 4];
         }
         let eval = |desde: Instant, retraso_ms: u64| {
             let pasado = desde
@@ -1635,6 +2045,7 @@ impl Acceso {
                 .min(eval(self.entrada_desde, 90))
                 .min(vuelta(90)),
             eval(self.entrada_desde, 180).min(vuelta(180)),
+            eval(self.entrada_desde, 90).min(vuelta(90)),
         ]
     }
 

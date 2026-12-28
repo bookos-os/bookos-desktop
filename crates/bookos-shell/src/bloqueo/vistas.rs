@@ -89,6 +89,7 @@ pub(super) fn en<'a>(x: f32, y: f32, dentro: PanelElement<'a>) -> PanelElement<'
 
 fn icono_aviso(aviso: &AvisoBloqueo, lado: f32) -> PanelElement<'_> {
     match &aviso.icono {
+        Some(ic) if icono::es_campana(ic) => icono::ver_teñido(ic, lado, Some(tinta_campo())),
         Some(ic) => icono::ver(ic, lado, lado),
         None => hueco(lado, lado),
     }
@@ -119,7 +120,7 @@ fn rueda(paso: usize) -> &'static Icono {
 }
 
 /// El anillo de lo que lleva la canción alrededor de la carátula plegada.
-fn anillo(progreso: f32, pista: Color, avance: Color) -> Icono {
+pub(crate) fn anillo(progreso: f32, pista: Color, avance: Color) -> Icono {
     const R: f32 = 22.5;
     let color = |c: Color| {
         let [r, g, b, _] = c.into_rgba8();

@@ -1,0 +1,16 @@
+#%PAM-1.0
+# Los permisos de administrador (polkit-agent-helper-1). Se instala como
+# /etc/pam.d/polkit-1, que manda sobre el de /usr/lib/pam.d del paquete polkit.
+#
+# El del paquete incluye system-auth, donde authselect pone pam_fprintd delante
+# de pam_unix: con una huella registrada, la contraseña no se miraba hasta que
+# el lector acertaba o se agotaba su tiempo. pam_bookos_huella atiende a las dos
+# a la vez:
+#   - si casa la huella devuelve éxito y `done` termina aquí;
+#   - si llega una contraseña la deja como PAM_AUTHTOK y devuelve «ignorar», y la
+#     comprueba password-auth, que es system-auth sin la huella.
+auth       [success=done ignore=ignore default=die] pam_bookos_huella.so avisar=conversacion
+auth       include      password-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth

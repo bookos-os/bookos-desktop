@@ -182,6 +182,9 @@ install -Dm755 "$aqui/bookos-gpu-reset" /usr/local/libexec/bookos-gpu-reset
 install -Dm644 "$aqui/bookos-gpu-reset.service" /etc/systemd/system/bookos-gpu-reset.service
 install -Dm644 "$aqui/52-bookos-gpu-reset.rules" /etc/polkit-1/rules.d/52-bookos-gpu-reset.rules
 
+# Tope de memoria de las aplicaciones y los contenedores.
+install -Dm644 "$aqui/bookos-memoria.conf" /etc/systemd/system/user@.service.d/50-bookos-memoria.conf
+
 # Bloqueo hardware de cámara por Fn+F11 (Samsung Galaxy Book / V4L2 / IPU7).
 install -Dm755 "$aqui/bookos-camara.py" /usr/local/libexec/bookos-camara.py
 install -Dm644 "$aqui/org.bookos.Camara.conf" /etc/dbus-1/system.d/org.bookos.Camara.conf

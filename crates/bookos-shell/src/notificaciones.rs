@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::emergente::t;
 use crate::icono::{self, Icono};
 
 /// Cuántas se guardan. Las más viejas se caen por abajo.
@@ -76,6 +77,8 @@ pub struct Notificacion {
     pub id: u32,
     /// Quién avisa: el `app_name` de la llamada.
     pub app: String,
+    /// La pista `desktop-entry` identifica la aplicación aunque cambie su nombre visible.
+    pub desktop_entry: Option<String>,
     pub resumen: String,
     pub cuerpo: String,
     /// Ya cargado. `None` si la aplicación no dio ninguno o no se encontró.
@@ -150,6 +153,7 @@ impl Notificacion {
         Self {
             id,
             app,
+            desktop_entry: None,
             resumen,
             cuerpo,
             icono,
@@ -196,9 +200,11 @@ impl Notificacion {
     pub fn hace(&self) -> String {
         let s = self.llegada.elapsed().as_secs();
         match s {
-            0..=59 => "ahora".into(),
-            60..=3599 => format!("hace {} min", s / 60),
-            _ => format!("hace {} h", s / 3600),
+            0..=59 => t("ahora", "now").into(),
+            60..=3599 if t("es", "en") == "es" => format!("hace {} min", s / 60),
+            60..=3599 => format!("{} min ago", s / 60),
+            _ if t("es", "en") == "es" => format!("hace {} h", s / 3600),
+            _ => format!("{} h ago", s / 3600),
         }
     }
 }
@@ -305,6 +311,7 @@ mod tests {
         Notificacion {
             id,
             app: "prueba".into(),
+            desktop_entry: None,
             resumen: resumen.into(),
             cuerpo: String::new(),
             icono: None,
@@ -359,11 +366,11 @@ mod tests {
     #[test]
     fn el_tiempo_se_lee_en_palabras() {
         let mut reciente = n(1, "x");
-        assert_eq!(reciente.hace(), "ahora");
+        assert_eq!(reciente.hace(), t("ahora", "now"));
         reciente.llegada = Instant::now() - std::time::Duration::from_secs(200);
-        assert_eq!(reciente.hace(), "hace 3 min");
+        assert_eq!(reciente.hace(), t("hace 3 min", "3 min ago"));
         reciente.llegada = Instant::now() - std::time::Duration::from_secs(7300);
-        assert_eq!(reciente.hace(), "hace 2 h");
+        assert_eq!(reciente.hace(), t("hace 2 h", "2 h ago"));
     }
 
     #[test]

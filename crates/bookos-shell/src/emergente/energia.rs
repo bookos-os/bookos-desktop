@@ -911,7 +911,9 @@ impl Energia {
             .push(Space::new().height(Length::Fixed(SOBRE_PIE - 0.5)))
             .push(control::divisor(INTERIOR))
             .push(self.pie());
-        contenido.into()
+        // El bloqueo no fija el ancho y la cabecera, que rellena, se estiraba:
+        // el porcentaje se salía de la tarjeta.
+        container(contenido).width(Length::Fixed(INTERIOR)).into()
     }
 }
 

@@ -45,6 +45,7 @@ pub mod launchpad;
 pub(crate) mod lista;
 mod menu;
 mod menu_dock;
+mod no_molestar;
 mod notificaciones;
 mod polkit;
 mod portapapeles;

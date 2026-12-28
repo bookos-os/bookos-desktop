@@ -580,8 +580,11 @@ fn el_volcado_shm_respeta_el_offset_y_todas_las_filas() {
 ///
 /// El instante va en el reloj monotónico, que es el mismo con el que se anuncia
 /// `wp_presentation`: para un cliente que graba, las dos marcas tienen que
-/// poder compararse.
+/// poder compararse. `wf-recorder` además le resta la del audio, que siempre es
+/// monotónica: con la hora del sistema, el vídeo de una grabación con sonido
+/// empezaba en el segundo 1 798 068 621 y ningún reproductor lo enseñaba.
 // 0.1.0
+// modified 0.2.4 -- reloj monotónico de verdad, no la hora del sistema
 pub fn contestar(pendiente: &Pendiente, tamano: Size<i32, BufferCoord>) {
     use zwlr_screencopy_frame_v1::Flags;
     // Sin `YInvert`: por `wl_shm` la vuelta se la damos nosotros en `volcar`, y
@@ -592,9 +595,9 @@ pub fn contestar(pendiente: &Pendiente, tamano: Size<i32, BufferCoord>) {
             .frame
             .damage(0, 0, tamano.w.max(0) as u32, tamano.h.max(0) as u32);
     }
-    let ahora = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let ahora = std::time::Duration::from(
+        smithay::utils::Clock::<smithay::utils::Monotonic>::new().now(),
+    );
     let secs = ahora.as_secs();
     pendiente.frame.ready(
         (secs >> 32) as u32,

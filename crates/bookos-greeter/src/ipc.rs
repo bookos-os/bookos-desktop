@@ -91,14 +91,10 @@ fn intercambiar(
         // greetd conserva la conversación si un cliente cierra el socket sin
         // cancelar. Un reintento debe empezar sin una sesión PAM pendiente.
         escribir(socket, &Request::CancelSession)?;
-        anyhow::ensure!(
-            matches!(leer::<Response>(socket)?, Response::Success),
-            "{}",
-            idioma.t(
-                "greetd no pudo cancelar la autenticación anterior",
-                "greetd couldn't cancel the previous authentication",
-            )
-        );
+        // Da igual si contesta con un error: tras una contraseña mala el proceso
+        // de PAM ya ha muerto y greetd 0.10.3 falla al avisarle, pero descarta la
+        // sesión antes de intentarlo. Exigir éxito echaba a la lista de cuentas.
+        leer::<Response>(socket)?;
     }
     escribir(socket, peticion).with_context(|| {
         idioma.t(
@@ -238,7 +234,13 @@ mod tests {
                 leer::<Request>(&mut servidor)?,
                 Request::CancelSession
             ));
-            escribir(&mut servidor, &Response::Success)?;
+            escribir(
+                &mut servidor,
+                &Response::Error {
+                    error_type: ErrorType::Error,
+                    description: "i/o error: Broken pipe".into(),
+                },
+            )?;
             assert!(matches!(
                 leer::<Request>(&mut servidor)?,
                 Request::CreateSession { .. }

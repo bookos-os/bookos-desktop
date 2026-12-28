@@ -98,6 +98,45 @@ enum LineaHelper {
     Fallo,
 }
 
+/// Deshace el `g_strescape` con el que el helper manda los textos: todo lo que
+/// no es ASCII llega en octal (`Contrase\303\261a`).
+// añadido en la 0.2.4
+fn desescapar(texto: &str) -> String {
+    let mut salida = Vec::with_capacity(texto.len());
+    let mut resto = texto.as_bytes();
+    while let Some((&b, sigue)) = resto.split_first() {
+        resto = sigue;
+        if b != b'\\' {
+            salida.push(b);
+            continue;
+        }
+        let octales = resto
+            .iter()
+            .take(3)
+            .take_while(|c| (b'0'..=b'7').contains(c))
+            .count();
+        if octales > 0 {
+            let valor = resto[..octales]
+                .iter()
+                .fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+            salida.push(valor as u8);
+            resto = &resto[octales..];
+        } else if let Some((&c, sigue)) = resto.split_first() {
+            salida.push(match c {
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 0x0b,
+                otro => otro,
+            });
+            resto = sigue;
+        }
+    }
+    String::from_utf8_lossy(&salida).into_owned()
+}
+
 fn parsear_linea_helper(linea: &str) -> Option<LineaHelper> {
     let limpia = linea.trim_end_matches(['\r', '\n']);
     if limpia == "SUCCESS" {
@@ -114,7 +153,7 @@ fn parsear_linea_helper(linea: &str) -> Option<LineaHelper> {
     }
     if let Some(texto) = limpia.strip_prefix("PAM_PROMPT_ECHO_OFF ") {
         return Some(LineaHelper::Prompt {
-            texto: texto.trim().to_string(),
+            texto: desescapar(texto.trim()),
             oculto: true,
         });
     }
@@ -126,20 +165,20 @@ fn parsear_linea_helper(linea: &str) -> Option<LineaHelper> {
     }
     if let Some(texto) = limpia.strip_prefix("PAM_PROMPT_ECHO_ON ") {
         return Some(LineaHelper::Prompt {
-            texto: texto.trim().to_string(),
+            texto: desescapar(texto.trim()),
             oculto: false,
         });
     }
     if let Some(texto) = limpia.strip_prefix("PAM_TEXT_INFO ") {
         let msg = texto.trim();
         if !msg.is_empty() {
-            return Some(LineaHelper::Info(msg.to_string()));
+            return Some(LineaHelper::Info(desescapar(msg)));
         }
     }
     if let Some(texto) = limpia.strip_prefix("PAM_ERROR_MSG ") {
         let msg = texto.trim();
         if !msg.is_empty() {
-            return Some(LineaHelper::Error(msg.to_string()));
+            return Some(LineaHelper::Error(desescapar(msg)));
         }
     }
     None
@@ -530,6 +569,12 @@ fn encontrar_helper() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Lo que dice `pam_bookos_huella.so` con `avisar=conversacion`. Repetido de su
+/// `lib.rs`: el módulo es solo `cdylib` y no se puede enlazar con él.
+const PREGUNTA_HUELLA: &str = "Contraseña o huella";
+const HUELLA_COINCIDE: &str = "Huella reconocida. Pulsa Intro para continuar";
+const HUELLA_NO_COINCIDE: &str = "Huella no reconocida";
+
 struct SesionHelper {
     sesion_id: u64,
     entrada: Option<mpsc::Sender<Secreto>>,
@@ -650,6 +695,27 @@ fn correr_helper(
         return;
     }
 
+    // Escribir va aparte de leer: con la pregunta abierta el módulo de la huella
+    // sigue avisando, y si el hilo esperase aquí la contraseña no lo leería.
+    // Acaba solo cuando `SesionHelper` suelta el emisor, y con él la entrada.
+    // modificado en la 0.2.4
+    let escritor = std::thread::Builder::new()
+        .name("bookos-polkit-clave".into())
+        .spawn(move || {
+            while let Ok(secreto) = rx.recv() {
+                if stdin.write_all(&secreto.0).is_err()
+                    || stdin.write_all(b"\n").is_err()
+                    || stdin.flush().is_err()
+                {
+                    break;
+                }
+            }
+        });
+    // Sin escritor la entrada ya está cerrada: el helper falla y se cuenta abajo.
+    if let Err(err) = escritor {
+        tracing::warn!("no se pudo lanzar el hilo de la clave de Polkit: {err}");
+    }
+
     let mut lector = BufReader::new(stdout);
     let mut linea = String::new();
     let mut ultimo_error: Option<String> = None;
@@ -674,18 +740,6 @@ fn correr_helper(
                     sesion_id,
                     evento: EventoHelper::Prompt { texto, oculto },
                 });
-                let Ok(secreto) = rx.recv() else {
-                    break;
-                };
-                if cancelado.load(Ordering::Relaxed) {
-                    break;
-                }
-                if stdin.write_all(&secreto.0).is_err()
-                    || stdin.write_all(b"\n").is_err()
-                    || stdin.flush().is_err()
-                {
-                    break;
-                }
             }
             LineaHelper::Info(msg) => {
                 let _ = canal.send(Aviso::Helper {
@@ -723,7 +777,6 @@ fn correr_helper(
         }
     }
 
-    drop(stdin);
     drop(lector);
     let _ = child.wait();
     if !terminado && !cancelado.load(Ordering::Relaxed) {
@@ -964,13 +1017,36 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             }
             match evento {
                 EventoHelper::Prompt { texto, oculto } => {
-                    let etiqueta = (!texto.is_empty()).then_some(texto);
+                    let etiqueta = if texto == PREGUNTA_HUELLA {
+                        Some(t("Contraseña o huella", "Password or fingerprint").into())
+                    } else {
+                        (!texto.is_empty()).then_some(texto)
+                    };
                     if let Some(shell) = state.shell.as_mut() {
                         shell.polkit_prompt(solicitud_id, etiqueta, oculto);
                     }
                     state.needs_redraw = true;
                 }
+                // La pregunta sigue abierta y PAM no se puede interrumpir: se
+                // contesta vacío para soltarla. No concede nada, quien decide es
+                // el módulo.
+                // añadido en la 0.2.4
+                EventoHelper::Info(msg) if msg == HUELLA_COINCIDE => {
+                    if let Some(helper) = state
+                        .polkit
+                        .activa
+                        .as_ref()
+                        .and_then(|a| a.helper.as_ref())
+                    {
+                        helper.responder(Secreto(Vec::new()));
+                    }
+                }
                 EventoHelper::Info(msg) => {
+                    let msg = if msg == HUELLA_NO_COINCIDE {
+                        t("Huella no reconocida", "Fingerprint not recognized").into()
+                    } else {
+                        msg
+                    };
                     if let Some(shell) = state.shell.as_mut() {
                         shell.polkit_info(solicitud_id, Some(msg));
                     }
@@ -1181,6 +1257,64 @@ mod pruebas {
         assert_eq!(parsear_linea_helper("FAILURE\n"), Some(LineaHelper::Fallo));
         assert_eq!(parsear_linea_helper("PAM_TEXT_INFO   "), None);
         assert_eq!(parsear_linea_helper(""), None);
+    }
+
+    #[test]
+    fn los_textos_del_helper_llegan_con_sus_acentos() {
+        let Some(LineaHelper::Prompt { texto, .. }) =
+            parsear_linea_helper("PAM_PROMPT_ECHO_OFF Contrase\\303\\261a o huella\n")
+        else {
+            panic!("es una pregunta");
+        };
+        assert_eq!(texto, PREGUNTA_HUELLA);
+        assert_eq!(desescapar(r#"di \"hola\"\\"#), r#"di "hola"\"#);
+        assert_eq!(desescapar("Password: "), "Password: ");
+    }
+
+    /// Un helper de mentira con la conversación del de verdad: pregunta y, con
+    /// la pregunta abierta, avisa de que la huella casó. Antes el hilo se
+    /// quedaba esperando la contraseña y no leía el aviso.
+    #[test]
+    fn el_aviso_de_la_huella_llega_con_la_pregunta_abierta() {
+        use std::os::unix::fs::PermissionsExt;
+        let ruta = std::env::temp_dir().join(format!("bookos-helper-{}", std::process::id()));
+        std::fs::write(
+            &ruta,
+            "#!/bin/sh\nread cookie\n\
+             echo 'PAM_PROMPT_ECHO_OFF Contrase\\303\\261a o huella'\n\
+             echo 'PAM_TEXT_INFO Huella reconocida. Pulsa Intro para continuar'\n\
+             read clave\n[ -z \"$clave\" ] && echo SUCCESS || echo FAILURE\n",
+        )
+        .expect("carpeta temporal escribible");
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o700))
+            .expect("el guion es nuestro");
+        let (canal, avisos) = smithay::reexports::calloop::channel::channel();
+        let (tx, rx) = mpsc::channel();
+        let guion = ruta.clone();
+        let hilo = std::thread::spawn(move || {
+            correr_helper(
+                guion,
+                1,
+                1,
+                "prueba".into(),
+                "galleta".into(),
+                rx,
+                canal,
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        let siguiente = || loop {
+            if let Ok(Aviso::Helper { evento, .. }) = avisos.try_recv() {
+                break evento;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(matches!(siguiente(), EventoHelper::Prompt { texto, .. } if texto == PREGUNTA_HUELLA));
+        assert!(matches!(siguiente(), EventoHelper::Info(msg) if msg == HUELLA_COINCIDE));
+        tx.send(Secreto(Vec::new())).expect("el escritor sigue vivo");
+        assert!(matches!(siguiente(), EventoHelper::Exito));
+        hilo.join().expect("el hilo no entra en pánico");
+        let _ = std::fs::remove_file(&ruta);
     }
 
     #[test]

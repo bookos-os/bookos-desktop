@@ -132,7 +132,7 @@ fn main() -> anyhow::Result<()> {
                        Ctrl+Alt+T         lo mismo\n  \
                        Meta+.             abrir o cerrar el selector de emojis\n  \
                        Meta+,             abrir o cerrar el historial del portapapeles\n  \
-                       Meta+Alt+A         asistente; mantenida, habla hasta soltarla\n  \
+                       Meta+Alt+A         asistente, si está instalado; mantenida, habla hasta soltarla\n  \
                        Alt+Tab            elegir aplicación por icono\n  \
                        Meta+Tab           elegir ventana por previsualización\n  \
                        Meta+Q / F / H     cerrar / maximizar o restaurar / minimizar la ventana\n  \
@@ -152,7 +152,7 @@ fn main() -> anyhow::Result<()> {
                        Meta+Alt+B         el panel: esquivar ventanas o siempre visible\n  \
                        Meta+Alt+D         lo mismo para el dock\n  \
                        Meta+Alt+O         apagar solo las pantallas, sin suspender\n  \
-                       Meta+Alt+S         poner o quitar el salvapantallas (solo se quita así)\n  \
+                       Meta+Alt+S         poner el salvapantallas; cualquier tecla lo quita\n  \
                        Meta+Alt+Mayús+S   lo mismo, con el otro estilo (estela o rebote)\n  \
                        Meta+arrastrar     mover la ventana (botón derecho: redimensionar)\n  \
                        arrastrar al borde encaja: los lados dan mitades y las esquinas cuartos\n\n\

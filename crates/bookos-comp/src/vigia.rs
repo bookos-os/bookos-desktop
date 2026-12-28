@@ -16,7 +16,11 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+use smithay::desktop::Window;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{channel, ping};
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::shell::PingError;
 
 use crate::state::BookosComp;
 
@@ -269,12 +273,61 @@ pub fn pedir_reinicio(al_acabar: impl FnOnce(Result<(), String>) + Send + 'stati
     std::thread::spawn(move || al_acabar(reiniciar_gpu()));
 }
 
+/// Lo que se espera a una aplicación antes de darla por colgada. Es el doble de
+/// lo que tarda `xe` en anular un trabajo atascado: ese apuro se pasa solo.
+const PACIENCIA_APP: Duration = Duration::from_secs(10);
+
+/// Pregunta a la aplicación de `window` si sigue viva y, si calla, deja una
+/// línea para BookOS Diagnósticos. No la cierra ni avisa: solo queda constancia.
+///
+/// Se llama al enfocarla y al pulsarla, no cada cierto tiempo: es cuando a
+/// alguien le importa que conteste, y así no se despierta a nadie en reposo.
+pub fn preguntar(state: &BookosComp, window: &Window) {
+    // Xwayland no tiene `xdg_wm_base`; `None` también con el cliente ya muerto.
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    let app = crate::ventanas::pid_de(state, window)
+        .and_then(crate::audio_compartir::binario_de_pid)
+        // Los programas ajenos no se apuntan: Diagnósticos no los muestra.
+        .filter(|app| app.starts_with("bookos-"));
+    let Some(app) = app else { return };
+    let cliente = toplevel.client();
+    let serial = SERIAL_COUNTER.next_serial();
+    // Falla si ya hay una pregunta sin contestar: una app colgada se apunta una
+    // sola vez por muchos clics que se le den.
+    if cliente.send_ping(serial).is_err() {
+        return;
+    }
+    let puesto = state.loop_handle.insert_source(
+        Timer::from_duration(PACIENCIA_APP),
+        move |_, _, _| {
+            // Volver a preguntar es la forma de saber si contestó: smithay no
+            // enseña la pregunta pendiente más que en este error.
+            if matches!(
+                cliente.send_ping(SERIAL_COUNTER.next_serial()),
+                Err(PingError::PingAlreadyPending(s)) if s == serial
+            ) {
+                let ahora = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                eprintln!("bookos-colgada {ahora} {app}");
+            }
+            TimeoutAction::Drop
+        },
+    );
+    if let Err(err) = puesto {
+        tracing::warn!("no se pudo vigilar la aplicación: {err}");
+    }
+}
+
 /// Saca una aplicación recién lanzada del grupo de la sesión y le da el suyo
-/// dentro de `app.slice`, que lleva un tope de memoria (`bookos-session`).
+/// dentro de `app.slice`, bajo el tope de memoria de `user@.service`
+/// (`session/bookos-memoria.conf`).
 ///
 /// Compartiendo grupo con el compositor, una que se desbocara agotaba la RAM
 /// del equipo entero y paraba también a quien pinta la pantalla. Con el tope, el
-/// kernel mata dentro de `app.slice` y el resto no se entera.
+/// kernel mata dentro de ese grupo y el resto no se entera.
 ///
 /// Se mueve ya arrancada, como hace Plasma, y no con `systemd-run` delante: si
 /// systemd falla, la aplicación se abre igual.

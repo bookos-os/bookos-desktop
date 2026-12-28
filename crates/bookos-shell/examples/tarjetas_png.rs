@@ -15,6 +15,7 @@ const TODOS: &[&str] = &[
     "brillo",
     "notificaciones",
     "control",
+    "no-molestar",
     "escritorios",
 ];
 
@@ -29,7 +30,15 @@ fn main() {
                 ..Config::default()
             };
             let mut shell = Shell::con_config(1440, ESCALA, config);
-            shell.abrir_de_widget(nombre);
+            if *nombre == "no-molestar" {
+                // El centro con el silencio puesto y su menú de duraciones.
+                shell.abrir(bookos_shell::Emergente::centro());
+                shell.no_molestar_durante(std::time::Duration::from_secs(4 * 3600));
+                shell.emergente_pulsar(290.0, 213.0);
+                shell.soltar();
+            } else {
+                shell.abrir_de_widget(nombre);
+            }
             let Some((w, h)) = shell.emergente_buffer_size() else {
                 continue;
             };

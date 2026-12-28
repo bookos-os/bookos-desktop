@@ -3447,21 +3447,51 @@ fn comprobar_salvapantallas(state: &mut BookosComp) {
         "soltar Meta+Alt+S conserva el salvapantallas"
     );
     assert!(!state.abrir_launchpad, "soltar Meta no abre el launchpad");
-    crate::input::tecla(state, Keycode::new(38 + 8), KeyState::Pressed, 3);
-    crate::input::tecla(state, Keycode::new(38 + 8), KeyState::Released, 4);
-    assert!(
-        state.salvapantallas.activo(),
-        "otra tecla no retira el salvapantallas"
-    );
-    assert!(
-        !state.shell.as_ref().is_some_and(|s| s.esta_bloqueado()),
-        "la L tapada no bloquea"
-    );
     acorde(state, 31);
     assert!(
         !state.salvapantallas.activo(),
         "Meta+Alt+S otra vez lo retira"
     );
+    acorde(state, 31);
+    crate::input::tecla(state, Keycode::new(38 + 8), KeyState::Pressed, 3);
+    crate::input::tecla(state, Keycode::new(38 + 8), KeyState::Released, 4);
+    assert!(
+        !state.salvapantallas.activo(),
+        "cualquier otra tecla retira el salvapantallas"
+    );
+
+    // Sobre el bloqueo: ni la tecla que quita el salvapantallas ni la que
+    // enciende la pantalla se escriben en la contraseña; la siguiente sí.
+    crate::keybinds::ejecutar(state, crate::keybinds::Accion::Bloquear);
+    assert!(
+        !state.cursor_oculto_por_toque,
+        "bloquear sin tocar la pantalla no activa el modo táctil"
+    );
+    let espacio = |state: &mut BookosComp| {
+        crate::input::tecla(state, Keycode::new(57 + 8), KeyState::Pressed, 5);
+        crate::input::tecla(state, Keycode::new(57 + 8), KeyState::Released, 6);
+    };
+    acorde(state, 31);
+    if !state.salvapantallas.activo() {
+        crate::salvapantallas::activar(
+            state,
+            crate::salvapantallas::Origen::Atajo,
+            state.salvapantallas.estilo,
+        );
+    }
+    espacio(state);
+    assert!(!state.salvapantallas.activo(), "el espacio lo retira");
+    assert_eq!(state.bloqueo.escrito.chars().count(), 0, "y no se escribe");
+    state.salvapantallas.tecla_enciende = true;
+    espacio(state);
+    assert_eq!(
+        state.bloqueo.escrito.chars().count(),
+        0,
+        "la que enciende la pantalla no se escribe"
+    );
+    espacio(state);
+    assert_eq!(state.bloqueo.escrito.chars().count(), 1, "la siguiente sí");
+    crate::keybinds::ejecutar(state, crate::keybinds::Accion::Desbloquear);
 
     // El backend anidado no controla la energía del anfitrión. Este sustituto
     // comprueba el enrutado y los temporizadores sin apagar su pantalla real.

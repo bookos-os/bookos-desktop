@@ -49,6 +49,12 @@ if [ ! -f "$modulo" ]; then
 fi
 install -Dm755 "$modulo" "$destino/usr/lib64/security/pam_bookos_huella.so"
 install -Dm644 "$aqui/bookos-greetd.pam" "$destino/etc/pam.d/bookos-greetd"
+# Los permisos de administrador usan el mismo módulo, y por eso se instala aquí:
+# sin él, o con uno anterior, ese servicio no dejaría autorizar nada. No se pisa
+# un polkit-1 puesto a mano.
+if [ -e /etc/pam.d/password-auth ] && [ ! -e "$destino/etc/pam.d/polkit-1" ]; then
+    install -Dm644 "$aqui/../bookos-polkit.pam" "$destino/etc/pam.d/polkit-1"
+fi
 # Sin el cage parcheado se arranca con el de serie: funciona, pero con el
 # touchpad lento y sin toque para hacer clic.
 cage_bin="${BOOKOS_CAGE_BIN:-$aqui/../../target/bookos-cage}"

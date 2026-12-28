@@ -10,10 +10,8 @@
 //! ## Cómo se abre una app
 //!
 //! Los avisos de una misma app se agrupan en una **pila**: pulsarla la abre,
-//! con la app como botón en la cabecera del grupo. **Pulsar un aviso hace su
-//! acción por defecto** (la `default` de la especificación: abrir la app o la
-//! conversación) y lo descarta; si no la tiene, lo despliega o, si no hay nada
-//! que desplegar, lo cierra. El chevron que sale al pasar el puntero despliega
+//! con la app como botón en la cabecera del grupo. Pulsar el cuerpo de un aviso
+//! pide abrir su aplicación o la conversación. El chevron despliega el texto
 //! sin abrir, y el menú ⋯ ofrece abrir, ajustes y borrar. Los urgentes salen de
 //! las pilas y van siempre arriba.
 //!
@@ -99,7 +97,7 @@ const AJUSTES: f32 = 32.0;
 const SANGRIA: f32 = 4.0;
 
 /// Cuánto dura el silencio, en la rejilla de dos por dos del diseño.
-const DURACIONES: &[(&str, &str, Option<Duration>)] = &[
+pub(super) const DURACIONES: &[(&str, &str, Option<Duration>)] = &[
     ("1 hora", "1 hour", Some(Duration::from_secs(3600))),
     ("4 horas", "4 hours", Some(Duration::from_secs(4 * 3600))),
     ("8 horas", "8 hours", Some(Duration::from_secs(8 * 3600))),
@@ -136,7 +134,7 @@ enum Fila {
 /// Lo que hay bajo un punto de la lista.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Zona {
-    /// El cuerpo de un aviso: su acción por defecto, o desplegarlo.
+    /// El cuerpo de un aviso abre la aplicación.
     Aviso(usize),
     /// El cuerpo de una pila: abrirla.
     Pila(usize),
@@ -593,14 +591,6 @@ impl Notificaciones {
 
     // --- Menú ⋯ ---------------------------------------------------------------
 
-    /// El aviso con acción `default` más nuevo de una app, para «Abrir».
-    // añadido en la 0.2.1
-    fn con_default_de(&self, app: &str) -> Option<&Notificacion> {
-        self.lista
-            .iter()
-            .find(|n| n.app == app && Self::tiene_default(n))
-    }
-
     /// Las opciones del menú y su texto.
     // añadido en la 0.2.1
     // modified 0.2.4 -- añade «Silenciar / Activar avisos de <app>»
@@ -624,13 +614,11 @@ impl Notificaciones {
             }
         };
         let mut items = Vec::new();
-        if self.con_default_de(app).is_some() {
+        if !app.is_empty() {
             items.push((
                 Opcion::Abrir,
                 format!("{} {app}", super::t("Abrir", "Open")),
             ));
-        }
-        if !app.is_empty() {
             let texto = if self.app_silenciada(app) {
                 if super::t("es", "en") == "es" {
                     format!("Activar avisos de {app}")
@@ -680,24 +668,24 @@ impl Notificaciones {
                     .map(|n| n.id)
                     .collect(),
             )),
-            (Menu::Aviso(id), Opcion::Abrir) => {
-                let app = self.lista.iter().find(|n| n.id == *id)?.app.clone();
-                self.abrir(&app)
-            }
+            (Menu::Aviso(id), Opcion::Abrir) => Some(Self::abrir_aviso(*id)),
             (Menu::Pila(app), Opcion::Abrir) => self.abrir(app),
         }
     }
 
-    /// «Abrir» una app: la acción `default` de su aviso más nuevo que la tenga.
-    /// Es lo que la especificación reserva para pulsar el aviso; el compositor
-    /// la entrega a la app, que es quien trae su ventana al frente.
-    // añadido en la 0.2.1
     fn abrir(&self, app: &str) -> Option<Accion> {
-        self.con_default_de(app)
-            .map(|n| Accion::NotificacionAccion {
-                id: n.id,
-                clave: "default".into(),
-            })
+        self.lista
+            .iter()
+            .filter(|n| n.app == app)
+            .max_by_key(|n| n.llegada)
+            .map(|n| Self::abrir_aviso(n.id))
+    }
+
+    fn abrir_aviso(id: u32) -> Accion {
+        Accion::NotificacionAccion {
+            id,
+            clave: "default".into(),
+        }
     }
 
     // --- Ratón ----------------------------------------------------------------
@@ -948,7 +936,7 @@ impl Notificaciones {
     fn pulsar_zona(&mut self, zona: Zona) -> Option<Accion> {
         let (_, grupos) = self.grupos();
         match zona {
-            Zona::Aviso(i) => self.activar(i),
+            Zona::Aviso(i) => Some(Self::abrir_aviso(self.lista[i].id)),
             Zona::Pila(g) => {
                 self.grupo = Some(grupos[g].app.clone());
                 self.desplegada = None;
@@ -1001,30 +989,6 @@ impl Notificaciones {
                 self.hacer_opcion(&menu, opcion)
             }
         }
-    }
-
-    /// Lo que hace pulsar el cuerpo de un aviso: su acción por defecto; sin
-    /// ella, desplegarlo; y si no hay nada que desplegar, cerrarlo.
-    // añadido en la 0.2.1
-    fn activar(&mut self, i: usize) -> Option<Accion> {
-        let notif = &self.lista[i];
-        if Self::tiene_default(notif) {
-            return Some(Accion::NotificacionAccion {
-                id: notif.id,
-                clave: "default".into(),
-            });
-        }
-        if Self::desplegable(notif) {
-            self.alternar_desplegada(i);
-            return None;
-        }
-        if let Some(accion) = notif.acciones.first() {
-            return Some(Accion::NotificacionAccion {
-                id: notif.id,
-                clave: accion.clave.clone(),
-            });
-        }
-        Some(Accion::CerrarNotificacion(notif.id))
     }
 
     fn alternar_desplegada(&mut self, i: usize) {
@@ -1149,29 +1113,18 @@ impl Notificaciones {
                     return Tecla::Consumida;
                 }
                 let notif = &self.lista[i];
-                // Con acción por defecto, Intro la hace, como el ratón. Sin ella,
-                // el primer Intro despliega y el segundo hace lo que haría el
-                // botón principal: sin ratón no hay otro modo de llegar a los
-                // botones.
-                if Self::tiene_default(notif) {
+                // Derecha despliega los botones. Intro permite llegar al primero
+                // cuando no hay un botón Abrir que tenga prioridad.
+                if !Self::tiene_default(notif)
+                    && self.esta_desplegada(notif)
+                    && let Some((clave, _)) = Self::botones(notif).into_iter().next()
+                {
                     return Tecla::Hacer(Accion::NotificacionAccion {
                         id: notif.id,
-                        clave: "default".into(),
+                        clave,
                     });
                 }
-                if Self::desplegable(notif) {
-                    if self.esta_desplegada(notif)
-                        && let Some((clave, _)) = Self::botones(notif).into_iter().next()
-                    {
-                        return Tecla::Hacer(Accion::NotificacionAccion {
-                            id: notif.id,
-                            clave,
-                        });
-                    }
-                    self.alternar_desplegada(i);
-                    return Tecla::Consumida;
-                }
-                self.activar(i).map_or(Tecla::Consumida, Tecla::Hacer)
+                Tecla::Hacer(Self::abrir_aviso(notif.id))
             }
             _ => Tecla::Ignorada,
         }
@@ -1188,23 +1141,11 @@ impl Notificaciones {
         }
     }
 
-    /// ¿Es el icono genérico? Si la app no manda ninguno, la cola lo deja en la
-    /// campana de `propio("notificaciones")`, que es de trazo blanco y solo se
-    /// ve sobre fondo oscuro; ese se pinta teñido con la tinta del tema.
-    // añadido en la 0.2.1
-    fn es_generico(icono: &crate::icono::Icono) -> bool {
-        use crate::icono::Icono;
-        match (icono, crate::icono::propio("notificaciones")) {
-            (Icono::Svg(a), Some(Icono::Svg(b))) => a.id() == b.id(),
-            _ => false,
-        }
-    }
-
     /// El icono de la app en su cuadrado, o la campana teñida si no trae ninguno.
     // añadido en la 0.2.1
     fn icono_app<'a>(notif: &'a Notificacion) -> PanelElement<'a> {
         let dentro: PanelElement<'a> = match &notif.icono {
-            Some(ic) if !Self::es_generico(ic) => crate::icono::ver(ic, 30.0, 30.0),
+            Some(ic) if !crate::icono::es_campana(ic) => crate::icono::ver(ic, 30.0, 30.0),
             _ => Self::glifo("notificaciones", 20.0, tema::texto()),
         };
         container(dentro)
@@ -1673,7 +1614,9 @@ impl Notificaciones {
         let (fondo, tinta) = if self.silenciado() {
             control::encendido()
         } else {
-            (tema::elevado(), tema::texto())
+            // `elevado()` es para lo que va sobre un grupo gris; aquí el disco
+            // cae directo en la tarjeta y en claro salía blanco sobre blanco.
+            (tema::superficie_en_tarjeta(), tema::texto())
         };
         let disco = container(Self::glifo("noche", 18.0, tinta))
             .width(Length::Fixed(ICONO_LADO))
@@ -1698,11 +1641,7 @@ impl Notificaciones {
                 (Some(_), false) => format!("On for {en}"),
             }
         } else {
-            super::t(
-                "Las notificaciones solo se guardan aquí",
-                "Notifications are only kept here",
-            )
-            .to_string()
+            super::t("Desactivado", "Off").to_string()
         };
         container(
             row![
@@ -2044,39 +1983,44 @@ mod tests {
             n.tecla(crate::TeclaPulsada::Abajo),
             Tecla::Consumida
         ));
-        // Sin acción por defecto, el primer Intro despliega y el segundo ejecuta.
         assert!(matches!(
             n.tecla(crate::TeclaPulsada::Intro),
+            Tecla::Hacer(Accion::NotificacionAccion { id: 7, clave }) if clave == "default"
+        ));
+        assert!(matches!(
+            n.tecla(crate::TeclaPulsada::Derecha),
             Tecla::Consumida
         ));
         assert!(matches!(
             n.tecla(crate::TeclaPulsada::Intro),
-            Tecla::Hacer(Accion::NotificacionAccion { id: 7, .. })
+            Tecla::Hacer(Accion::NotificacionAccion { id: 7, clave }) if clave == "abrir"
         ));
     }
 
-    /// Un cuerpo largo se despliega al pulsar y se recoge al volver a pulsar; la
-    /// tarjeta crece y encoge con él.
     #[test]
-    fn pulsar_una_fila_larga_la_despliega_y_la_recoge() {
+    fn el_cuerpo_largo_abre_y_el_chevron_lo_despliega() {
         let mut n = con(vec![aviso(1, "App", &"palabra ".repeat(40), vec![], false)]);
         let cerrada = n.size().1;
         let (x, y) = centro(&n, Fila::Aviso(0));
-        assert!(n.pulsar(x, y).is_none(), "desplegar no es una acción");
+        assert!(
+            matches!(n.pulsar(x, y), Some(Accion::NotificacionAccion { id: 1, clave }) if clave == "default")
+        );
+        assert_eq!(n.size().1, cerrada);
+        let x = lista::MARGEN + ANCHO_TARJETA - 8.0 - BTN * 2.5;
+        let y = n.y_lista() + n.colocar()[0].y + 4.0 + BTN / 2.0;
+        assert!(n.pulsar(x, y).is_none());
         assert!(n.size().1 > cerrada);
-        let (x, y) = centro(&n, Fila::Aviso(0));
         assert!(n.pulsar(x, y).is_none());
         assert_eq!(n.size().1, cerrada);
     }
 
-    /// Una tarjeta corta y sin acciones sigue como antes: un toque la cierra.
     #[test]
-    fn una_fila_corta_se_sigue_cerrando_con_un_toque() {
+    fn una_fila_sin_acciones_tambien_pide_abrir() {
         let mut n = con(vec![aviso(7, "App", "hola", vec![], false)]);
         let (x, y) = centro(&n, Fila::Aviso(0));
         assert!(matches!(
             n.pulsar(x, y),
-            Some(Accion::CerrarNotificacion(7))
+            Some(Accion::NotificacionAccion { id: 7, clave }) if clave == "default"
         ));
     }
 
@@ -2210,8 +2154,7 @@ mod tests {
         ));
     }
 
-    /// El menú ⋯ ofrece abrir (solo si la app tiene acción por defecto), los
-    /// ajustes y borrar, y cada opción hace lo suyo.
+    /// El menú ⋯ permite abrir incluso si la aplicación no ofrece `default`.
     #[test]
     fn el_menu_ofrece_abrir_ajustes_y_borrar() {
         let mut n = con(vec![aviso(
@@ -2250,10 +2193,7 @@ mod tests {
         ));
         let sin_default = con(vec![aviso(6, "Otra", "x", vec![], false)]);
         let sin: Vec<_> = sin_default.items_menu(&Menu::Aviso(6));
-        assert!(
-            !sin.iter().any(|(o, _)| *o == Opcion::Abrir),
-            "sin default no hay «Abrir»"
-        );
+        assert!(sin.iter().any(|(o, _)| *o == Opcion::Abrir));
     }
 
     /// La lista vacía mide lo mismo que el aviso de «vacío», para que la tarjeta

@@ -1019,7 +1019,12 @@ pub fn ejecutar(state: &mut BookosComp, accion: Accion) {
             }
         }
         // modificado en la 0.2.0 -- arma pulsar para hablar
+        // modificado en la 0.2.4 -- sin Zenith instalado no hace nada
         Accion::Asistente => {
+            if !bookos_shell::hay_zenith() {
+                tracing::info!("el asistente no está instalado");
+                return;
+            }
             lanzar(state, "bookos-assistant --toggle");
             state.asistente_armado = true;
         }
@@ -1042,15 +1047,16 @@ pub fn ejecutar(state: &mut BookosComp, accion: Accion) {
             // que nadie lo haya puesto a cero.
             state.bloqueo.olvidar_escrito();
             state.bloqueo = Default::default();
-            if let Some(shell) = state.shell.as_mut() {
-                shell.desbloquear();
-            }
+            let aviso = state.shell.as_mut().and_then(|shell| shell.desbloquear());
             crate::multimedia::sonar_interfaz(state, "screen-unlock");
             state.last_input = Some(std::time::Instant::now());
             crate::backend::programar_bloqueo_inactividad(state);
             crate::salvapantallas::retirar(state);
             crate::backend::despertar_dpms(state);
             state.needs_redraw = true;
+            if let Some(id) = aviso {
+                crate::notificaciones::invocar(state, id, "default");
+            }
         }
         Accion::BloqueoEscribir(c) => {
             // Mientras se comprueba no se admite nada más: el campo está en
@@ -1565,6 +1571,12 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             }
             state.needs_redraw = true;
         }
+        bookos_shell::Accion::NoMolestarDurante(cuanto) => {
+            if let Some(shell) = state.shell.as_mut() {
+                shell.no_molestar_durante(cuanto);
+            }
+            state.needs_redraw = true;
+        }
         bookos_shell::Accion::LuzNocturna(encender) => {
             crate::luz_nocturna::alternar(state, encender);
         }
@@ -1637,10 +1649,7 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             state.needs_redraw = true;
         }
         bookos_shell::Accion::EscritorioVistaRapida => {
-            if let Some(shell) = state.shell.as_mut() {
-                shell.abrir_dialogo_escritorio(|s| s.abrir_vista_rapida());
-            }
-            state.needs_redraw = true;
+            crate::archivos::vista_rapida(state);
         }
         bookos_shell::Accion::EscritorioEjecutable(si) => crate::archivos::ejecutable(state, si),
         bookos_shell::Accion::EscritorioAbrirCon(exec) => crate::archivos::abrir_con(state, &exec),
@@ -1790,30 +1799,7 @@ pub fn hacer(state: &mut BookosComp, accion: bookos_shell::Accion) {
             crate::notificaciones::despertar_para_la_salida(state);
         }
         bookos_shell::Accion::NotificacionAccion { id, clave } => {
-            if !crate::notificaciones::abrir_ruta_de_notificacion(state, id) {
-                crate::notificaciones::accion_invocada(
-                    state.bus_notificaciones.as_ref(),
-                    id,
-                    &clave,
-                );
-            }
-            // Atendida: la especificación pide cerrarla tras la acción, y
-            // hay apps que esperan `NotificationClosed` para limpiar lo suyo.
-            // Antes se quedaba en la lista de la campana como sin leer.
-            if state
-                .shell
-                .as_mut()
-                .is_some_and(|s| s.cerrar_notificacion(id))
-            {
-                crate::notificaciones::cerrada(
-                    state.bus_notificaciones.as_ref(),
-                    id,
-                    crate::notificaciones::CERRADA_POR_EL_USUARIO,
-                );
-                crate::extras::notificaciones_cambiaron(state);
-            }
-            state.needs_redraw = true;
-            crate::notificaciones::despertar_para_la_salida(state);
+            crate::notificaciones::invocar(state, id, &clave);
         }
         bookos_shell::Accion::BorrarNotificaciones => {
             let ids = state
@@ -2308,6 +2294,12 @@ fn resumen_stderr(stderr: &std::sync::Mutex<String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Averigua en un hilo con qué se puede grabar y entonces arranca.
+///
+/// Preguntar a `ffmpeg`, `vainfo` y `pactl` cuesta 0,55 s la primera vez, y
+/// `pactl` no vuelve si PipeWire está atascado: en el hilo principal eso era el
+/// escritorio parado.
+// modified 0.2.4 -- las consultas salen del hilo principal
 fn iniciar_grabacion(
     state: &mut BookosComp,
     x: i32,
@@ -2316,6 +2308,39 @@ fn iniciar_grabacion(
     alto: i32,
     cursor: bool,
     audio: bookos_shell::captura::AudioGrabacion,
+) {
+    use smithay::reexports::calloop::channel;
+    let (envio, fuente) = channel::channel();
+    let puesto = state.loop_handle.insert_source(fuente, move |evento, _, state| {
+        if let channel::Event::Msg((monitor, caps)) = evento {
+            lanzar_grabacion(state, (x, y, ancho, alto), cursor, audio, monitor, caps);
+        }
+    });
+    if let Err(err) = puesto {
+        tracing::error!("no se pudo preparar la grabación: {err}");
+        return;
+    }
+    std::thread::spawn(move || {
+        let monitor = matches!(audio, bookos_shell::captura::AudioGrabacion::Sistema)
+            .then(|| {
+                std::process::Command::new("pactl")
+                    .args(["get-default-sink"])
+                    .output()
+                    .ok()
+            })
+            .flatten()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        let _ = envio.send((monitor, capacidades_grabacion()));
+    });
+}
+
+fn lanzar_grabacion(
+    state: &mut BookosComp,
+    region: (i32, i32, i32, i32),
+    cursor: bool,
+    audio: bookos_shell::captura::AudioGrabacion,
+    sistema_monitor: Option<String>,
+    caps: CapacidadesGrabacion,
 ) {
     use std::process::Stdio;
     detener_grabacion(state);
@@ -2328,16 +2353,6 @@ fn iniciar_grabacion(
     let ruta = dir.join(format!("Grabacion-{ts}.mp4"));
 
     let (salida, pantalla) = salida_bajo_puntero(state);
-    let sistema_monitor =
-        if matches!(audio, bookos_shell::captura::AudioGrabacion::Sistema) {
-            std::process::Command::new("pactl")
-                .args(["get-default-sink"])
-                .output()
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            None
-        };
     let args = construir_args_wf_recorder(
         &ruta,
         salida.as_deref(),
@@ -2347,10 +2362,10 @@ fn iniciar_grabacion(
             pantalla.size.w,
             pantalla.size.h,
         ),
-        (x, y, ancho, alto),
+        region,
         audio,
         sistema_monitor.as_deref(),
-        capacidades_grabacion(),
+        caps,
     );
 
     let Some(salida_privada) = state.space.outputs()

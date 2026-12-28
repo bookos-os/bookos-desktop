@@ -689,41 +689,6 @@ impl UiState {
         ind.layer.commit();
     }
 
-    fn activar_tarjeta(&mut self, id: u32) {
-        let Some(n) = self.notificaciones.iter().find(|n| n.id == id).cloned() else {
-            return;
-        };
-        if n.tiene_default || n.es_captura {
-            self.acciones_pendientes
-                .push_back(AccionUi::InvocarAccion(id, "default".into()));
-            return;
-        }
-        if es_expandible(&n) {
-            if !self.expandidas.remove(&id) {
-                self.expandidas.insert(id);
-            }
-            let (nw, nh) = self.medidas_cortina();
-            if let Some(c) = self.cortina.as_mut()
-                && (c.ancho != nw || c.alto != nh)
-            {
-                c.ancho = nw;
-                c.alto = nh;
-                c.layer.set_size(nw, nh);
-                c.layer.commit();
-            }
-            self.dibujar_cortina();
-            self.actualizar_posicion_cortina();
-            return;
-        }
-        if let Some(act) = n.acciones.first() {
-            self.acciones_pendientes
-                .push_back(AccionUi::InvocarAccion(id, act.clave.clone()));
-            return;
-        }
-        self.acciones_pendientes
-            .push_back(AccionUi::CerrarNotificacion(id));
-    }
-
     fn procesar_clic(&mut self, x: f64, y: f64) {
         let Some(cortina) = self.cortina.as_ref() else {
             return;
@@ -779,7 +744,8 @@ impl UiState {
                 self.actualizar_posicion_cortina();
             }
             AccionBoton::ActivarTarjeta(id) => {
-                self.activar_tarjeta(id);
+                self.acciones_pendientes
+                    .push_back(AccionUi::InvocarAccion(id, "default".into()));
             }
             AccionBoton::Invocar(id, clave) => {
                 self.acciones_pendientes
@@ -1349,7 +1315,7 @@ impl UiState {
                         }
                     }
 
-                    // Clic en cualquier otra parte de la tarjeta: abrir captura / acción por defecto / expandir
+                    // El cuerpo pide abrir el aviso y los botones conservan sus propias acciones.
                     push_boton_recortado(
                         &mut botones,
                         card_x,

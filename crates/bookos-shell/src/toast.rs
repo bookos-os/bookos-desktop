@@ -784,17 +784,8 @@ impl Toast {
         (0..n).map(move |i| (MARGEN + i as f32 * (ancho + HUECO_BOTONES), ancho))
     }
 
-    /// Si pulsar el cuerpo tiene algo que hacer: la acción `default`.
-    // 0.1.0
-    pub fn accion_por_defecto(&self) -> Option<String> {
-        if self.hecho.is_some() {
-            return None;
-        }
-        self.notificacion
-            .acciones
-            .iter()
-            .find(|a| a.clave == "default")
-            .map(|a| a.clave.clone())
+    pub fn puede_abrirse(&self) -> bool {
+        self.hecho.is_none()
     }
 
     /// Alto de la tarjeta según lo que lleva: la cabecera siempre, y el
@@ -905,6 +896,9 @@ impl Toast {
                 svg(&pila_svg(*nivel), 24.0),
                 tema::mezclar(tema::card(), tema::amarillo(), 0.18),
             ),
+            (Forma::Normal, Some(ic)) if crate::icono::es_campana(ic) => {
+                crate::icono::ver_teñido(ic, ICONO, Some(tema::texto()))
+            }
             (Forma::Normal, Some(ic)) => crate::icono::ver(ic, ICONO, ICONO),
             (Forma::Normal, None) => Space::new().width(Length::Fixed(ICONO)).into(),
         };
@@ -1899,7 +1893,7 @@ mod tests {
             -1,
         );
         assert_eq!(t.botones().len(), 2, "`default` no es un botón");
-        assert_eq!(t.accion_por_defecto().as_deref(), Some("default"));
+        assert!(t.puede_abrirse());
         // Recogidos, donde irían los botones es el cuerpo del aviso.
         assert_eq!(
             t.accion_en(MARGEN + 5.0, t.y_botones() + ALTO_BOTON / 2.0),

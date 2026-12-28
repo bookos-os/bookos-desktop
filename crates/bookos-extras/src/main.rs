@@ -433,7 +433,7 @@ impl App {
                     self.enviar(&Peticion::LimpiarNotificaciones);
                 }
                 AccionUi::InvocarAccion(id, clave) => {
-                    if clave == "default" || clave == "inline-reply" {
+                    if clave == "inline-reply" {
                         self.ui.cerrar_cortina_animada(-1.8);
                     }
                     self.enviar(&Peticion::InvocarAccionNotificacion { id, clave });

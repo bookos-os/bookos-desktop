@@ -58,22 +58,13 @@ pub fn siguiente_id_interno() -> u32 {
 }
 
 /// Abre en el visor del sistema la ruta local asociada a una notificación (si la tiene).
-pub fn abrir_ruta_de_notificacion(state: &mut crate::state::BookosComp, id: u32) -> bool {
-    let ruta = state.shell.as_ref().and_then(|s| {
-        s.notificaciones_lista()
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.ruta.clone())
-    });
-    let Some(ruta) = ruta else {
-        return false;
-    };
+fn abrir_ruta(state: &mut crate::state::BookosComp, ruta: &std::path::Path) -> bool {
     let visor = bookos_shell::visor_imagenes();
     let mut cmd = match visor.as_ref() {
         Some(v) => crate::keybinds::comando_directo(state, &v.programa, &v.argumentos),
         None => crate::keybinds::comando_directo(state, "xdg-open", &[]),
     };
-    cmd.arg(&ruta);
+    cmd.arg(ruta);
     match cmd.spawn() {
         Ok(hijo) => {
             crate::keybinds::registrar_hijo(state, hijo, None);
@@ -84,6 +75,109 @@ pub fn abrir_ruta_de_notificacion(state: &mut crate::state::BookosComp, id: u32)
             false
         }
     }
+}
+
+pub fn invocar(state: &mut crate::state::BookosComp, id: u32, clave: &str) {
+    let Some(shell) = state.shell.as_ref().filter(|s| !s.esta_bloqueado()) else {
+        return;
+    };
+    let Some(aviso) = shell.notificaciones_lista().iter().find(|n| n.id == id) else {
+        return;
+    };
+    let ofrecida = aviso.acciones.iter().any(|a| a.clave == clave);
+    if clave == "default" {
+        let abierta = if let Some(ruta) = aviso.ruta.clone() {
+            abrir_ruta(state, &ruta)
+        } else {
+            let app = aviso.app.clone();
+            let desktop_entry = aviso.desktop_entry.clone();
+            // Si la app ofrece una acción, puede abrir por sí misma la conversación.
+            // Traemos su ventana si existe, sin lanzar otro proceso por nuestra cuenta.
+            let mostrada = mostrar_app(state, &app, desktop_entry.as_deref(), !ofrecida);
+            if ofrecida {
+                accion_invocada(state.bus_notificaciones.as_ref(), id, clave);
+            }
+            mostrada || ofrecida
+        };
+        if !abierta {
+            return;
+        }
+        if let Some(shell) = state.shell.as_mut()
+            && shell.emergente_nombre() == Some("notificaciones")
+        {
+            shell.cerrar_emergente();
+        }
+        crate::extras::toque_fuera(state);
+    } else if ofrecida {
+        accion_invocada(state.bus_notificaciones.as_ref(), id, clave);
+    } else {
+        return;
+    }
+    if state
+        .shell
+        .as_mut()
+        .is_some_and(|s| s.cerrar_notificacion(id))
+    {
+        cerrada(
+            state.bus_notificaciones.as_ref(),
+            id,
+            CERRADA_POR_EL_USUARIO,
+        );
+        crate::extras::notificaciones_cambiaron(state);
+    }
+    state.needs_redraw = true;
+    despertar_para_la_salida(state);
+}
+
+fn mostrar_app(
+    state: &mut crate::state::BookosComp,
+    nombre: &str,
+    desktop_entry: Option<&str>,
+    puede_lanzar: bool,
+) -> bool {
+    let nombre = nombre.trim();
+    let buscar = |id: &str| {
+        state
+            .space
+            .elements()
+            .rev()
+            .chain(state.minimizadas.iter().rev().map(|(w, _)| w))
+            .chain(state.escritorios.apartadas())
+            .filter_map(crate::handlers::app_id)
+            .find(|suyo| {
+                !id.is_empty()
+                    && (bookos_shell::es_de_la_app(id, suyo)
+                        || bookos_shell::mismo_programa(suyo, id))
+            })
+    };
+    let mut ventana = desktop_entry.and_then(buscar).or_else(|| buscar(nombre));
+    let lanzador = if ventana.is_none() {
+        bookos_shell::lanzador_para_notificacion(desktop_entry, nombre)
+    } else {
+        None
+    };
+    if ventana.is_none() {
+        ventana = lanzador.as_ref().and_then(|(id, _)| buscar(id));
+    }
+    if let Some(app_id) = ventana {
+        if crate::ventanas::restaurar_minimizada(state, &app_id)
+            || crate::escritorios::recuperar_app(state, &app_id)
+        {
+            return true;
+        }
+        if let Some(window) = state.ventana_de_app(&app_id)
+            && !crate::escritorios::saliendo(state, &window)
+        {
+            state.enfocar(&window);
+            return true;
+        }
+        return crate::escritorios::mostrar_app_en_otro_escritorio(state, &app_id);
+    }
+    if puede_lanzar && let Some((_, exec)) = lanzador {
+        crate::keybinds::lanzar(state, &exec);
+        return true;
+    }
+    false
 }
 
 struct Servidor {
@@ -174,6 +268,10 @@ impl Servidor {
                 .get(clave)
                 .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
         };
+        notificacion.desktop_entry = texto("desktop-entry").and_then(|id| {
+            let base = id.strip_suffix(".desktop").unwrap_or(&id);
+            (!base.is_empty()).then(|| base.to_owned())
+        });
         if let (Some(forma), Some(medidas)) = (texto("x-bookos-forma"), texto("x-bookos-medidas")) {
             notificacion.forma = bookos_shell::notificaciones::Forma::parsear(&forma, &medidas);
         }

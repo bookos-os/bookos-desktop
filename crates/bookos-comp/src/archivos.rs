@@ -45,6 +45,8 @@ enum Aviso {
     },
     /// Un `cp`, `mv` o `zip` terminó: hay que releer el escritorio.
     Hecho,
+    /// La vista rápida ya está leída.
+    Vista(bookos_shell::VistaLeida),
 }
 
 const URIS: &str = "text/uri-list";
@@ -82,6 +84,15 @@ fn canal(state: &mut BookosComp) -> Sender<Aviso> {
                     peso,
                 } => recibido(state, rutas, &destino, cortar, peso),
                 Aviso::Hecho => releer(state),
+                Aviso::Vista(vista) => {
+                    if let Some(shell) = state.shell.as_mut()
+                        // Mientras se leía se pudo abrir otra cosa: no se pisa.
+                        && shell.emergente_nombre().is_none()
+                    {
+                        shell.abrir_dialogo_escritorio(|s| s.abrir_vista_rapida(vista));
+                        state.needs_redraw = true;
+                    }
+                }
             }
         }
     });
@@ -90,6 +101,18 @@ fn canal(state: &mut BookosComp) -> Sender<Aviso> {
     }
     state.archivos.canal = Some(tx.clone());
     tx
+}
+
+/// La vista rápida de lo seleccionado, leída en un hilo.
+// añadido en la 0.2.4
+pub fn vista_rapida(state: &mut BookosComp) {
+    let Some(pedido) = state.shell.as_ref().and_then(|s| s.pedir_vista_rapida()) else {
+        return;
+    };
+    let tx = canal(state);
+    std::thread::spawn(move || {
+        let _ = tx.send(Aviso::Vista(pedido.leer()));
+    });
 }
 
 fn releer(state: &mut BookosComp) {

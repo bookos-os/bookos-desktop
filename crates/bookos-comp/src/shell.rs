@@ -1637,6 +1637,11 @@ impl ShellHost {
         self.sincronizar_emergente();
     }
 
+    // añadido en la 0.2.4
+    pub fn pedir_vista_rapida(&self) -> Option<bookos_shell::PedidoVista> {
+        (!self.dead).then(|| self.shell.pedir_vista_rapida())?
+    }
+
     // añadido en la 0.2.3
     // modified 0.2.4 -- el tamaño se calcula fuera del bucle de entrada
     pub fn abrir_pegar(&mut self, rutas: &[std::path::PathBuf], peso: u64) {
@@ -3122,6 +3127,18 @@ impl ShellHost {
                 Some(TeclaFoco::Ignorada) | None => (false, None),
             };
         }
+        if !self.dead
+            && !self.shell.hay_emergente()
+            && self.actividad_rect().is_some()
+            && let Some(accion) = self
+                .guard("tecla de la isla", |host| {
+                    host.shell.tecla_actividad(&tecla)
+                })
+                .flatten()
+        {
+            self.pintar_actividad();
+            return (true, accion);
+        }
         if self.dead || !self.shell.hay_emergente() {
             return (false, None);
         }
@@ -3977,8 +3994,6 @@ impl ShellHost {
                 Pulsado::Cerrar => Accion::CerrarNotificacion(id),
             });
         }
-        // Pulsar el cuerpo lo despide y, si la app ofrece `default`, la
-        // ejecuta: es lo que abre la conversación de un aviso de mensajería.
         // modificado en la 0.2.2 -- se decide al soltar: clic o arrastre (`soltar_aviso`)
         if let Some((id, _)) = self.toast_bajo(x, y) {
             self.arrastre_aviso = Some(ArrastreAviso {
@@ -5136,9 +5151,7 @@ impl ShellHost {
         true
     }
 
-    /// Se suelta el botón con un aviso cogido. Devuelve si el soltar era
-    /// suyo y la acción que pida. Sin haberse movido es el clic de siempre:
-    /// se va y, si la app ofrece `default`, se ejecuta.
+    /// Si se soltó sin arrastrar, se abre el aviso igual que desde el historial.
     // añadido en la 0.2.2
     pub fn soltar_aviso(&mut self) -> Option<Option<Accion>> {
         let a = self.arrastre_aviso.take()?;
@@ -5148,10 +5161,13 @@ impl ShellHost {
             return Some(None);
         }
         if !a.movido {
-            let defecto = self.shell.toast_accion_por_defecto(id);
+            let abrir = self.shell.toast_puede_abrirse(id);
             self.guard("descartar toast", |host| host.shell.descartar_toast(id));
             self.pintar_toasts();
-            return Some(defecto.map(|clave| Accion::NotificacionAccion { id, clave }));
+            return Some(abrir.then(|| Accion::NotificacionAccion {
+                id,
+                clave: "default".into(),
+            }));
         }
         let soltado = self
             .guard("soltar aviso", |host| {
@@ -6565,7 +6581,7 @@ impl ShellHost {
     }
 
     // 0.1.0
-    pub fn desbloquear(&mut self) {
+    pub fn desbloquear(&mut self) -> Option<u32> {
         let salientes = self
             .bloqueo
             .take()
@@ -6581,12 +6597,13 @@ impl ShellHost {
                 (visibles, std::time::Instant::now())
             })
             .filter(|(visibles, _)| !visibles.is_empty());
-        self.shell.desbloquear();
+        let aviso = self.shell.desbloquear();
         self.bloqueo_persistente = false;
         // La seguridad no espera a la animación: el shell ya está desbloqueado
         // y las ventanas se dibujan desde este fotograma. Lo que se desvanece
         // encima es solo la última imagen del bloqueo.
         self.desbloqueo = salientes;
+        aviso
     }
 
     /// Cuánto han entrado las ventanas al desbloquear, de 0 a 1. Empiezan
@@ -6995,6 +7012,13 @@ impl ShellHost {
             host.shell.notificaciones_silenciadas()
         })
         .unwrap_or(false)
+    }
+
+    // añadido en la 0.2.4
+    pub fn no_molestar_durante(&mut self, cuanto: std::time::Duration) {
+        self.guard("no_molestar_durante", |host| {
+            host.shell.no_molestar_durante(cuanto);
+        });
     }
 
     /// Actualiza la lista de apps silenciadas en el shell y su tarjeta abierta.
@@ -7576,7 +7600,12 @@ impl ShellHost {
                 self.actividad
                     .iter()
                     .map(|s| (s, Papel::Actividad))
-                    .filter(|_| !bloqueado && !completa && self.actividad_visible),
+                    // Con la captura abierta se va con el panel: es parte de
+                    // él, y sola flotando saldría en la foto. Zenith no
+                    // depende del panel: ver `isla_sin_panel`.
+                    // modificado en la 0.2.4 -- se oculta con la captura
+                    .filter(|_| !bloqueado && !completa && self.actividad_visible)
+                    .filter(|_| self.captura.is_none() || self.isla_sin_panel()),
             )
             .chain(
                 self.pagina_anterior
@@ -8114,7 +8143,11 @@ impl ShellHost {
 /// rectángulos dañados de iced a los de Smithay.
 // 0.1.0
 // modificado en la 0.2.0 -- cronometra el embudo de pintura completo.
+// modified 0.2.4 -- una pintura lenta dice cuál fue y en qué se le fue el tiempo
+#[track_caller]
 fn paint(buffer: &mut MemoryRenderBuffer, draw: impl FnOnce(&mut [u8]) -> Vec<Damage>) {
+    let quien = std::panic::Location::caller();
+    let consumo = crate::metricas::Consumo::del_hilo();
     let desde = std::time::Instant::now();
     let mut ctx = buffer.render();
     let result = ctx.draw(|slice| {
@@ -8131,7 +8164,22 @@ fn paint(buffer: &mut MemoryRenderBuffer, draw: impl FnOnce(&mut [u8]) -> Vec<Da
     if let Err(err) = result {
         match err {}
     }
-    COSTE_PINTURA.with(|coste| coste.set(coste.get() + desde.elapsed()));
+    let tardo = desde.elapsed();
+    // El 25/12/2026 una pintura tardó 5,4 s al enchufar el cargador y el
+    // registro solo traía la suma: ni qué superficie era ni qué esperaba.
+    if tardo > std::time::Duration::from_millis(100) {
+        let consumo = crate::metricas::Consumo::del_hilo().desde(consumo);
+        tracing::info!(
+            linea = quien.line(),
+            ms = tardo.as_secs_f32() * 1000.0,
+            usuario_ms = consumo.usuario.as_secs_f32() * 1000.0,
+            sistema_ms = consumo.sistema.as_secs_f32() * 1000.0,
+            fallos = consumo.fallos,
+            expulsiones = consumo.expulsiones,
+            "pintura lenta"
+        );
+    }
+    COSTE_PINTURA.with(|coste| coste.set(coste.get() + tardo));
 }
 
 /// Un color plano en un buffer de un píxel, premultiplicado y en B, G, R, A
@@ -9217,6 +9265,7 @@ mod tests {
                 subtitulo: String::new(),
                 posicion_ms: 0,
                 duracion_ms: 0,
+                transferencia: Default::default(),
                 restante_ms: 0,
                 volumen: 50,
                 nivel: 0.0,
@@ -9252,6 +9301,7 @@ mod tests {
             subtitulo: "Artista".into(),
             posicion_ms: 0,
             duracion_ms: 60_000,
+            transferencia: Default::default(),
             restante_ms: 0,
             volumen: 50,
             nivel: 0.0,

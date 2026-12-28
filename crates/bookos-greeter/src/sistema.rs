@@ -53,18 +53,19 @@ impl Idioma {
     }
 
     // 0.1.1
+    // modificado en la 0.2.4 -- con mayúscula, como en el bloqueo
     pub fn fecha_hoy(self) -> String {
         let hoy = bookos_shell::Fecha::hoy();
         match self {
             Self::Es => {
                 const DIAS: [&str; 7] = [
-                    "lunes",
-                    "martes",
-                    "miércoles",
-                    "jueves",
-                    "viernes",
-                    "sábado",
-                    "domingo",
+                    "Lunes",
+                    "Martes",
+                    "Miércoles",
+                    "Jueves",
+                    "Viernes",
+                    "Sábado",
+                    "Domingo",
                 ];
                 const MESES: [&str; 12] = [
                     "enero",
@@ -792,6 +793,50 @@ pub fn cambiar_perfil_energia(perfil: &str) {
         .output();
 }
 
+/// Las cuentas con la sesión abierta en esta pantalla. No vale mirar
+/// `/run/user`: sigue ahí un rato después de cerrar.
+// añadido en la 0.2.4
+pub fn sesiones_abiertas() -> Vec<String> {
+    let loginctl = |argumentos: &[&str]| {
+        std::process::Command::new("loginctl")
+            .args(argumentos)
+            .output()
+            .map(|salida| String::from_utf8_lossy(&salida.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let lista = loginctl(&["list-sessions", "--no-legend"]);
+    let ids: Vec<&str> = lista
+        .lines()
+        .filter_map(|linea| linea.split_whitespace().next())
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let campos = ["-p", "Name", "-p", "Class", "-p", "State", "-p", "Seat", "-p", "VTNr"];
+    abiertas_en(&loginctl(&[&["show-session"], &ids[..], &campos].concat()))
+}
+
+/// Las mismas condiciones que `bookos-cambiar-usuario`: si aquí saliera una que
+/// el guion no acepta, el botón de volver no haría nada.
+// añadido en la 0.2.4
+fn abiertas_en(datos: &str) -> Vec<String> {
+    datos
+        .split("\n\n")
+        .filter_map(|bloque| {
+            let campo = |clave: &str| {
+                bloque
+                    .lines()
+                    .find_map(|linea| linea.strip_prefix(clave)?.strip_prefix('='))
+            };
+            let vale = campo("Class") == Some("user")
+                && campo("Seat") == Some("seat0")
+                && campo("State") != Some("closing")
+                && campo("VTNr").is_some_and(|vt| vt != "0");
+            vale.then(|| campo("Name").map(str::to_owned)).flatten()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +872,21 @@ mod tests {
             Some("ñ")
         );
         assert_eq!(traducir_caracter("a", "es", "es", false), None);
+    }
+
+    #[test]
+    fn solo_cuentan_las_sesiones_de_usuario_vivas_en_esta_pantalla() {
+        let bloque = |nombre: &str, clase: &str, estado: &str, asiento: &str, vt: u32| {
+            format!("Name={nombre}\nVTNr={vt}\nSeat={asiento}\nClass={clase}\nState={estado}\n")
+        };
+        let datos = [
+            bloque("eve", "user", "active", "seat0", 1),
+            bloque("eve", "manager", "active", "", 0),
+            bloque("laura", "user", "closing", "seat0", 3),
+            bloque("greetd", "greeter", "online", "seat0", 2),
+            bloque("daniel", "user", "online", "", 0),
+        ]
+        .join("\n");
+        assert_eq!(super::abiertas_en(&datos), ["eve"]);
     }
 }

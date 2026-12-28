@@ -1671,16 +1671,19 @@ fn las_notificaciones_se_listan_y_se_cierran() {
     volcar("BOOKOS_NOTIF_PNG", &buf, w, h);
     assert!(tinta(&buf, w, h, 0, w) > 0, "la tarjeta sale en blanco");
 
-    // Pulsar la primera fila pide cerrar **esa**, y la tarjeta se queda abierta.
     // La lista empieza bajo la cabecera: margen (16) + cabecera (32) + aire (12).
     let accion = shell.emergente_pulsar(60.0, 75.0);
-    let Some(Accion::CerrarNotificacion(id)) = accion else {
-        panic!("pulsar una notificación tiene que cerrarla: {accion:?}");
+    let Some(Accion::NotificacionAccion { id, clave }) = accion else {
+        panic!("pulsar una notificación pide abrir su aplicación: {accion:?}");
     };
+    assert_eq!(clave, "default");
     // La crítica (2) va arriba aunque no sea la más nueva: las urgentes salen
     // de las pilas y de la cola por antigüedad, que es lo que no se puede perder.
     assert_eq!(id, 2, "las urgentes van arriba");
-    assert!(shell.hay_emergente(), "cerrar una no cierra la tarjeta");
+    assert!(
+        shell.hay_emergente(),
+        "el compositor aún tiene que resolver la apertura"
+    );
 
     // El shell la retira y el contador baja.
     assert!(shell.cerrar_notificacion(id));
@@ -2386,8 +2389,9 @@ fn no_molestar_cambia_sin_cerrar_el_centro() {
     shell.abrir(bookos_shell::Emergente::centro());
     // modificado en la 0.2.0 -- Ahorro salió del centro; la píldora de «No
     // molestar» (columnas 3 y 4, fila 3) actúa al soltar y no cierra la tarjeta.
+    // modificado en la 0.2.4 -- conmuta su disco; el texto abre las duraciones.
     let clic = |shell: &mut bookos_shell::Shell| {
-        assert_eq!(shell.emergente_pulsar(259.0, 213.0), None);
+        assert_eq!(shell.emergente_pulsar(202.0, 213.0), None);
         shell.soltar().1
     };
     assert_eq!(
@@ -2398,6 +2402,8 @@ fn no_molestar_cambia_sin_cerrar_el_centro() {
         shell.hay_emergente(),
         "no molestar cerró el centro de control"
     );
+    // Lo aplica el compositor, y el centro abierto tiene que enterarse.
+    shell.poner_no_molestar(true);
     assert_eq!(
         clic(&mut shell),
         Some(bookos_shell::Accion::NoMolestar(false))

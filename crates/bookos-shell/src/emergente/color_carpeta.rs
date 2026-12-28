@@ -168,6 +168,14 @@ pub(super) fn sombra_dialogo(ancho_tarjeta: f32, alto_tarjeta: f32) -> [Icono; 4
             .flat_map(|(x, y)| {
                 let dx = ((x - centro_x).abs() - medio_x + radio).max(0.0);
                 let dy = ((y - centro_y).abs() - medio_y + radio).max(0.0);
+                // Hueca donde está la tarjeta: con el cristal se transparentaba
+                // y, como las tiras no cubren el centro, dejaba dos franjas más
+                // oscuras arriba y abajo. Un píxel lógico queda por dentro para
+                // que el borde suavizado no deje ver una rendija.
+                let ty = ((y - centro_y + px(sombra.offset.y)).abs() - medio_y + radio).max(0.0);
+                if dx.hypot(ty) < radio - px(1.0) {
+                    return [0; 4];
+                }
                 let distancia = (dx.hypot(dy) - radio).max(0.0);
                 let t = ((distancia + difuminado) / (difuminado * 2.0)).clamp(0.0, 1.0);
                 let alfa = sombra.color.a * (1.0 - t * t * (3.0 - 2.0 * t));

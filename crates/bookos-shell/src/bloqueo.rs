@@ -34,8 +34,12 @@ use crate::tema;
 use crate::view::PanelElement;
 
 mod vistas;
+pub(crate) use vistas::anillo;
 
-pub use crate::reloj_bloqueo::{alto as alto_reloj, vista as reloj};
+pub use crate::reloj_bloqueo::{
+    alto as alto_reloj, ancho_bloque as ancho_reloj, vista as reloj,
+    vista_con_tinta as reloj_con_tinta,
+};
 
 /// De los 100…900 de la configuración a los nueve grosores de iced. Lo que no
 /// es un múltiplo de 100 no llega aquí: lo filtra la lectura de `panel.conf`.
@@ -299,7 +303,7 @@ fn rojo() -> Color {
 
 /// La tinta de lo que va suelto sobre la foto, sin superficie debajo.
 // añadido en la 0.2.4
-fn tinta_foto(oscura: bool) -> Color {
+pub fn tinta_foto(oscura: bool) -> Color {
     if oscura {
         tema::hexa(0x0b2226, 1.0)
     } else {
@@ -319,7 +323,7 @@ pub struct Tinta {
 /// La pila de la fila de estado: el dibujo de `Icons/propio` con el nivel de
 /// ahora. El número va al lado, así que el color solo dice «cargando» o «baja».
 // añadido en la 0.2.4
-fn bateria_foto(b: &crate::Battery, oscura: bool) -> (crate::icono::Icono, String, Color) {
+pub fn bateria_foto(b: &crate::Battery, oscura: bool) -> (crate::icono::Icono, String, Color) {
     let tinta = tinta_foto(oscura);
     let relleno = match (b.plugged, b.percent <= 15, oscura) {
         (true, _, true) => tema::hexa(0x1b7436, 1.0),
@@ -745,6 +749,7 @@ pub enum Huella {
 // añadido en la 0.2.4
 #[derive(Clone)]
 pub struct AvisoBloqueo {
+    pub id: u32,
     pub app: String,
     pub icono: Option<crate::icono::Icono>,
     pub llegada: Instant,
@@ -1049,6 +1054,7 @@ pub struct Bloqueo {
     /// «Desbloquea para…»: lo que se ha pedido y no se puede hacer sin entrar.
     // añadido en la 0.2.4
     pide_entrar: Option<String>,
+    pub(crate) aviso_para_abrir: Option<u32>,
     /// El último mensaje, que se queda mientras se funde.
     mensaje: Option<Mensaje>,
     mensaje_alfa: tema::Transicion,
@@ -1162,6 +1168,7 @@ impl Bloqueo {
             huella_desde: ahora - ESTADO_TOTAL,
             caps_lock: false,
             pide_entrar: None,
+            aviso_para_abrir: None,
             mensaje: None,
             mensaje_alfa: tema::Transicion::nueva(0.0, tema::M_RAPIDO),
             abierto: Abierto::Nada,
@@ -2030,7 +2037,7 @@ impl Bloqueo {
     /// cambia lo que se ve.
     // añadido en la 0.2.4
     pub fn poner_avisos(&mut self, avisos: Vec<AvisoBloqueo>) -> bool {
-        let firma = |a: &AvisoBloqueo| (a.app.clone(), a.llegada, a.cuantos);
+        let firma = |a: &AvisoBloqueo| (a.id, a.app.clone(), a.llegada, a.cuantos);
         if self.avisos.iter().map(firma).eq(avisos.iter().map(firma)) {
             return false;
         }
@@ -2612,8 +2619,13 @@ impl Bloqueo {
         if fila < vistas {
             self.fila_pulsada = Some(fila);
             self.ensuciar(&Capa::AVISOS);
-            let app = &self.avisos[fila].app;
-            let para = format!("{} {app}", t("Desbloquea para abrir", "Unlock to open"));
+            let aviso = &self.avisos[fila];
+            self.aviso_para_abrir = Some(aviso.id);
+            let para = format!(
+                "{} {}",
+                t("Desbloquea para abrir", "Unlock to open"),
+                aviso.app
+            );
             self.pedir_entrar(para);
             return true;
         }
@@ -3065,7 +3077,9 @@ mod tests {
     fn avisos(apps: &[&str]) -> Vec<AvisoBloqueo> {
         let ahora = Instant::now();
         apps.iter()
-            .map(|app| AvisoBloqueo {
+            .enumerate()
+            .map(|(i, app)| AvisoBloqueo {
+                id: i as u32 + 1,
                 app: (*app).into(),
                 icono: None,
                 llegada: ahora,
@@ -3511,15 +3525,20 @@ mod tests {
         assert!(r.base <= AVISOS_BASE && r.base >= 1);
         let abierto = rect(&b, Capa::FondoAvisos);
         assert!(abierto.1 + abierto.3 <= PANTALLA.1, "no se sale por abajo");
-        // Una fila no abre nada: dice que hay que desbloquear.
         b.pulsar(ax + 40.0, ay + AVISOS_CABECERA + AVISO_ALTO / 2.0);
         assert!(b.pide_entrar.is_some());
+        assert_eq!(b.aviso_para_abrir, Some(1));
         assert_eq!(b.abierto, Abierto::Avisos);
         b.soltar();
-        // La cabecera pliega.
         b.pulsar(ax + 40.0, ay + 20.0);
         assert_eq!(b.abierto, Abierto::Nada);
         assert!(b.pide_entrar.is_none(), "otro toque quita el mensaje");
+        b.actualizar_estado(1, Estado::Escribiendo);
+        assert_eq!(
+            b.aviso_para_abrir,
+            Some(1),
+            "la selección sigue pendiente al escribir"
+        );
     }
 
     /// Abrir y cerrar los avisos no rasteriza nada, y darse la vuelta a medias

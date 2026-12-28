@@ -168,18 +168,23 @@ pub fn actualizar(state: &mut BookosComp) {
 /// Lo que pide el lector. Pulsar es un clic en el centro del nodo: el mismo
 /// camino que el ratón, para que no haya una segunda forma de activar nada.
 fn accion(state: &mut BookosComp, peticion: ActionRequest) {
-    if peticion.action != accesskit::Action::Click {
-        return;
-    }
     if state.vista_tactil.is_some() {
-        crate::multitarea_tactil::activar_nodo(state, peticion.target_node);
+        if peticion.action == accesskit::Action::Click {
+            crate::multitarea_tactil::activar_nodo(state, peticion.target_node);
+        }
         return;
     }
     let Some((x, y)) = state
         .accesibilidad
         .as_ref()
         .and_then(|a| a.ultimo.as_ref())
-        .and_then(|arbol| arbol.centro(peticion.target_node))
+        .and_then(|arbol| match (peticion.action, peticion.data) {
+            (accesskit::Action::Click, _) => arbol.centro(peticion.target_node),
+            (accesskit::Action::SetValue, Some(accesskit::ActionData::NumericValue(valor))) => {
+                arbol.punto_deslizador(peticion.target_node, valor)
+            }
+            _ => None,
+        })
     else {
         return;
     };

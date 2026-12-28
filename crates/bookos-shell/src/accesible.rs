@@ -42,6 +42,22 @@ pub struct Arbol {
 }
 
 impl Arbol {
+    pub fn punto_deslizador(&self, id: NodeId, valor: f64) -> Option<(f64, f64)> {
+        let (_, nodo) = self
+            .actualizacion
+            .nodes
+            .iter()
+            .find(|(clave, _)| *clave == id)?;
+        if !nodo.supports_action(accesskit::Action::SetValue) || !valor.is_finite() {
+            return None;
+        }
+        let r = nodo.bounds()?;
+        Some((
+            r.x0 + (r.x1 - r.x0) * valor.clamp(0.0, 100.0) / 100.0,
+            (r.y0 + r.y1) / 2.0,
+        ))
+    }
+
     /// Dónde hay que hacer clic para activar el nodo, en lógicos globales.
     pub fn centro(&self, id: NodeId) -> Option<(f64, f64)> {
         self.centros.get(&id).copied()
@@ -179,7 +195,34 @@ impl Shell {
                 descripcion.push_str(t(", desplegada", ", expanded"));
             }
             n.set_description(descripcion);
-            hijos.push(c.poner("isla", n, rect(r.0, r.1, r.2, r.3), true));
+            let mut controles = Vec::new();
+            for (indice, control) in actividad.controles_isla().into_iter().enumerate() {
+                let (x, y, w, h) = control.rect;
+                let hijo = if let Some(valor) = control.porcentaje {
+                    let mut deslizador = nodo(Role::Slider, &control.nombre, "");
+                    deslizador.set_min_numeric_value(0.0);
+                    deslizador.set_max_numeric_value(100.0);
+                    deslizador.set_numeric_value(valor.into());
+                    deslizador.set_numeric_value_step(5.0);
+                    deslizador.add_action(accesskit::Action::SetValue);
+                    deslizador
+                } else {
+                    nodo(Role::Button, &control.nombre, "")
+                };
+                let clave = format!("isla:{}:{indice}", actividad.app_id());
+                let hijo_id = c.poner(
+                    &clave,
+                    hijo,
+                    rect(r.0 + x as f64, r.1 + y as f64, w as f64, h as f64),
+                    control.porcentaje.is_none(),
+                );
+                if actividad.foco == Some(indice) {
+                    foco = Some(hijo_id);
+                }
+                controles.push(hijo_id);
+            }
+            n.set_children(controles);
+            hijos.push(c.poner("isla", n, rect(r.0, r.1, r.2, r.3), !actividad.desplegada()));
         }
         // Los avisos se anuncian sin robar el foco (HIG §11): región viva, que
         // AccessKit lee al aparecer. La crítica interrumpe; las demás esperan

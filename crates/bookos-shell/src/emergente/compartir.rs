@@ -831,10 +831,12 @@ impl Compartir {
                 };
                 let activa = idx == self.elegida_ventana;
                 let sobre = self.sobre == Zona::Ventana(idx);
-                let ic = v.icono.as_ref().or(self.icono_ventana_defecto.as_ref());
-                let icono_el: PanelElement<'_> = match ic {
-                    Some(img) => icono::ver(img, 32.0, 32.0),
-                    None => container(Space::new())
+                let icono_el: PanelElement<'_> = match (&v.icono, &self.icono_ventana_defecto) {
+                    (Some(img), _) => icono::ver(img, 32.0, 32.0),
+                    // El de por defecto es de trazo blanco: sin teñir no se
+                    // veía sobre la tarjeta clara.
+                    (None, Some(img)) => icono::ver_teñido(img, 32.0, Some(tema::texto())),
+                    (None, None) => container(Space::new())
                         .width(32.0)
                         .height(32.0)
                         .style(|_| iced_widget::container::Style {

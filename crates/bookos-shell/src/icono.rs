@@ -165,6 +165,18 @@ pub fn ver_propio<'a>(icono: Icono, ancho: f32, alto: f32) -> crate::view::Panel
     }
 }
 
+/// ¿Es la campana genérica? Si la app no manda icono, la cola deja la de
+/// `propio("notificaciones")`, que es de trazo blanco y solo se ve sobre fondo
+/// oscuro: quien la pinte tiene que teñirla con la tinta del tema.
+// modificado en la 0.2.4 -- sale de la tarjeta de notificaciones: los avisos
+// flotantes y el bloqueo la pintaban blanca en claro.
+pub(crate) fn es_campana(icono: &Icono) -> bool {
+    match (icono, propio("notificaciones")) {
+        (Icono::Svg(a), Some(Icono::Svg(b))) => a.id() == b.id(),
+        _ => false,
+    }
+}
+
 /// Los iconos propios de BookOS, incrustados en el binario.
 ///
 /// Salen de `Icons/propio` (reglas en su `ESPECIFICACION.md`). Van dentro del binario por lo mismo que el logo:
@@ -429,6 +441,14 @@ const PROPIOS: &[(&str, &[u8])] = &[
     ("bloquear", include_bytes!("../assets/iconos/bloquear.svg")),
     ("salir", include_bytes!("../assets/iconos/salir.svg")),
     ("usuarios", include_bytes!("../assets/iconos/usuarios.svg")),
+    (
+        "usuario-simple",
+        include_bytes!("../assets/iconos/usuario-simple.svg"),
+    ),
+    (
+        "usuario-simple-mas",
+        include_bytes!("../assets/iconos/usuario-simple-mas.svg"),
+    ),
     ("foto", include_bytes!("../assets/iconos/foto.svg")),
     ("video", include_bytes!("../assets/iconos/video.svg")),
     (

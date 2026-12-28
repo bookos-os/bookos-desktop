@@ -256,7 +256,21 @@ Campos: `titulo` (archivo), `subtitulo` (p. ej. «Copiando a Documentos · 12 MB
 `nivel` (progreso 0–1), `restante_ms` (**negativo = no se sabe**, y no se
 enseña «Quedan…»).
 
-Acción: `cancel`.
+Mientras la transferencia está en curso, la acción `cancel` se recibe como
+`ActivityAction(app_id, "cancel", "")`. Si se agrupan varias operaciones,
+`operaciones` indica cuántas se cancelarán juntas. Por defecto es una.
+
+Archivos publica el campo opcional `resultado` durante cinco segundos antes de
+cerrar la actividad. Una nueva transferencia sustituye al resultado anterior.
+
+| Resultado | Acción de la tarjeta |
+| --- | --- |
+| `completada` | `open-destination` abre la carpeta que Archivos conservó localmente |
+| `completadas` | Abrir Archivos cuando hay varios destinos |
+| `cancelada` | Cerrar la tarjeta |
+| `error` | Abrir Archivos para revisar la operación |
+
+El destino permanece en Archivos. La señal nunca lleva una ruta que ejecutar.
 
 ### `calendar` — próximo evento
 
@@ -293,8 +307,14 @@ Acciones: `finish`, `minimize`, `expand`, `cancel`, `dismiss`, `retry`.
 
 ## Cómo decide la isla qué enseñar
 
-Con varias actividades a la vez, la píldora muestra una y las demás quedan en
-una columna al desplegarla. El usuario las recorre con la rueda o con dos dedos.
+La píldora muestra la actividad principal y hasta dos indicadores pulsables.
+La grabadora y el temporizador tienen preferencia en esos dos huecos. El número
+adicional cuenta las demás actividades. Al desplegar se puede elegir en la
+columna lateral o recorrerlas con la rueda o con dos dedos.
+
+Con la tarjeta abierta, Tab entra en los controles. Arriba y Abajo recorren
+la lista, Intro activa un botón e Izquierda y Derecha ajustan los deslizadores
+en pasos del 5 %. Escape recoge la tarjeta.
 
 1. **Prioridad por tipo**, de más a menos: asistente hablando, grabadora,
    evento de calendario, temporizador acabado, temporizador, transferencia,

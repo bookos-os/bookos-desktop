@@ -44,6 +44,8 @@ const PIE: f32 = 36.0;
 type Atajo = (&'static str, &'static str, &'static str);
 type Grupo = (&'static str, &'static str, &'static [Atajo]);
 
+const ATAJO_ASISTENTE: &str = "Meta+Alt+A";
+
 const GENERAL: Grupo = (
     "General",
     "General",
@@ -56,7 +58,7 @@ const GENERAL: Grupo = (
         ("Meta+Intro", "Terminal", "Terminal"),
         ("Meta+.", "Emojis", "Emoji"),
         ("Meta+,", "Portapapeles", "Clipboard"),
-        ("Meta+Alt+A", "Asistente", "Assistant"),
+        (ATAJO_ASISTENTE, "Asistente", "Assistant"),
     ],
 );
 
@@ -149,12 +151,25 @@ const COLUMNAS: [&[Grupo]; 3] = [
     &[ESCRITORIOS, GESTOS],
 ];
 
-pub struct Atajos;
+pub struct Atajos {
+    // añadido en la 0.2.4
+    zenith: bool,
+}
+
+/// Los renglones que tocan: el del asistente solo si está instalado.
+// añadido en la 0.2.4
+fn visibles(atajos: &'static [Atajo], zenith: bool) -> impl Iterator<Item = &'static Atajo> {
+    atajos
+        .iter()
+        .filter(move |(teclas, ..)| zenith || *teclas != ATAJO_ASISTENTE)
+}
 
 impl Atajos {
     // añadido en la 0.2.0
     pub fn new() -> Self {
-        Self
+        Self {
+            zenith: crate::apps::hay_zenith(),
+        }
     }
 
     // añadido en la 0.2.0
@@ -162,7 +177,9 @@ impl Atajos {
         let alto_columna = |grupos: &[Grupo]| {
             grupos
                 .iter()
-                .map(|(_, _, atajos)| CABECERA + atajos.len() as f32 * RENGLON)
+                .map(|(_, _, atajos)| {
+                    CABECERA + visibles(atajos, self.zenith).count() as f32 * RENGLON
+                })
                 .sum::<f32>()
                 + ENTRE_GRUPOS * grupos.len().saturating_sub(1) as f32
         };
@@ -205,7 +222,7 @@ impl Atajos {
                         } else {
                             col
                         };
-                        col.push(grupo_view(grupo, teclas))
+                        col.push(grupo_view(grupo, teclas, self.zenith))
                     },
                 );
                 fila.push(columna)
@@ -249,12 +266,15 @@ impl Atajos {
 }
 
 // añadido en la 0.2.0
-fn grupo_view(&(es, en, atajos): &Grupo, ancho_teclas: f32) -> PanelElement<'static> {
+fn grupo_view(
+    &(es, en, atajos): &Grupo,
+    ancho_teclas: f32,
+    zenith: bool,
+) -> PanelElement<'static> {
     let cabecera = container(text(t(es, en)).size(tema::T_PEQUENO).color(tema::texto2()))
         .height(Length::Fixed(CABECERA))
         .align_y(Vertical::Top);
-    atajos
-        .iter()
+    visibles(atajos, zenith)
         .fold(column![cabecera], |col, &(teclas, es, en)| {
             col.push(
                 row![
@@ -404,6 +424,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn el_asistente_solo_sale_si_esta_instalado() {
+        let (_, _, general) = GENERAL;
+        assert_eq!(visibles(general, true).count(), general.len());
+        assert!(visibles(general, false).all(|(teclas, ..)| *teclas != ATAJO_ASISTENTE));
+        assert_eq!(visibles(general, false).count(), general.len() - 1);
     }
 
     /// Las flechas son teclas sueltas, no una con una barra; y Mayús es su

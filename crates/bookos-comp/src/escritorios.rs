@@ -1339,6 +1339,40 @@ pub fn recuperar_app(state: &mut BookosComp, app_id: &str) -> bool {
     true
 }
 
+pub fn mostrar_app_en_otro_escritorio(state: &mut BookosComp, app_id: &str) -> bool {
+    let destino = state.space.outputs().find_map(|salida| {
+        let nombre = salida.name();
+        [
+            state.escritorios.guardadas.get(&nombre),
+            state.escritorios.escondidas.get(&nombre),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|listas| listas.iter().enumerate())
+        .filter(|(i, _)| *i != state.escritorios.activo_en(&nombre))
+        .find_map(|(i, ventanas)| {
+            ventanas
+                .iter()
+                .rev()
+                .map(|(w, _)| w)
+                .find(|w| {
+                    smithay::utils::IsAlive::alive(*w)
+                        && crate::handlers::app_id(w)
+                            .is_some_and(|suyo| bookos_shell::mismo_programa(app_id, &suyo))
+                })
+                .map(|w| (salida.clone(), i, w.clone()))
+        })
+    });
+    let Some((salida, i, ventana)) = destino else {
+        return false;
+    };
+    cambiar_a(state, &salida, i);
+    if !recuperar_app(state, app_id) {
+        state.enfocar(&ventana);
+    }
+    true
+}
+
 /// Lo que queda a la vista de cada ventana apartada, pegado al borde, como en
 /// macOS: dice que las ventanas siguen ahí y es dónde pulsar para traerlas.
 /// 24 px se ven sin quitarle escritorio a nadie y son un blanco cómodo.

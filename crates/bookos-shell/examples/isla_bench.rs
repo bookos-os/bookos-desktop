@@ -32,6 +32,7 @@ fn estado(clase: Clase, con_portada: bool, cola: usize) -> Estado {
         subtitulo: "La Habitación Roja".into(),
         posicion_ms: 78_000,
         duracion_ms: 214_000,
+        transferencia: Default::default(),
         restante_ms: 154_000,
         volumen: 65,
         nivel: 0.8,

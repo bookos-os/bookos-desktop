@@ -1,5 +1,6 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bookos_shell::tema::{Acento, Tema};
 use bookos_shell::{Config, ConfigBloqueo, Efectos, EncajeFondo, Superficies};
@@ -123,13 +124,17 @@ impl Persona {
     }
 
     // 0.1.1
-    pub fn iniciales(&self) -> String {
-        self.nombre
-            .split_whitespace()
-            .filter_map(|palabra| palabra.chars().next())
-            .take(2)
-            .collect::<String>()
-            .to_uppercase()
+    // modificado en la 0.2.4 -- una sola letra, como en el bloqueo
+    pub fn inicial(&self) -> String {
+        self.nombre.chars().take(1).collect::<String>().to_uppercase()
+    }
+
+    /// Su acento, esté o no elegida: en la fila cada avatar lleva el suyo.
+    // añadido en la 0.2.4
+    pub fn acento(&self) -> Color {
+        let ap = &self.apariencia;
+        ap.paleta
+            .map_or_else(|| ap.acento.color_en(ap.tema == Tema::Claro), |p| p.acento)
     }
 }
 
@@ -180,7 +185,7 @@ fn miniatura(foto: &Handle) -> Option<Handle> {
         return None;
     };
     let origen = image::RgbaImage::from_raw(*width, *height, pixels.to_vec())?;
-    // La lista dibuja el avatar a ~50 px. Reducir ahí la foto de 440 en cada
+    // Los vecinos de la fila se dibujan a ~112 px. Reducir ahí la foto de 440 en cada
     // fotograma, con el filtro bilineal de tiny-skia, la deja con dientes.
     let lado = 128;
     let reducida =
@@ -191,19 +196,210 @@ fn miniatura(foto: &Handle) -> Option<Handle> {
 /// Lado de una losa del fondo, en unidades de iced.
 const LOSA: u32 = 256;
 
+/// Cuántos píxeles de pantalla caben en uno de la copia desenfocada. Un
+/// desenfoque de 13 lógicos no deja detalle más fino que eso, y a tamaño
+/// entero tardaría 64 veces más.
+const REDUCCION: u32 = 8;
+/// El desenfoque del cristal, en lógicos: el que da el mismo resultado que el
+/// Kawase del compositor en la maqueta.
+const DESENFOQUE: f32 = 13.0;
+
+/// Cómo se termina el fondo para que se lea encima.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Acabado {
+    pub claro: bool,
+    /// Sin velo es como lo pinta la sesión: lo pide el relevo.
+    pub velo: bool,
+    /// La adaptación del material (`tema::adaptacion_cristal`), si es cristal.
+    pub cristal: Option<f32>,
+    /// Píxeles físicos por unidad lógica.
+    pub px: f32,
+}
+
 /// El fondo ya recortado, al tamaño físico de la ventana y partido en losas.
 ///
 /// Al tamaño físico para que dibujarlo sea copiar y no reescalar. En losas
 /// porque iced descarta las primitivas que no tocan la zona dañada, pero una
 /// imagen la pinta siempre entera: con el fondo en una pieza, cada fotograma
-/// de la lente costaba 50 ms a 2880×1800 aunque solo cambiase la lista.
+/// de la fila costaba 50 ms a 2880×1800 aunque solo cambiase la fila.
+///
+/// El velo va dentro de los píxeles: como capa aparte, cada zona repintada
+/// pagaría una mezcla translúcida además de la copia.
 #[derive(Clone)]
 pub struct Fondo {
     /// Por filas: cada losa con su ancho y su alto en unidades de iced.
     pub losas: Vec<Vec<(Handle, f32, f32)>>,
+    muestra: Arc<image::RgbaImage>,
+    cristal: Option<Arc<image::RgbaImage>>,
 }
 
-type ClaveCache = (PathBuf, u32, u32, u32, bool, u8);
+impl Fondo {
+    // añadido en la 0.2.4
+    pub fn con_cristal(&self) -> bool {
+        self.cristal.is_some()
+    }
+
+    /// ¿Se lee mal el blanco en esta zona (`x, y, ancho, alto`, de 0 a 1)?
+    // añadido en la 0.2.4
+    pub fn pide_tinta_oscura(&self, zona: [f32; 4]) -> bool {
+        contraste_blanco(&self.muestra, zona, 1.0) < 3.0
+    }
+
+    /// El trozo de cristal que va detrás de una superficie, con sus esquinas ya
+    /// recortadas: iced no redondea las imágenes en tiny-skia (solo el
+    /// `clip_bounds`, que es un rectángulo). Medidas en píxeles físicos.
+    // añadido en la 0.2.4
+    pub fn vidrio(
+        &self,
+        (x, y): (i32, i32),
+        (ancho, alto): (u32, u32),
+        radio: f32,
+        velo: Color,
+    ) -> Option<Handle> {
+        let cristal = self.cristal.as_ref()?;
+        let (w, h) = cristal.dimensions();
+        // Las columnas se repiten en cada fila: se calculan una vez.
+        let eje = |origen: i32, n: u32, tope: u32| -> Vec<(u32, u32, f32)> {
+            (0..n)
+                .map(|i| {
+                    let v = ((origen as f32 + i as f32 + 0.5) / REDUCCION as f32 - 0.5)
+                        .clamp(0.0, (tope - 1) as f32);
+                    let base = v as u32;
+                    (base, (base + 1).min(tope - 1), v.fract())
+                })
+                .collect()
+        };
+        let (columnas, filas) = (eje(x, ancho, w), eje(y, alto, h));
+        let tinte = [velo.r, velo.g, velo.b].map(|c| c * velo.a * 255.0);
+        let queda = 1.0 - velo.a;
+        let (medio_w, medio_h) = (ancho as f32 / 2.0, alto as f32 / 2.0);
+        let radio = radio.min(medio_w).min(medio_h);
+        let mut buf = Vec::with_capacity((ancho * alto * 4) as usize);
+        for (j, &(y0, y1, ty)) in filas.iter().enumerate() {
+            let dy = ((j as f32 + 0.5 - medio_h).abs() - (medio_h - radio)).max(0.0);
+            for (i, &(x0, x1, tx)) in columnas.iter().enumerate() {
+                let esquinas = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                    .map(|(x, y)| cristal.get_pixel(x, y).0);
+                for (c, tinte) in tinte.iter().enumerate() {
+                    let [a, b, d, e] = esquinas.map(|p| f32::from(p[c]));
+                    let (arriba, abajo) = (a + (b - a) * tx, d + (e - d) * tx);
+                    let detras = arriba + (abajo - arriba) * ty;
+                    buf.push((detras * queda + tinte).round() as u8);
+                }
+                let dx = ((i as f32 + 0.5 - medio_w).abs() - (medio_w - radio)).max(0.0);
+                let dentro = (radio - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+                buf.push((dentro * 255.0).round() as u8);
+            }
+        }
+        Some(Handle::from_rgba(ancho, alto, buf))
+    }
+}
+
+/// El contraste del blanco sobre la luminancia media de una zona. `tras` es lo
+/// que deja pasar un velo negro que aún no está pintado.
+// añadido en la 0.2.4
+fn contraste_blanco(imagen: &image::RgbaImage, [x, y, w, h]: [f32; 4], tras: f32) -> f32 {
+    let (ancho, alto) = imagen.dimensions();
+    let tramo = |de: f32, largo: f32, tope: u32| {
+        let ini = ((de.clamp(0.0, 1.0) * tope as f32) as u32).min(tope - 1);
+        let fin = (((de + largo).clamp(0.0, 1.0) * tope as f32).ceil() as u32).clamp(ini + 1, tope);
+        ini..fin
+    };
+    let (xs, ys) = (tramo(x, w, ancho), tramo(y, h, alto));
+    let lineal = |c: u8| {
+        let c = f32::from(c) / 255.0 * tras;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let cuantos = (xs.len() * ys.len()) as f32;
+    let suma: f32 = ys
+        .flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let [r, g, b, _] = imagen.get_pixel(x, y).0;
+            0.2126 * lineal(r) + 0.7152 * lineal(g) + 0.0722 * lineal(b)
+        })
+        .sum();
+    1.05 / (suma / cuantos + 0.05)
+}
+
+/// Oscurece lo justo para que se lea el blanco. En claro solo abajo, donde
+/// están el nombre y el campo; y si la foto es tan clara que ni así, se aclara
+/// el pie y la tinta va oscura.
+// añadido en la 0.2.4
+fn velar(imagen: &mut image::RgbaImage, claro: bool) {
+    let (ancho, alto) = imagen.dimensions();
+    let rampa = |y: f32, de: f32, a: f32| ((y - de) / (a - de)).clamp(0.0, 1.0);
+    let muy_clara = claro
+        && contraste_blanco(
+            &image::imageops::thumbnail(imagen, 96, 60),
+            [0.3, 0.66, 0.4, 0.29],
+            0.62,
+        ) < 3.0;
+    for (y, fila) in imagen
+        .as_mut()
+        .chunks_exact_mut(ancho as usize * 4)
+        .enumerate()
+    {
+        let y = y as f32 / alto as f32;
+        let (color, alfa) = match (claro, muy_clara) {
+            (false, _) => (0.0, 0.22),
+            (true, false) => (0.0, 0.38 * rampa(y, 0.45, 0.73)),
+            (true, true) => (255.0, 0.30 * rampa(y, 0.80, 0.91)),
+        };
+        if alfa == 0.0 {
+            continue;
+        }
+        let tabla: [u8; 256] =
+            std::array::from_fn(|c| (c as f32 * (1.0 - alfa) + color * alfa).round() as u8);
+        for pixel in fila.chunks_exact_mut(4) {
+            for canal in &mut pixel[..3] {
+                *canal = tabla[usize::from(*canal)];
+            }
+        }
+    }
+}
+
+/// La copia desenfocada con las cuentas del shader del compositor
+/// (`desenfoque.rs`): aquí no hay compositor que desenfoque lo de detrás.
+// añadido en la 0.2.4
+fn esmerilar(imagen: &image::RgbaImage, claro: bool, adaptacion: f32, px: f32) -> image::RgbaImage {
+    let (w, h) = imagen.dimensions();
+    let chica = image::imageops::thumbnail(
+        imagen,
+        w.div_ceil(REDUCCION).max(1),
+        h.div_ceil(REDUCCION).max(1),
+    );
+    let mut copia = image::imageops::blur(&chica, DESENFOQUE * px / REDUCCION as f32);
+    let pesos = [0.2126, 0.7152, 0.0722];
+    let media = |c: [f32; 3]| c[0] * pesos[0] + c[1] * pesos[1] + c[2] * pesos[2];
+    let tinte = if claro { 1.0 } else { 0.85 };
+    let k = 2.0 * adaptacion;
+    for pixel in copia.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let c = [r, g, b].map(|c| f32::from(c) / 255.0);
+        let luma = media(c);
+        let vivo = c.map(|c| (luma + (c - luma) * 1.5).clamp(0.0, 1.0) * tinte);
+        let fin = if claro {
+            let m = media(vivo);
+            let r = (1.0 - m / k.max(0.001)).max(0.0);
+            let t = adaptacion * r * r / (1.0 - m).max(0.001);
+            vivo.map(|c| c + (1.0 - c) * t)
+        } else {
+            let g = media(vivo.map(|c| c.powf(2.2))).max(0.0).powf(1.0 / 2.2);
+            let r = (1.0 - (tinte - g) / (k * tinte).max(0.001)).max(0.0);
+            let t = (g - adaptacion * tinte * r * r) / g.max(0.001);
+            vivo.map(|c| c * t)
+        };
+        let [r, g, b] = fin.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8);
+        pixel.0 = [r, g, b, a];
+    }
+    copia
+}
+
+type ClaveCache = (PathBuf, u32, u32, u32, bool, u8, Acabado);
 /// El último fondo cargado, para no volver a decodificarlo si se pide igual.
 /// Uno solo: con seis, cada fondo que ya no se ve seguía ocupando sus 20,7 MB
 /// (2880×1800×4), incluida la carga provisional a 1280×800 del arranque.
@@ -221,12 +417,14 @@ fn encaje_codigo(encaje: EncajeFondo) -> u8 {
 
 // 0.1.1
 // modificado en la 0.2.0 -- sin copias intermedias del fondo y caché de uno
+// modificado en la 0.2.4 -- sale con el velo y la copia del cristal hechos
 pub fn cargar_fondo(
     ruta: &Path,
     (ancho, alto): (u32, u32),
     densidad: f32,
     automatico: bool,
     encaje: EncajeFondo,
+    acabado: Acabado,
 ) -> Option<Fondo> {
     let clave = (
         ruta.to_path_buf(),
@@ -235,6 +433,7 @@ pub fn cargar_fondo(
         (densidad * 100.0).round() as u32,
         automatico,
         encaje_codigo(encaje),
+        acabado,
     );
     if let Ok(guard) = CACHE_FONDOS.lock()
         && let Some((k, fondo)) = guard.as_ref()
@@ -255,7 +454,7 @@ pub fn cargar_fondo(
         bookos_shell::tema::actualizar_acento_del_fondo(imagen.as_raw());
     }
     let (w, h) = imagen.dimensions();
-    let entero = match encaje {
+    let mut entero = match encaje {
         EncajeFondo::Rellenar => {
             let escala = (ancho as f32 / w as f32).max(alto as f32 / h as f32);
             let (rw, rh) = (
@@ -331,6 +530,13 @@ pub fn cargar_fondo(
             lienzo
         }
     };
+    if acabado.velo {
+        velar(&mut entero, acabado.claro);
+    }
+    let muestra = Arc::new(image::imageops::thumbnail(&entero, 96, 60));
+    let cristal = acabado
+        .cristal
+        .map(|adaptacion| Arc::new(esmerilar(&entero, acabado.claro, adaptacion, acabado.px)));
     let lado = ((LOSA as f32 * densidad).round() as u32).max(1);
     let raw = entero.as_raw();
     let stride = (ancho * 4) as usize;
@@ -358,7 +564,11 @@ pub fn cargar_fondo(
         })
         .collect();
     drop(entero);
-    let fondo = Fondo { losas };
+    let fondo = Fondo {
+        losas,
+        muestra,
+        cristal,
+    };
     if let Ok(mut guard) = CACHE_FONDOS.lock() {
         *guard = Some((clave, fondo.clone()));
     }

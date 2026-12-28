@@ -180,10 +180,12 @@ fn main() {
         s.abrir_informacion();
         pintar(&mut s, &format!("info-carpeta-{etiqueta}"));
         seleccionar(&mut s, &["Atardecer.png"]);
-        s.abrir_vista_rapida();
+        let vista = s.pedir_vista_rapida().expect("un archivo seleccionado");
+        s.abrir_vista_rapida(vista.leer());
         pintar(&mut s, &format!("vista-{etiqueta}"));
         seleccionar(&mut s, &["copia.sh"]);
-        s.abrir_vista_rapida();
+        let vista = s.pedir_vista_rapida().expect("un archivo seleccionado");
+        s.abrir_vista_rapida(vista.leer());
         pintar(&mut s, &format!("vista-texto-{etiqueta}"));
     }
 }

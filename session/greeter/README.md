@@ -51,6 +51,11 @@ la vez, y vale lo primero que llegue. Con el de Fedora, `pam_fprintd` va antes
 que la contraseña y no se podía escribir hasta que la huella acertaba o se
 agotaba su tiempo. La contraseña la sigue comprobando `pam_unix`.
 
+El mismo módulo atiende los permisos de administrador: `instalar.sh` pone
+`session/bookos-polkit.pam` en `/etc/pam.d/polkit-1`, salvo que ya haya uno.
+Para volver al del sistema, borra ese archivo. En una sesión de Plasma, tras
+reconocer la huella hay que pulsar Intro: su agente no contesta solo.
+
 Para probar el módulo sin root ni tocar `/etc/pam.d`, con tu propia cuenta:
 
 ```sh

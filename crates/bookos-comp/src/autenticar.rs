@@ -351,6 +351,19 @@ enum ResultadoSesionHuella {
     Reintentar(std::time::Duration),
 }
 
+/// Lo que se espera antes de volver a armar el lector, según cuántas sesiones
+/// seguidas han muerto nada más empezar. No baja de 300 ms: rearmar sin pausa
+/// hace abortar a fprintd.
+// añadido en la 0.2.4
+fn espera_rearme(errores_seguidos: u32) -> std::time::Duration {
+    match errores_seguidos {
+        0 | 1 => std::time::Duration::from_millis(300),
+        2 => std::time::Duration::from_secs(1),
+        3 => std::time::Duration::from_secs(2),
+        _ => std::time::Duration::from_secs(5),
+    }
+}
+
 fn vigilar_huella(
     usuario: &str,
     generacion: u64,
@@ -397,12 +410,7 @@ fn vigilar_huella(
                 let espera = if !sugerida.is_zero() {
                     sugerida
                 } else {
-                    match errores_seguidos {
-                        0 | 1 => std::time::Duration::from_millis(300),
-                        2 => std::time::Duration::from_secs(1),
-                        3 => std::time::Duration::from_secs(2),
-                        _ => std::time::Duration::from_secs(5),
-                    }
+                    espera_rearme(errores_seguidos)
                 };
                 if !dormir_cancelable(compartido, espera) {
                     return;
@@ -637,7 +645,11 @@ fn ejecutar_sesion_huella(
             other => {
                 tracing::warn!(estado = other, "VerifyStatus terminal inesperado; se rearmará el lector");
                 soltar_lector(&lector);
-                return ResultadoSesionHuella::Reintentar(std::time::Duration::from_millis(500));
+                // Sin espera propia, para que crezca con los fallos: con 500 ms
+                // fijos, un Egis que no pasaba su comprobación de integridad se
+                // rearmó 1041 veces en 14 minutos (25-27/12/2026), con un reset
+                // USB en cada una.
+                return ResultadoSesionHuella::Reintentar(std::time::Duration::ZERO);
             }
         }
     }
@@ -1039,6 +1051,14 @@ mod tests {
     fn vigilancia_huella_rechaza_usuario_vacio() {
         let (tx, _rx) = smithay::reexports::calloop::channel::channel();
         assert!(VigilanciaHuella::iniciar("", 1, tx).is_none());
+    }
+
+    #[test]
+    fn el_rearme_del_lector_se_espacia_y_nunca_es_inmediato() {
+        let esperas: Vec<_> = (0..20).map(espera_rearme).collect();
+        assert!(esperas.is_sorted());
+        assert_eq!(esperas[0], std::time::Duration::from_millis(300));
+        assert_eq!(esperas[19], std::time::Duration::from_secs(5));
     }
 
     #[test]

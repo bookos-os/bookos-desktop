@@ -37,6 +37,7 @@ use crate::view::PanelElement;
 use super::bluetooth::Bluetooth;
 use super::control;
 use super::lista;
+use super::no_molestar::{self, NoMolestar, Silencio};
 use super::red::Red;
 use super::{Ancla, Tecla, t};
 
@@ -293,6 +294,7 @@ fn disco_apagado() -> Color {
 enum Detalle {
     Red(Red),
     Bluetooth(Bluetooth),
+    NoMolestar(NoMolestar),
 }
 
 const DESVIO: f32 = (ANCHO - lista::ANCHO) / 2.0;
@@ -303,6 +305,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.size().1,
             Self::Bluetooth(b) => b.size().1,
+            Self::NoMolestar(n) => n.alto(),
         }
     }
     // 0.1.0
@@ -310,6 +313,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.contenido(true),
             Self::Bluetooth(b) => b.contenido(true),
+            Self::NoMolestar(n) => n.contenido(),
         }
     }
     // 0.1.0
@@ -317,6 +321,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.pulsar(x - DESVIO, y),
             Self::Bluetooth(b) => b.pulsar(x - DESVIO, y),
+            Self::NoMolestar(n) => n.pulsar(x - DESVIO, y),
         }
     }
     // 0.1.0
@@ -325,6 +330,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.puntero(punto),
             Self::Bluetooth(b) => b.puntero(punto),
+            Self::NoMolestar(n) => n.puntero(punto),
         }
     }
     // añadido en la 0.2.0
@@ -332,6 +338,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.desplazar(dy),
             Self::Bluetooth(b) => b.desplazar(dy),
+            Self::NoMolestar(_) => false,
         }
     }
     // añadido en la 0.2.0
@@ -339,6 +346,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.tecla(tecla),
             Self::Bluetooth(b) => b.tecla(tecla),
+            Self::NoMolestar(n) => n.tecla(tecla),
         }
     }
     // 0.1.0
@@ -346,6 +354,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.animando(),
             Self::Bluetooth(b) => b.animando(),
+            Self::NoMolestar(n) => n.animando(),
         }
     }
     // 0.1.0
@@ -353,6 +362,7 @@ impl Detalle {
         match self {
             Self::Red(r) => r.refrescar(),
             Self::Bluetooth(b) => b.refrescar(),
+            Self::NoMolestar(n) => n.refrescar(),
         }
     }
 }
@@ -373,7 +383,7 @@ enum Agarre {
 enum Zona {
     /// Una pieza entera de la rejilla.
     Celda(Celda),
-    /// El disco de la píldora de Wi-Fi o Bluetooth: enciende la radio; el
+    /// El disco de la píldora de Wi-Fi, Bluetooth o No molestar: conmuta; el
     /// resto de la píldora abre la lista.
     Disco(Celda),
     Medio(medios::Orden),
@@ -406,7 +416,7 @@ pub struct Centro {
     red: Option<String>,
     dispositivo: Option<String>,
     noche: bool,
-    no_molestar: bool,
+    silencio: Silencio,
     microfono_mudo: bool,
     volumen: u8,
     audio_disponible: bool,
@@ -689,8 +699,8 @@ impl Centro {
             red: wifi_disponible.then(conectado_a).flatten(),
             dispositivo: bluetooth_disponible.then(emparejado_con).flatten(),
             noche: crate::luz_nocturna_encendida(),
-            // Lo pone el shell nada más abrir (`poner_no_molestar`): es quien lo sabe.
-            no_molestar: false,
+            // Lo pone el shell nada más abrir (`poner_silencio`): es quien lo sabe.
+            silencio: None,
             microfono_mudo: state.audio["input"]["muted"] == true,
             volumen: crate::widgets::volumen::consultar("@DEFAULT_AUDIO_SINK@")
                 .map(|(n, _)| n)
@@ -1270,6 +1280,10 @@ impl Centro {
         match zona {
             Zona::Celda(Celda::Wifi) | Zona::Disco(Celda::Wifi) => self.abrir_lista(false),
             Zona::Celda(Celda::Bluetooth) | Zona::Disco(Celda::Bluetooth) => self.abrir_lista(true),
+            Zona::Celda(Celda::NoMolestar) | Zona::Disco(Celda::NoMolestar) => {
+                self.abrir_no_molestar();
+                true
+            }
             Zona::Celda(Celda::Musica) if self.sonando.is_some() => {
                 self.abrir_musica();
                 true
@@ -1345,7 +1359,7 @@ impl Centro {
             return Some(Zona::Medio(orden));
         }
         let celda = self.celda_en(x, y)?;
-        if matches!(celda, Celda::Wifi | Celda::Bluetooth) {
+        if matches!(celda, Celda::Wifi | Celda::Bluetooth | Celda::NoMolestar) {
             let r = rect_celda(celda);
             if x < r.x + (r.height - DISCO) / 2.0 + DISCO {
                 return Some(Zona::Disco(celda));
@@ -1508,6 +1522,16 @@ impl Centro {
         true
     }
 
+    // añadido en la 0.2.4
+    fn abrir_no_molestar(&mut self) {
+        self.detalle = Some(Box::new(Detalle::NoMolestar(NoMolestar::new(
+            self.silencio,
+        ))));
+        self.señalada.señalar(None);
+        self.origen_detalle = rect_celda(Celda::NoMolestar);
+        self.animar(super::Transicion::AbrirDetalle(self.origen_detalle));
+    }
+
     // 0.1.0
     // modified 0.2.0 -- rejilla nueva y lo que suena en grande
     fn ejecutar(&mut self, x: f32, y: f32) -> Option<Accion> {
@@ -1665,6 +1689,11 @@ impl Centro {
             return None;
         }
         match self.zona_en(x, y)? {
+            // modificado en la 0.2.4 -- como en macOS: el disco conmuta y el
+            // resto abre las duraciones.
+            Zona::Disco(Celda::NoMolestar) => {
+                Some(Accion::NoMolestar(!no_molestar::vigente(self.silencio)))
+            }
             Zona::Disco(celda) => {
                 let bluetooth = celda == Celda::Bluetooth;
                 let (disponible, encendido) = if bluetooth {
@@ -1717,8 +1746,8 @@ impl Centro {
                 acento: tema::acento_actual(),
             }),
             Zona::Celda(Celda::NoMolestar) => {
-                self.no_molestar = !self.no_molestar;
-                Some(Accion::NoMolestar(self.no_molestar))
+                self.abrir_no_molestar();
+                None
             }
             Zona::Celda(Celda::Microfono) => {
                 self.microfono_mudo = !self.microfono_mudo;
@@ -1772,8 +1801,12 @@ impl Centro {
 
     /// «No molestar» lo guarda el shell; la tarjeta solo lo enseña.
     // 0.1.0
-    pub fn poner_no_molestar(&mut self, activo: bool) {
-        self.no_molestar = activo;
+    // modified 0.2.4 -- con su duración, y también con la tarjeta ya abierta
+    pub fn poner_silencio(&mut self, silencio: Silencio) {
+        self.silencio = silencio;
+        if let Some(Detalle::NoMolestar(n)) = self.detalle.as_deref_mut() {
+            n.poner(silencio);
+        }
     }
 
     // 0.1.0
@@ -3103,6 +3136,7 @@ impl Centro {
         let hueco_col = || Space::new().width(Length::Fixed(ENTRE_COLUMNAS));
         let hueco_fila = || Space::new().height(Length::Fixed(ENTRE_FILAS));
         let izquierda = column![self.conexion(false), hueco_fila(), self.conexion(true)];
+        let silenciado = no_molestar::vigente(self.silencio);
         let rejilla = column![
             row![izquierda, hueco_col(), self.musica()],
             hueco_fila(),
@@ -3117,13 +3151,12 @@ impl Centro {
                     // el panel de avisos, que tiene sitio, lo dice completo.
                     t("No molestar", "Silence"),
                     "notificaciones",
-                    if self.no_molestar {
-                        t("Activado", "On")
-                    } else {
-                        t("Desactivado", "Off")
-                    }
-                    .to_owned(),
-                    self.no_molestar,
+                    match no_molestar::hasta(self.silencio) {
+                        Some(hasta) => hasta,
+                        None if silenciado => t("Activado", "On").to_owned(),
+                        None => t("Desactivado", "Off").to_owned(),
+                    },
+                    silenciado,
                 ),
             ],
             hueco_fila(),
@@ -3617,10 +3650,20 @@ mod tests {
     #[test]
     fn los_conmutadores_piden_su_accion() {
         let mut c = Centro::new();
-        let (x, y) = centro_de(Celda::NoMolestar);
-        c.poner_no_molestar(false);
+        // Como en macOS: conmuta el disco; el texto abre las duraciones.
+        let r = rect_celda(Celda::NoMolestar);
+        let (x, y) = (r.x + 20.0, r.center_y());
         assert_eq!(clic(&mut c, x, y), Some(Accion::NoMolestar(true)));
+        c.poner_silencio(Some((Instant::now(), None)));
         assert_eq!(clic(&mut c, x, y), Some(Accion::NoMolestar(false)));
+        assert!(c.detalle.is_none(), "el disco no abre el menú");
+        assert_eq!(clic(&mut c, r.x + r.width - 10.0, y), None);
+        assert!(matches!(
+            c.detalle.as_deref(),
+            Some(Detalle::NoMolestar(_))
+        ));
+        c.tecla(crate::TeclaPulsada::Escape);
+        assert!(c.detalle.is_none(), "Esc vuelve a la estación");
         let (x, y) = centro_de(Celda::Captura);
         assert_eq!(clic(&mut c, x, y), Some(Accion::AbrirCaptura));
         let (x, y) = centro_de(Celda::Noche);

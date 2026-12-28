@@ -926,6 +926,19 @@ pub enum Aviso {
     Energia(bookos_shell::confirmacion::Energia),
 }
 
+impl ActividadJson {
+    fn transferencia(&self) -> bookos_shell::actividad::Transferencia {
+        use bookos_shell::actividad::Transferencia;
+        match self.resultado.as_str() {
+            "completada" => Transferencia::Completada,
+            "completadas" => Transferencia::Completadas,
+            "cancelada" => Transferencia::Cancelada,
+            "error" => Transferencia::Error,
+            _ => Transferencia::EnCurso(self.operaciones.max(1)),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ActividadJson {
     #[serde(default)]
@@ -942,6 +955,10 @@ struct ActividadJson {
     duracion_ms: i64,
     #[serde(default)]
     restante_ms: i64,
+    #[serde(default)]
+    resultado: String,
+    #[serde(default)]
+    operaciones: usize,
     #[serde(default = "volumen_defecto")]
     volumen: u8,
     #[serde(default)]
@@ -1464,6 +1481,7 @@ impl Servidor {
         };
         let portada = decodificar_portada(&json.portada);
         let estado = bookos_shell::actividad::Estado {
+            transferencia: json.transferencia(),
             app_id,
             clase,
             activo: json.activo,
@@ -2975,6 +2993,24 @@ mod pruebas {
         let _ = hijo.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(programa.as_deref(), Some("bookos-assistant"));
+    }
+
+    #[test]
+    fn la_isla_admite_transferencias_antiguas_y_resultados() -> serde_json::Result<()> {
+        use bookos_shell::actividad::Transferencia;
+        for (json, esperado) in [
+            ("{}", Transferencia::EnCurso(1)),
+            (r#"{"operaciones":3}"#, Transferencia::EnCurso(3)),
+            (r#"{"resultado":"completada"}"#, Transferencia::Completada),
+            (r#"{"resultado":"cancelada"}"#, Transferencia::Cancelada),
+            (r#"{"resultado":"error"}"#, Transferencia::Error),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<super::ActividadJson>(json)?.transferencia(),
+                esperado
+            );
+        }
+        Ok(())
     }
 
     #[test]
