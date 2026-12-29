@@ -36,6 +36,7 @@ mod esquinas;
 mod genio;
 #[cfg(feature = "udev")]
 mod cinco_dedos;
+mod gestor_archivos;
 mod gestos;
 mod gtk;
 mod handlers;
@@ -186,6 +187,11 @@ fn main() -> anyhow::Result<()> {
 
     let mut event_loop: EventLoop<BookosComp> = EventLoop::try_new()?;
     let display: Display<BookosComp> = Display::new()?;
+    // Con los 4 KB de fábrica, libwayland expulsa a la aplicación que se atasca
+    // un momento mientras se mueve el ratón: la Tienda se cerraba al cambiar de
+    // canal («Data too big for buffer (4088 + 20 > 4096)»). Es un tope y no una
+    // reserva: el búfer solo crece en quien no está leyendo.
+    display.handle().set_default_max_buffer_size(1024 * 1024);
     let mut state = BookosComp::new(&mut event_loop, display, modo)?;
     // Antes de arrancar el backend: XWayland tarda en estar listo y así el
     // servidor va calentando mientras se inicializa la GPU, en vez de sumar su

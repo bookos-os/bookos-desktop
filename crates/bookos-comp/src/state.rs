@@ -1366,9 +1366,12 @@ impl BookosComp {
             })
             .map_err(|err| anyhow::anyhow!("insert_source(portal): {err}"))?;
         let bus_portal = match modo {
-            Modo::Escritorio => crate::portal::arrancar(portal, &socket_name),
+            Modo::Escritorio => crate::portal::arrancar(portal.clone(), &socket_name),
             Modo::Kiosko { .. } => None,
         };
+        if let Some(conexion) = &bus_portal {
+            crate::gestor_archivos::arrancar(conexion, portal);
+        }
         let (polkit_tx, fuente_polkit) = smithay::reexports::calloop::channel::channel();
         loop_handle
             .insert_source(fuente_polkit, |evento, _, state| {
@@ -1404,6 +1407,7 @@ impl BookosComp {
                 (bus_ajustes.clone(), crate::inhibir::NOMBRE_POWER),
                 (bus_ajustes.clone(), crate::inhibir::NOMBRE_GNOME),
                 (bus_portal.clone(), crate::portal::NOMBRE),
+                (bus_portal.clone(), crate::gestor_archivos::NOMBRE),
             ]
             .into_iter()
             .filter_map(|(c, n)| c.map(|c| (c, n)))

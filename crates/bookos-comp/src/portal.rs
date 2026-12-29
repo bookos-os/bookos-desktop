@@ -295,6 +295,9 @@ pub enum Aviso {
     ActualizarApps { id: u32, opciones: Vec<String> },
     /// Cancelar un selector `AppChooser` abierto.
     CancelarElegirApp { id: u32 },
+    /// Abrir bookos-explorer por encargo de otra aplicación (`FileManager1`).
+    /// Pasa por el bucle porque el vale de foco solo se emite allí.
+    Explorador { argumentos: Vec<String> },
 }
 
 /// Lo que el hilo guarda entre llamadas.
@@ -2159,6 +2162,13 @@ pub fn recibir(state: &mut crate::state::BookosComp, aviso: Aviso) {
             }
         }
         Aviso::Captura { respuesta } => capturar(state, respuesta),
+        Aviso::Explorador { argumentos } => {
+            const EXPLORADOR: &str = "bookos-explorer";
+            match crate::keybinds::comando_directo(state, EXPLORADOR, &argumentos).spawn() {
+                Ok(hijo) => crate::keybinds::registrar_hijo(state, hijo, Some(EXPLORADOR)),
+                Err(err) => tracing::error!("no se pudo abrir {EXPLORADOR}: {err}"),
+            }
+        }
         Aviso::Color { id, respuesta } => elegir_color(state, id, respuesta),
         Aviso::CancelarColor { id } => {
             if state
